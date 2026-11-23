@@ -61,7 +61,7 @@ interface ResumeVersionResponse {
 }
 
 const FIRST_ANSWER =
-  "我主导了交易系统的容量治理，把峰值错误率从 2% 降到 0.3%，并连续观察十分钟。";
+  "我主导了交易系统的容量治理，把峰值错误率从 2% 降到 0.3%，并将延迟降低 20%，连续观察十分钟。";
 const SECOND_REFERENCE =
   "HYPOTHETICAL_SHOULD_NOT_APPEAR 我曾虚构完成一次跨洲迁移。";
 
@@ -82,6 +82,9 @@ class OptimizationModel implements ModelGateway {
   readonly calls: ModelCompletionRequest[] = [];
   failResumeAttempts = 0;
   resumeAttempts = 0;
+  generatedCitations:
+    | ((context: Record<string, any>, attempt: number) => string[])
+    | undefined;
   generatedMarkdown:
     | ((context: Record<string, any>, attempt: number) => string)
     | undefined;
@@ -201,14 +204,52 @@ class OptimizationModel implements ModelGateway {
       `${context.baseResume.markdown}\n${
         (context.evidence as Array<unknown> | undefined)?.length
           ? "- 主导容量治理，将峰值错误率从 2% 降到 0.3%。"
-          : "- 优化表述：负责交易系统的可靠性与容量治理。"
+          : "- 优化表述：负责交易系统的可靠性。"
       }`;
     return JSON.stringify({
       citedAnswerIds:
+        this.generatedCitations?.(context, this.resumeAttempts) ??
         (context.evidence as Array<{ answerId: string }> | undefined)?.map(
           (item) => item.answerId
         ) ?? [],
       markdown
+    });
+  }
+}
+
+class HeldOptimizationModel implements ModelGateway {
+  private releasePromise: Promise<void> | undefined;
+  private releaseResolve: (() => void) | undefined;
+  private startedResolve: (() => void) | undefined;
+  readonly started: Promise<void>;
+  resumeCalls = 0;
+
+  constructor() {
+    this.started = new Promise((resolve) => {
+      this.startedResolve = resolve;
+    });
+  }
+
+  release(): void {
+    this.releaseResolve?.();
+  }
+
+  async complete(input: ModelCompletionRequest): Promise<string> {
+    if (input.purpose !== "resume") {
+      throw new Error(`Unexpected purpose: ${input.purpose}`);
+    }
+    this.resumeCalls += 1;
+    this.startedResolve?.();
+    this.releasePromise ??= new Promise((resolve) => {
+      this.releaseResolve = resolve;
+    });
+    await this.releasePromise;
+    const context = JSON.parse(
+      input.messages[1]?.content ?? "{}"
+    ) as Record<string, any>;
+    return JSON.stringify({
+      citedAnswerIds: [],
+      markdown: `${context.baseResume.markdown}\n- Late first-service suggestion`
     });
   }
 }
@@ -230,9 +271,15 @@ async function createWorkspace(): Promise<string> {
 
 async function startWorkspace(
   dataDir: string,
-  modelGateway: ModelGateway
+  modelGateway: ModelGateway,
+  now?: () => number
 ): Promise<LocalServer> {
-  const server = await startServer({ dataDir, modelGateway, port: 0 });
+  const server = await startServer({
+    dataDir,
+    modelGateway,
+    port: 0,
+    ...(now ? { now } : {})
+  });
   servers.add(server);
   return server;
 }
@@ -532,8 +579,46 @@ describe("resume optimization drafts", () => {
     expect(wrongBinding.status).toBe(400);
     expect(wrongBinding.data.error?.code).toBe("INVALID_OPTIMIZATION_INPUT");
 
+    model.generatedCitations = () => [];
+    model.generatedMarkdown = () =>
+      "# 合成候选人\n\n- Led a migration and reduced costs by 20%.";
+    const transplantedClaim = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-transplanted-claim"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    expect(transplantedClaim.status).toBe("failed");
+    expect(transplantedClaim.lastError).toBe(
+      "OPTIMIZATION_GENERATION_FAILED"
+    );
+
+    model.generatedCitations = (context) =>
+      (context.evidence as Array<{ answerId: string }>).map(
+        (item) => item.answerId
+      );
+    const citedTransplantedClaim = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-cited-transplanted-claim"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    expect(citedTransplantedClaim.status).toBe("failed");
+
+    model.generatedMarkdown = (context) =>
+      `${context.baseResume.markdown}\n` +
+      "- 主导容量治理，将峰值错误率从 2% 降到 0.3%。";
+    const supportedRewrite = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-supported-rewrite"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    expect(supportedRewrite.status).toBe("ready");
+    expect(supportedRewrite.markdown).toContain(
+      "主导容量治理，将峰值错误率从 2% 降到 0.3%。"
+    );
+
     model.generatedMarkdown = () =>
       `# 合成候选人\n\n${SECOND_REFERENCE}`;
+    model.generatedCitations = undefined;
     const rejectedHypothetical = await createDraft(workspace, {
       requestId: nextRequestId("optimization-hypothetical"),
       resumeId: resume.id,
@@ -761,6 +846,16 @@ describe("resume optimization drafts", () => {
     expect(replay.status).toBe(200);
     expect(replay.data.id).toBe(rebasedCommit.data.id);
 
+    const staleNewCommit = await commitDraft(
+      workspace,
+      rebase.data,
+      nextRequestId("optimization-concurrent-stale-new-id")
+    );
+    expect(staleNewCommit.status).toBe(409);
+    expect(
+      (staleNewCommit.data as unknown as ResumeVersionResponse).error?.code
+    ).toBe("OPTIMIZATION_REVISION_CONFLICT");
+
     const storedResume = await callJson<ResumeDetail>(
       workspace,
       "GET",
@@ -833,6 +928,32 @@ describe("resume optimization drafts", () => {
     )).data.versions).toHaveLength(1);
   });
 
+  it("keeps persisted user edits when a failed generation retry produces a suggestion", async () => {
+    const model = new OptimizationModel();
+    model.failResumeAttempts = 1;
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const requestId = nextRequestId("optimization-retry-user-text");
+    const failed = await createDraft(workspace, {
+      requestId,
+      resumeId: resume.id
+    });
+    expect(failed.status).toBe("failed");
+
+    const userMarkdown =
+      "# 合成候选人\n\n- 用户已保存的容量治理复盘，仍在等待 AI 建议。";
+    const edited = await updateDraft(workspace, failed, userMarkdown);
+    const retried = await createDraft(workspace, {
+      requestId,
+      resumeId: resume.id
+    });
+
+    expect(retried.status).toBe("ready");
+    expect(retried.markdown).toBe(userMarkdown);
+    expect(retried.generatedMarkdown).toContain("优化表述");
+    expect(retried.generatedMarkdown).not.toBe(retried.markdown);
+  });
+
   it("persists an edited draft across restart and rejects a stale revision", async () => {
     const model = new OptimizationModel();
     const dataDir = await createWorkspace();
@@ -876,5 +997,83 @@ describe("resume optimization drafts", () => {
       `/api/optimization/drafts/${encodeURIComponent(created.id)}`
     );
     expect(afterConflict.data.markdown).toBe(edited.markdown);
+  });
+
+  it("keeps live cross-process generation and fences an expired late completion", async () => {
+    let clock = 1_000;
+    const now = () => clock;
+    const dataDir = await createWorkspace();
+    const held = new HeldOptimizationModel();
+    const first = await startWorkspace(dataDir, held, now);
+    const resume = await createResume(first);
+    const requestId = nextRequestId("optimization-live-lease");
+    const createBody = {
+      requestId,
+      resumeId: resume.id,
+      route: {
+        connectionId: "synthetic-optimization-route",
+        model: "synthetic-optimization-model"
+      }
+    };
+    const firstPending = callJson<OptimizationDraft>(
+      first,
+      "POST",
+      "/api/optimization/drafts",
+      createBody
+    );
+    await held.started;
+
+    let liveSecondCalls = 0;
+    const liveSecondModel: ModelGateway = {
+      async complete() {
+        liveSecondCalls += 1;
+        throw new Error("Live generation must not be claimed");
+      }
+    };
+    const second = await startWorkspace(dataDir, liveSecondModel, now);
+    let recovered: { data: OptimizationDraft; status: number } | undefined;
+    let third: LocalServer | undefined;
+    try {
+      const observedLive = await callJson<OptimizationDraft>(
+        second,
+        "POST",
+        "/api/optimization/drafts",
+        createBody
+      );
+      expect(observedLive.status).toBe(201);
+      expect(observedLive.data.status).toBe("generating");
+      expect(liveSecondCalls).toBe(0);
+
+      clock += 130_000;
+      const thirdModel = new OptimizationModel();
+      third = await startWorkspace(dataDir, thirdModel, now);
+      recovered = await callJson<OptimizationDraft>(
+        third,
+        "POST",
+        "/api/optimization/drafts",
+        createBody
+      );
+      expect(recovered.status).toBe(201);
+      expect(recovered.data.status).toBe("ready");
+      expect(recovered.data.generatedMarkdown).toContain("优化表述");
+    } finally {
+      held.release();
+    }
+    if (!recovered || !third) {
+      throw new Error("Expired generation was not recovered");
+    }
+
+    const lateFirst = await firstPending;
+    expect(lateFirst.status).toBe(201);
+    expect(lateFirst.data.status).toBe("ready");
+    expect(lateFirst.data.markdown).not.toContain(
+      "Late first-service suggestion"
+    );
+    const stable = await callJson<OptimizationDraft>(
+      third,
+      "GET",
+      `/api/optimization/drafts/${encodeURIComponent(recovered.data.id)}`
+    );
+    expect(stable.data.markdown).toBe(recovered.data.markdown);
   });
 });

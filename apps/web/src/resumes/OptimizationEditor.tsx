@@ -33,6 +33,11 @@ interface BaseConflict {
   currentVersion: ResumeVersion;
 }
 
+interface RevisionConflict {
+  localMarkdown: string;
+  remoteDraft: OptimizationDraft;
+}
+
 function routeValue(route: Route | null): string {
   return route ? `${route.connectionId}\n${route.model}` : "";
 }
@@ -83,6 +88,9 @@ export function OptimizationEditor({
   const [message, setMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
   const [conflict, setConflict] = useState<BaseConflict | null>(null);
+  const [revisionConflict, setRevisionConflict] =
+    useState<RevisionConflict | null>(null);
+  const revisionConflictRef = useRef<RevisionConflict | null>(null);
   const draftRef = useRef<OptimizationDraft | null>(null);
   const revisionRef = useRef(0);
   const markdownRef = useRef("");
@@ -116,6 +124,23 @@ export function OptimizationEditor({
       setMarkdown(next.markdown);
     }
     setConflict(null);
+    revisionConflictRef.current = null;
+    setRevisionConflict(null);
+  }
+
+  function applyRemoteRevision(next: OptimizationDraft): void {
+    draftRef.current = next;
+    revisionRef.current = next.revision;
+    createRequestIdRef.current = next.requestId;
+    setDraft(next);
+    setRoute(next.route);
+    setConflict(null);
+    const nextConflict = {
+      localMarkdown: markdownRef.current,
+      remoteDraft: next
+    };
+    revisionConflictRef.current = nextConflict;
+    setRevisionConflict(nextConflict);
   }
 
   useEffect(() => {
@@ -184,6 +209,7 @@ export function OptimizationEditor({
       const submitted = markdownRef.current;
       if (
         !current ||
+        revisionConflictRef.current !== null ||
         (current.status !== "ready" && current.status !== "failed") ||
         submitted === current.markdown
       ) {
@@ -210,11 +236,15 @@ export function OptimizationEditor({
           error.code === "OPTIMIZATION_REVISION_CONFLICT"
         ) {
           const latest = asDraft(error.details.draft);
+          if (saveTimerRef.current !== null) {
+            window.clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+          }
           if (latest) {
-            applyDraft(latest, { preserveMarkdown: true });
+            applyRemoteRevision(latest);
           }
           setErrorMessage(
-            "草稿已在其他位置更新。当前编辑仍保留，请重新打开后继续核对。"
+            "草稿已在其他位置更新。自动保存已暂停，请核对远端与本地内容后再继续。"
           );
         } else {
           setErrorMessage(
@@ -229,6 +259,9 @@ export function OptimizationEditor({
   }
 
   function scheduleSave(): void {
+    if (revisionConflictRef.current !== null) {
+      return;
+    }
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
     }
@@ -245,6 +278,58 @@ export function OptimizationEditor({
     scheduleSave();
   }
 
+  async function reconcileRevisionConflict(): Promise<void> {
+    const conflictState = revisionConflict;
+    if (!conflictState) {
+      return;
+    }
+    setBusy("reconcile");
+    setErrorMessage("");
+    try {
+      const next = await updateOptimizationDraft(conflictState.remoteDraft.id, {
+        markdown: markdownRef.current,
+        revision: conflictState.remoteDraft.revision
+      });
+      applyDraft(next);
+      setMessage("已将本地内容同步到最新远端修订。");
+    } catch (error) {
+      if (
+        error instanceof OptimizationApiError &&
+        error.code === "OPTIMIZATION_REVISION_CONFLICT"
+      ) {
+        const latest = asDraft(error.details.draft);
+        if (latest) {
+          applyRemoteRevision(latest);
+        }
+      }
+      setErrorMessage(
+        error instanceof Error ? error.message : "无法同步当前修订。"
+      );
+    } finally {
+      setBusy("");
+    }
+  }
+
+  function reloadRevisionConflict(): void {
+    const conflictState = revisionConflict;
+    if (!conflictState) {
+      return;
+    }
+    applyDraft(conflictState.remoteDraft);
+    setMessage("已重新加载最新远端草稿。");
+  }
+
+  function applyGeneratedSuggestion(): void {
+    const current = draftRef.current;
+    if (!current || current.generatedMarkdown.trim() === "") {
+      return;
+    }
+    markdownRef.current = current.generatedMarkdown;
+    setMarkdown(current.generatedMarkdown);
+    setMessage("已采用最新 AI 建议，正在保存草稿。");
+    scheduleSave();
+  }
+
   async function beginGeneration(): Promise<void> {
     if (!route) {
       return;
@@ -258,6 +343,12 @@ export function OptimizationEditor({
       newRequestId();
     createRequestIdRef.current = requestId;
     try {
+      if (draftRef.current?.status === "failed") {
+        const saved = await enqueueSave();
+        if (!saved) {
+          throw new Error("当前用户编辑尚未保存，暂不能重试生成。");
+        }
+      }
       const next = await createOptimizationDraft({
         requestId,
         resumeId,
@@ -267,7 +358,9 @@ export function OptimizationEditor({
       applyDraft(next);
       setMessage(
         next.status === "ready"
-          ? "优化草稿已生成。"
+          ? next.generatedMarkdown !== next.markdown
+            ? "新建议已生成，当前用户正文保持不变。"
+            : "优化草稿已生成。"
           : next.status === "failed"
             ? "优化生成失败，可沿用同一请求重试。"
             : "正在生成优化草稿…"
@@ -283,7 +376,11 @@ export function OptimizationEditor({
 
   async function saveVersion(): Promise<void> {
     const current = draftRef.current;
-    if (!current || current.status !== "ready") {
+    if (
+      !current ||
+      current.status !== "ready" ||
+      revisionConflictRef.current !== null
+    ) {
       return;
     }
     if (saveTimerRef.current !== null) {
@@ -319,7 +416,7 @@ export function OptimizationEditor({
         const currentVersion = asVersion(error.details.currentVersion);
         const latestDraft = asDraft(error.details.draft);
         if (latestDraft) {
-          applyDraft(latestDraft);
+          applyDraft(latestDraft, { preserveMarkdown: true });
         }
         if (currentVersion) {
           setConflict({ currentVersion });
@@ -331,7 +428,7 @@ export function OptimizationEditor({
       ) {
         const latestDraft = asDraft(error.details.draft);
         if (latestDraft) {
-          applyDraft(latestDraft);
+          applyRemoteRevision(latestDraft);
         }
         setErrorMessage(error.message);
       } else {
@@ -362,6 +459,27 @@ export function OptimizationEditor({
         `已采用 v${conflict.currentVersion.versionNumber} 为基线，草稿内容仍然保留。`
       );
     } catch (error) {
+      if (
+        error instanceof OptimizationApiError &&
+        error.code === "OPTIMIZATION_BASE_CONFLICT"
+      ) {
+        const currentVersion = asVersion(error.details.currentVersion);
+        const latestDraft = asDraft(error.details.draft);
+        if (latestDraft) {
+          applyDraft(latestDraft, { preserveMarkdown: true });
+        }
+        if (currentVersion) {
+          setConflict({ currentVersion });
+        }
+      } else if (
+        error instanceof OptimizationApiError &&
+        error.code === "OPTIMIZATION_REVISION_CONFLICT"
+      ) {
+        const latestDraft = asDraft(error.details.draft);
+        if (latestDraft) {
+          applyRemoteRevision(latestDraft);
+        }
+      }
       setErrorMessage(
         error instanceof Error ? error.message : "无法合并到当前版本。"
       );
@@ -543,6 +661,73 @@ export function OptimizationEditor({
             </div>
           ) : null}
 
+          {revisionConflict ? (
+            <div className="optimization-revision-conflict" role="alert">
+              <div>
+                <h3>检测到并发修订</h3>
+                <p>
+                  自动保存和提交已暂停。请先核对远端与本地正文，再显式选择同步方向。
+                </p>
+              </div>
+              <div className="optimization-conflict-texts">
+                <div>
+                  <strong>最新远端草稿</strong>
+                  <pre aria-label="最新远端优化草稿">
+                    {revisionConflict.remoteDraft.markdown}
+                  </pre>
+                </div>
+                <div>
+                  <strong>本地未同步正文</strong>
+                  <pre aria-label="本地未同步优化草稿">
+                    {markdown}
+                  </pre>
+                </div>
+              </div>
+              <div className="optimization-actions">
+                <button
+                  className="button button--primary"
+                  type="button"
+                  onClick={() => void reconcileRevisionConflict()}
+                  disabled={busy !== ""}
+                >
+                  保留本地并同步到远端草稿
+                </button>
+                <button
+                  className="button button--quiet"
+                  type="button"
+                  onClick={reloadRevisionConflict}
+                  disabled={busy !== ""}
+                >
+                  放弃本地并重新加载远端
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {draft.status === "ready" &&
+          draft.generatedMarkdown !== "" &&
+          draft.generatedMarkdown !== draft.markdown ? (
+            <div className="optimization-suggestion" role="status">
+              <div>
+                <h3>AI 建议已单独保留</h3>
+                <p>
+                  当前用户正文和修订没有改变。核对建议后，可显式采用并继续编辑。
+                </p>
+                <pre aria-label="待采用的 AI 优化建议">
+                  {draft.generatedMarkdown}
+                </pre>
+              </div>
+              <button
+                className="button button--quiet"
+                type="button"
+                onClick={applyGeneratedSuggestion}
+                disabled={busy !== "" || revisionConflict !== null}
+              >
+                采用 AI 建议
+              </button>
+            </div>
+          ) : null}
+
           <div className="optimization-grid">
             <section className="editor-panel" aria-labelledby="optimization-editor-title">
               <div className="panel-heading panel-heading--compact">
@@ -594,7 +779,7 @@ export function OptimizationEditor({
                 </p>
               )}
               <p className="optimization-safety-note">
-                参考答法、假设场景和学习建议只作提示，不会被写成已发生经历。
+                自动检查依据来源片段和相邻上下文。参考答法、假设场景和学习建议只作提示，仍需人工核对表述与事实。
               </p>
             </section>
           </div>
@@ -635,6 +820,7 @@ export function OptimizationEditor({
                   busy !== "" ||
                   draft.status !== "ready" ||
                   conflict !== null ||
+                  revisionConflict !== null ||
                   markdown.trim() === ""
                 }
               >

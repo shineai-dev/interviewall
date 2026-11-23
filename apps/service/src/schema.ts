@@ -819,6 +819,20 @@ const migrations: Migration[] = [
           ON optimization_drafts(owner_id, round_id, updated_at DESC, id);
       `);
     }
+  },
+  {
+    version: 9,
+    name: "optimization_generation_leases",
+    apply(database) {
+      database.exec(`
+        ALTER TABLE optimization_drafts ADD COLUMN token TEXT;
+        ALTER TABLE optimization_drafts ADD COLUMN owner_instance_id TEXT;
+        ALTER TABLE optimization_drafts ADD COLUMN lease_expires_at INTEGER;
+
+        CREATE INDEX optimization_drafts_claim_idx
+          ON optimization_drafts(owner_instance_id, lease_expires_at);
+      `);
+    }
   }
 ];
 

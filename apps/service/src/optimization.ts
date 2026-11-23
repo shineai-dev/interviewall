@@ -22,6 +22,8 @@ import {
   type ResumeStore
 } from "./resumes.js";
 
+const OPTIMIZATION_LEASE_MS = 120_000;
+
 interface OptimizationDraftRow {
   id: string;
   owner_id: string;
@@ -37,6 +39,9 @@ interface OptimizationDraftRow {
   status: OptimizationDraftStatus;
   revision: number;
   attempt: number;
+  token: string | null;
+  owner_instance_id: string | null;
+  lease_expires_at: number | null;
   generated_markdown: string;
   markdown: string;
   evidence_json: string;
@@ -63,6 +68,12 @@ interface DraftContext {
   interviewId: string | null;
   report: InterviewReport | null;
   sourceVersion: ResumeVersion | null;
+}
+
+interface GenerationClaim {
+  attempt: number;
+  draft: OptimizationDraft;
+  token: string;
 }
 
 export interface OptimizationStoreOptions {
@@ -324,6 +335,106 @@ function parseGeneratedMarkdown(raw: string): {
   };
 }
 
+const ENGLISH_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "as",
+  "at",
+  "by",
+  "for",
+  "from",
+  "in",
+  "of",
+  "on",
+  "the",
+  "to",
+  "with"
+]);
+
+function factSegments(markdown: string): string[] {
+  return markdown
+    .split(/\r?\n/)
+    .flatMap((line) => {
+      const normalized = line
+        .replace(/^\s{0,3}(?:#{1,6}|[-*+]|\d+[.)])\s+/, "")
+        .replace(/[*_`>|]/g, "")
+        .trim();
+      if (
+        normalized === "" ||
+        /^#{1,6}\s/.test(line.trim()) ||
+        /^```/.test(normalized) ||
+        /^[-:| ]+$/.test(normalized)
+      ) {
+        return [];
+      }
+      return normalized
+        .split(/[.!?。！？；;]+/)
+        .map((item) => item.trim())
+        .filter((item) => item.length >= 3);
+    });
+}
+
+function lexicalTokens(value: string): Set<string> {
+  const normalized = value.normalize("NFKC").toLowerCase();
+  const tokens = new Set<string>();
+  for (const match of normalized.matchAll(
+    /[a-z][a-z0-9+#.-]*|\d+(?:\.\d+)?%?/g
+  )) {
+    if (!ENGLISH_STOP_WORDS.has(match[0])) {
+      tokens.add(match[0]);
+    }
+  }
+  for (const segment of normalized.match(/[\p{Script=Han}]+/gu) ?? []) {
+    if (segment.length === 1) {
+      tokens.add(segment);
+      continue;
+    }
+    for (let index = 0; index < segment.length - 1; index += 1) {
+      tokens.add(segment.slice(index, index + 2));
+    }
+  }
+  return tokens;
+}
+
+function numbersIn(value: string): string[] {
+  return value.normalize("NFKC").match(/\d+(?:\.\d+)?%?/g) ?? [];
+}
+
+function sourceSupportsFact(fact: string, source: string): boolean {
+  const normalizedFact = fact
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  const normalizedSource = source
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  if (
+    normalizedFact === "" ||
+    normalizedSource === "" ||
+    !normalizedSource.includes(normalizedFact)
+  ) {
+    const factNumbers = numbersIn(normalizedFact);
+    const sourceNumbers = new Set(numbersIn(normalizedSource));
+    if (factNumbers.some((number) => !sourceNumbers.has(number))) {
+      return false;
+    }
+    const factTokens = [...lexicalTokens(normalizedFact)].filter(
+      (token) => !/^\d/.test(token)
+    );
+    if (factTokens.length === 0) {
+      return factNumbers.length > 0;
+    }
+    const sourceTokens = lexicalTokens(normalizedSource);
+    const overlap = factTokens.filter((token) => sourceTokens.has(token)).length;
+    return overlap / factTokens.length >= (factNumbers.length > 0 ? 0.6 : 0.5);
+  }
+  return true;
+}
+
 function assertGroundedOutput(
   draft: OptimizationDraft,
   markdown: string,
@@ -346,17 +457,28 @@ function assertGroundedOutput(
     throw new Error("Optimization output copied a hypothetical reference answer");
   }
 
-  const sourceText = [
+  const sourceContexts = [
     draft.baseVersion.markdown,
-    draft.sourceVersion?.markdown ?? "",
-    ...draft.evidence.map((item) => item.text)
-  ].join("\n");
-  const sourceNumbers = new Set(
-    sourceText.match(/\d+(?:\.\d+)?%?/g) ?? []
-  );
-  const generatedNumbers = markdown.match(/\d+(?:\.\d+)?%?/g) ?? [];
-  if (generatedNumbers.some((item) => !sourceNumbers.has(item))) {
-    throw new Error("Optimization output introduced an unsupported number");
+    draft.sourceVersion?.markdown ?? ""
+  ].flatMap(factSegments);
+  const citedIds = new Set(citedAnswerIds);
+  const citedEvidence = draft.evidence
+    .filter((item) => citedIds.has(item.answerId))
+    .flatMap((item) => factSegments(`${item.text}\n${item.quote}`));
+
+  for (const fact of factSegments(markdown)) {
+    if (sourceContexts.some((source) => sourceSupportsFact(fact, source))) {
+      continue;
+    }
+    if (
+      draft.evidence.length > 0 &&
+      citedEvidence.some((source) => sourceSupportsFact(fact, source))
+    ) {
+      continue;
+    }
+    throw new Error(
+      `Optimization output contains a claim unsupported by its source context: ${fact}`
+    );
   }
 }
 
@@ -368,6 +490,7 @@ export class OptimizationStore {
     Promise<OptimizationDraft>
   >();
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly instanceId: string;
   private closed = false;
   private closePromise: Promise<void> | undefined;
 
@@ -381,19 +504,47 @@ export class OptimizationStore {
   ) {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
+    this.instanceId = `optimization_service_${this.newId()}`;
     this.database.transaction((database) => {
       const now = this.now();
+      database
+        .prepare(`
+          INSERT INTO service_instances (
+            id,
+            owner_id,
+            started_at,
+            heartbeat_at,
+            closed_at
+          )
+          VALUES (?, ?, ?, ?, NULL)
+        `)
+        .run(this.instanceId, this.ownerId, now, now);
       database
         .prepare(`
           UPDATE optimization_drafts
           SET
             status = 'failed',
             last_error = 'OPTIMIZATION_GENERATION_INTERRUPTED',
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
             revision = revision + 1,
             updated_at = ?
           WHERE owner_id = ? AND status = 'generating'
+            AND (
+              owner_instance_id IS NULL
+              OR lease_expires_at IS NULL
+              OR lease_expires_at <= ?
+              OR NOT EXISTS (
+                SELECT 1
+                FROM service_instances AS instance
+                WHERE instance.id = optimization_drafts.owner_instance_id
+                  AND instance.owner_id = optimization_drafts.owner_id
+                  AND instance.closed_at IS NULL
+              )
+            )
         `)
-        .run(now, this.ownerId);
+        .run(now, this.ownerId, now);
     });
   }
 
@@ -475,6 +626,9 @@ export class OptimizationStore {
           status,
           revision,
           attempt,
+          token,
+          owner_instance_id,
+          lease_expires_at,
           generated_markdown,
           markdown,
           evidence_json,
@@ -510,6 +664,9 @@ export class OptimizationStore {
           status,
           revision,
           attempt,
+          token,
+          owner_instance_id,
+          lease_expires_at,
           generated_markdown,
           markdown,
           evidence_json,
@@ -810,7 +967,7 @@ export class OptimizationStore {
   }
 
   private async generateInternal(draftId: string): Promise<OptimizationDraft> {
-    const claim = this.database.transaction((database) => {
+    const claim = this.database.transaction((database): GenerationClaim | undefined => {
       const row = this.readDraftRow(database, draftId);
       if (!row) {
         throw new OptimizationServiceError(
@@ -823,19 +980,54 @@ export class OptimizationStore {
         return undefined;
       }
       const now = this.now();
-      database
+      const live =
+        row.status === "generating" &&
+        row.lease_expires_at !== null &&
+        row.lease_expires_at > now &&
+        row.owner_instance_id !== null &&
+        Boolean(
+          database
+            .prepare(`
+              SELECT 1 AS live
+              FROM service_instances
+              WHERE id = ? AND owner_id = ? AND closed_at IS NULL
+            `)
+            .get(row.owner_instance_id, this.ownerId)
+        );
+      if (live) {
+        return undefined;
+      }
+      const token = `optimization_attempt_${this.newId()}`;
+      const result = database
         .prepare(`
           UPDATE optimization_drafts
           SET
             status = 'generating',
+            token = ?,
+            owner_instance_id = ?,
+            lease_expires_at = ?,
             attempt = attempt + 1,
             last_error = NULL,
             updated_at = ?
           WHERE id = ? AND owner_id = ?
             AND status IN ('generating', 'failed', 'ready')
         `)
-        .run(now, draftId, this.ownerId);
-      return this.readDraft(database, draftId);
+        .run(
+          token,
+          this.instanceId,
+          now + OPTIMIZATION_LEASE_MS,
+          now,
+          draftId,
+          this.ownerId
+        );
+      if (Number(result.changes) !== 1) {
+        return undefined;
+      }
+      return {
+        attempt: row.attempt + 1,
+        draft: this.readDraft(database, draftId),
+        token
+      };
     });
     if (!claim) {
       return this.database.transaction((database) =>
@@ -843,7 +1035,7 @@ export class OptimizationStore {
       );
     }
     if (this.closed) {
-      return claim;
+      return claim.draft;
     }
 
     const request: ModelCompletionRequest = {
@@ -858,10 +1050,10 @@ export class OptimizationStore {
         }
         return row.conversation_id;
       }),
-      messages: buildOptimizationMessages(claim),
+      messages: buildOptimizationMessages(claim.draft),
       purpose: "resume",
-      requestId: `optimization_${draftId}_${claim.revision}`,
-      route: claim.route
+      requestId: `optimization_${draftId}_${claim.token}`,
+      route: claim.draft.route
     };
     const controller = new AbortController();
     this.activeControllers.set(draftId, controller);
@@ -869,21 +1061,30 @@ export class OptimizationStore {
       const raw = await this.modelGateway.complete(request, controller.signal);
       const generated = parseGeneratedMarkdown(raw);
       assertGroundedOutput(
-        claim,
+        claim.draft,
         generated.markdown,
         generated.citedAnswerIds
       );
       return this.database.transaction((database) => {
         const row = this.readDraftRow(database, draftId);
-        if (!row || row.status !== "generating") {
+        if (
+          !row ||
+          row.status !== "generating" ||
+          row.token !== claim.token
+        ) {
           return this.readDraft(database, draftId);
         }
         const now = this.now();
+        const workingMarkdown =
+          claim.attempt === 1 ? generated.markdown : row.markdown;
         database
           .prepare(`
             UPDATE optimization_drafts
             SET
               status = 'ready',
+              token = NULL,
+              owner_instance_id = NULL,
+              lease_expires_at = NULL,
               generated_markdown = ?,
               markdown = ?,
               revision = revision + 1,
@@ -893,7 +1094,7 @@ export class OptimizationStore {
           `)
           .run(
             generated.markdown,
-            generated.markdown,
+            workingMarkdown,
             now,
             draftId,
             this.ownerId
@@ -910,12 +1111,15 @@ export class OptimizationStore {
             "Optimization draft not found"
           );
         }
-        if (row.status === "generating") {
+        if (row.status === "generating" && row.token === claim.token) {
           database
             .prepare(`
               UPDATE optimization_drafts
               SET
                 status = 'failed',
+                token = NULL,
+                owner_instance_id = NULL,
+                lease_expires_at = NULL,
                 last_error = 'OPTIMIZATION_GENERATION_FAILED',
                 revision = revision + 1,
                 updated_at = ?
@@ -1163,6 +1367,14 @@ export class OptimizationStore {
             "Optimization draft not found"
           );
         }
+        if (row.revision !== input.revision) {
+          throw new OptimizationServiceError(
+            409,
+            "OPTIMIZATION_REVISION_CONFLICT",
+            "草稿已在其他位置更新，请先读取最新修订。",
+            { draft: this.mapDraft(database, row) }
+          );
+        }
         if (row.status === "committed" && row.committed_version_id) {
           const version = this.resumes.readVersion(
             row.resume_id,
@@ -1176,14 +1388,6 @@ export class OptimizationStore {
             version
           );
           return version;
-        }
-        if (row.revision !== input.revision) {
-          throw new OptimizationServiceError(
-            409,
-            "OPTIMIZATION_REVISION_CONFLICT",
-            "草稿已在其他位置更新，请先读取最新修订。",
-            { draft: this.mapDraft(database, row) }
-          );
         }
         if (row.status !== "ready") {
           throw new OptimizationServiceError(
@@ -1220,6 +1424,9 @@ export class OptimizationStore {
             SET
               status = 'committed',
               committed_version_id = ?,
+              token = NULL,
+              owner_instance_id = NULL,
+              lease_expires_at = NULL,
               revision = revision + 1,
               updated_at = ?
             WHERE id = ? AND owner_id = ?
@@ -1279,6 +1486,34 @@ export class OptimizationStore {
         controller.abort();
       }
       await this.waitForIdle();
+      if (!this.database.connection.isOpen) {
+        return;
+      }
+      this.database.transaction((database) => {
+        const now = this.now();
+        database
+          .prepare(`
+            UPDATE service_instances
+            SET closed_at = ?, heartbeat_at = ?
+            WHERE id = ? AND owner_id = ?
+          `)
+          .run(now, now, this.instanceId, this.ownerId);
+        database
+          .prepare(`
+            UPDATE optimization_drafts
+            SET
+              status = 'failed',
+              token = NULL,
+              owner_instance_id = NULL,
+              lease_expires_at = NULL,
+              last_error = 'OPTIMIZATION_GENERATION_INTERRUPTED',
+              revision = revision + 1,
+              updated_at = ?
+            WHERE owner_id = ? AND owner_instance_id = ?
+              AND status = 'generating'
+          `)
+          .run(now, this.ownerId, this.instanceId);
+      });
     })();
     return this.closePromise;
   }

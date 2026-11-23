@@ -549,11 +549,32 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     }
     try {
       const refreshed = await readResume(detail.id);
+      const previousBase = detail.versions.find(
+        (item) => item.id === baseVersionId
+      );
+      const preserveManualDraft =
+        pendingSaveRef.current !== null ||
+        (previousBase !== undefined &&
+          draftRef.current !== previousBase.markdown);
       applyDetail(refreshed, {
-        baseVersionId: version.id,
-        preferredAfterVersionId: version.id
+        baseVersionId: preserveManualDraft ? baseVersionId : version.id,
+        preferredAfterVersionId: version.id,
+        preserveDraft: preserveManualDraft
       });
-      setPreviewVersion(version.id);
+      setPreviewVersion(preserveManualDraft ? "draft" : version.id);
+      if (preserveManualDraft) {
+        setConflict({
+          message:
+            `AI 优化已保存为 v${version.versionNumber}，当前手工草稿仍基于 v${previousBase?.versionNumber ?? "?"}。`,
+          currentVersion: version
+        });
+        setMessage(
+          `已保留当前手工草稿；采用 v${version.versionNumber} 为基线后可继续核对和保存。`
+        );
+      } else {
+        setConflict(null);
+        setMessage(`AI 优化已保存为 v${version.versionNumber}。`);
+      }
     } catch (error) {
       setErrorMessage(
         error instanceof Error

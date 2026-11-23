@@ -13,6 +13,7 @@ const topics = Array.from({ length: 6 }, (_, index) => ({
   ]
 }));
 const failedReportRounds = new Set();
+const failedOptimizationResumes = new Set();
 
 const modelGateway = {
   async complete(input) {
@@ -144,11 +145,18 @@ const modelGateway = {
       });
     }
     if (input.purpose === "resume") {
+      if (
+        payload.baseResume.markdown.includes("E2E_OPTIMIZATION_RETRY") &&
+        !failedOptimizationResumes.has(payload.baseResume.versionId)
+      ) {
+        failedOptimizationResumes.add(payload.baseResume.versionId);
+        throw new Error("Synthetic optimization failure");
+      }
       return JSON.stringify({
         citedAnswerIds: (payload.evidence ?? []).map((item) => item.answerId),
         markdown:
           `${payload.baseResume.markdown}\n` +
-          "- 在合成项目中主导容量治理，负责可靠性评审。"
+          "- 优化表述：负责交易系统的可靠性与容量治理。"
       });
     }
     const prompts = payload.prompts.filter(
