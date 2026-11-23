@@ -6,9 +6,17 @@ import {
   APP_ID,
   PROTOCOL_VERSION,
   type ApiErrorResponse,
-  type HealthResponse
+  type ArchiveResumeRequest,
+  type CreateResumeRequest,
+  type HealthResponse,
+  type ResumeListResponse,
+  type SaveResumeVersionInput
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
+import {
+  ResumeServiceError,
+  type ResumeStore
+} from "./resumes.js";
 
 export const MAX_REQUEST_BYTES = 64 * 1024;
 
@@ -33,7 +41,8 @@ export class ApiRequestError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
-    message: string
+    message: string,
+    readonly details?: Record<string, unknown>
   ) {
     super(message);
     this.name = "ApiRequestError";
@@ -43,6 +52,7 @@ export class ApiRequestError extends Error {
 export interface ApiHandlerContext {
   workspaceId: string;
   database: LocalDatabase;
+  resumes: ResumeStore;
 }
 
 export type ApiHandler = (
@@ -192,16 +202,72 @@ export function sendApiError(
   response: ServerResponse,
   status: number,
   code: string,
-  message: string
+  message: string,
+  details?: Record<string, unknown>
 ): void {
   const payload: ApiErrorResponse = {
-    error: { code, message }
+    error: { ...details, code, message }
   };
   sendJson(response, status, payload);
 }
 
+function readJsonObject(body: Buffer): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body.toString("utf8"));
+  } catch {
+    throw new ApiRequestError(400, "INVALID_JSON", "Request body must be valid JSON");
+  }
+
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new ApiRequestError(
+      400,
+      "INVALID_JSON",
+      "Request body must be a JSON object"
+    );
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function assertMethod(
+  request: IncomingMessage,
+  expected: "GET" | "POST"
+): void {
+  if ((request.method ?? "GET").toUpperCase() !== expected) {
+    throw new ApiRequestError(
+      405,
+      "METHOD_NOT_ALLOWED",
+      `Only ${expected} is supported for this endpoint`
+    );
+  }
+}
+
+function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    throw new ApiRequestError(404, "NOT_FOUND", "API endpoint not found");
+  }
+}
+
+function withResumeErrors<T>(operation: () => T): T {
+  try {
+    return operation();
+  } catch (error) {
+    if (error instanceof ResumeServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    throw error;
+  }
+}
+
 export function createApiHandler(context: ApiHandlerContext): ApiHandler {
-  return async (request, response) => {
+  return async (request, response, body) => {
     const requestUrl = new URL(
       request.url ?? "/",
       `http://${request.headers.host ?? "127.0.0.1"}`
@@ -226,6 +292,76 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
         workspaceId: context.workspaceId
       };
       sendJson(response, 200, payload);
+      return true;
+    }
+
+    if (requestUrl.pathname === "/api/resumes") {
+      if ((request.method ?? "GET").toUpperCase() === "GET") {
+        const payload: ResumeListResponse = withResumeErrors(() =>
+          context.resumes.listResumes()
+        );
+        sendJson(response, 200, payload);
+        return true;
+      }
+
+      assertMethod(request, "POST");
+      const requestBody = readJsonObject(body) as unknown as CreateResumeRequest;
+      const resume = withResumeErrors(() =>
+        context.resumes.createResume(requestBody)
+      );
+      sendJson(response, 201, resume);
+      return true;
+    }
+
+    const match = requestUrl.pathname.match(
+      /^\/api\/resumes\/([^/]+)(?:\/(versions)(?:\/([^/]+))?|(\/archive))?$/
+    );
+    if (match) {
+      const resumeId = decodePathSegment(match[1]!);
+      const versionCollection = match[2] === "versions";
+      const versionId = match[3] ? decodePathSegment(match[3]) : undefined;
+      const archive = match[4] === "/archive";
+
+      if (versionCollection && versionId === undefined) {
+        assertMethod(request, "POST");
+        const requestBody = readJsonObject(body);
+        const version = withResumeErrors(() =>
+          context.resumes.saveResumeVersion({
+            resumeId,
+            baseVersionId: requestBody.baseVersionId as string,
+            markdown: requestBody.markdown as string,
+            requestId: requestBody.requestId as string
+          } satisfies SaveResumeVersionInput)
+        );
+        sendJson(response, 200, version);
+        return true;
+      }
+
+      if (versionCollection && versionId !== undefined) {
+        assertMethod(request, "GET");
+        const version = withResumeErrors(() =>
+          context.resumes.readVersion(resumeId, versionId)
+        );
+        sendJson(response, 200, version);
+        return true;
+      }
+
+      if (archive) {
+        assertMethod(request, "POST");
+        const requestBody = readJsonObject(body) as unknown as ArchiveResumeRequest;
+        const resume = withResumeErrors(() =>
+          context.resumes.archiveResume({
+            resumeId,
+            requestId: requestBody.requestId
+          })
+        );
+        sendJson(response, 200, resume);
+        return true;
+      }
+
+      assertMethod(request, "GET");
+      const resume = withResumeErrors(() => context.resumes.readResume(resumeId));
+      sendJson(response, 200, resume);
       return true;
     }
 

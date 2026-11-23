@@ -1,7 +1,11 @@
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 
-import { openLocalDatabase, type LocalDatabase } from "./db.js";
+import {
+  LOCAL_OWNER_ID,
+  openLocalDatabase,
+  type LocalDatabase
+} from "./db.js";
 import {
   ApiRequestError,
   assertLocalRequest,
@@ -10,6 +14,7 @@ import {
   sendApiError,
   serveStaticFile
 } from "./http.js";
+import { createResumeStore } from "./resumes.js";
 import { resolveWorkspaceIdentity } from "./workspace.js";
 
 export const DEFAULT_PORT = 4185;
@@ -81,7 +86,8 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
   const staticDir = resolve(process.cwd(), "dist", "web");
   const apiHandler = createApiHandler({
     workspaceId: workspace.id,
-    database
+    database,
+    resumes: createResumeStore(database, { ownerId: LOCAL_OWNER_ID })
   });
   let localPort = 0;
 
@@ -110,7 +116,13 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
           request.pause();
           response.shouldKeepAlive = false;
         }
-        sendApiError(response, error.status, error.code, error.message);
+        sendApiError(
+          response,
+          error.status,
+          error.code,
+          error.message,
+          error.details
+        );
         return;
       }
 

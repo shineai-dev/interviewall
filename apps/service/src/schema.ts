@@ -105,6 +105,82 @@ const migrations: Migration[] = [
           ON workspace_owners(owner_id);
       `);
     }
+  },
+  {
+    version: 3,
+    name: "resume_library",
+    apply(database) {
+      database.exec(`
+        CREATE TABLE resumes (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+          latest_version_id TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          archived_at INTEGER,
+          UNIQUE (id, owner_id),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (latest_version_id, id, owner_id)
+            REFERENCES resume_versions(id, resume_id, owner_id)
+            DEFERRABLE INITIALLY DEFERRED
+        );
+
+        CREATE TABLE resume_versions (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          resume_id TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          version_number INTEGER NOT NULL CHECK (version_number > 0),
+          base_version_id TEXT,
+          markdown TEXT NOT NULL,
+          source TEXT NOT NULL CHECK (source = 'manual'),
+          created_at INTEGER NOT NULL,
+          UNIQUE (id, resume_id, owner_id),
+          UNIQUE (resume_id, version_number),
+          FOREIGN KEY (resume_id, owner_id)
+            REFERENCES resumes(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (base_version_id, resume_id, owner_id)
+            REFERENCES resume_versions(id, resume_id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE TRIGGER resume_versions_append_only_update
+        BEFORE UPDATE ON resume_versions
+        BEGIN
+          SELECT RAISE(ABORT, 'resume versions are append-only');
+        END;
+
+        CREATE TRIGGER resume_versions_append_only_delete
+        BEFORE DELETE ON resume_versions
+        BEGIN
+          SELECT RAISE(ABORT, 'resume versions are append-only');
+        END;
+
+        CREATE TABLE request_receipts (
+          owner_id TEXT NOT NULL,
+          operation TEXT NOT NULL CHECK (length(operation) > 0),
+          request_id TEXT NOT NULL CHECK (length(request_id) > 0),
+          request_hash TEXT NOT NULL CHECK (length(request_hash) > 0),
+          result_json TEXT NOT NULL CHECK (json_valid(result_json)),
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (owner_id, operation, request_id),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE INDEX resumes_owner_updated_idx
+          ON resumes(owner_id, archived_at, updated_at DESC);
+
+        CREATE INDEX resume_versions_resume_created_idx
+          ON resume_versions(resume_id, version_number DESC);
+      `);
+    }
   }
 ];
 

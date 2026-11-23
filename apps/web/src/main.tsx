@@ -2,6 +2,7 @@ import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import type { HealthResponse } from "../../../packages/contracts/src/index.js";
+import { ResumeLibrary } from "./resumes/ResumeLibrary.js";
 import "./styles.css";
 
 type ConnectionState =
@@ -35,31 +36,49 @@ function App() {
   }, []);
 
   return (
-    <main className="shell">
-      <section className="intro" aria-labelledby="page-title">
-        <p className="eyebrow">Local interview practice</p>
-        <h1 id="page-title">InterviewAll</h1>
-        <p className="summary">
-          本地面试练习工作台，数据留在自己的 Windows 工作区。
-        </p>
-      </section>
-
-      <section className="status-card" aria-live="polite">
-        <div
-          className={`status-dot status-dot--${connection.status}`}
-          aria-hidden="true"
-        />
-        <div>
-          <h2>本地服务</h2>
-          <p>
-            {connection.status === "checking" && "正在连接同源服务…"}
-            {connection.status === "connected" &&
-              `已连接 · 协议 v${connection.health.protocolVersion}`}
-            {connection.status === "unavailable" &&
-              "暂未连接。请启动本地服务后刷新。"}
-          </p>
+    <main className="app-shell">
+      <header className="app-header">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">IA</span>
+          <div>
+            <p className="eyebrow">InterviewAll · 本地工作台</p>
+            <h1 id="page-title">简历先清楚，模拟才有依据。</h1>
+          </div>
         </div>
-      </section>
+        <section className="status-card" aria-live="polite">
+          <div
+            className={`status-dot status-dot--${connection.status}`}
+            aria-hidden="true"
+          />
+          <div>
+            <strong>本地服务</strong>
+            <p>
+              {connection.status === "checking" && "正在连接…"}
+              {connection.status === "connected" &&
+                `已连接 · 协议 v${connection.health.protocolVersion}`}
+              {connection.status === "unavailable" &&
+                "暂未连接，请启动本地服务后刷新。"}
+            </p>
+          </div>
+        </section>
+      </header>
+
+      {connection.status === "connected" ? (
+        <ResumeLibrary />
+      ) : (
+        <section className="service-gate" aria-live="polite">
+          <h2>
+            {connection.status === "checking"
+              ? "正在读取本地工作区"
+              : "本地服务尚未连接"}
+          </h2>
+          <p>
+            {connection.status === "checking"
+              ? "简历库将在连接完成后显示。"
+              : "运行 npm run serve 后刷新此页。"}
+          </p>
+        </section>
+      )}
     </main>
   );
 }

@@ -9,7 +9,7 @@ import {
   type WorkspaceIdentity
 } from "./workspace.js";
 
-const LOCAL_OWNER_ID = "local-owner";
+export const LOCAL_OWNER_ID = "local-owner";
 
 export type SynchronousResult<T> = T extends PromiseLike<unknown> ? never : T;
 
