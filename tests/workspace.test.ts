@@ -181,9 +181,14 @@ describe("local workspace service", () => {
     });
 
     const foreignHostResponse = await call(port, {
-      method: "GET",
+      method: "POST",
       path: "/api/health",
-      headers: { Host: `example.invalid:${port}` }
+      headers: {
+        Host: `example.invalid:${port}`,
+        Origin: server.origin,
+        "Content-Type": "application/json"
+      },
+      body: "{}"
     });
     expect(foreignHostResponse.status).toBe(403);
     expect(JSON.parse(foreignHostResponse.body)).toMatchObject({
@@ -273,6 +278,39 @@ describe("local workspace service", () => {
     });
   });
 
+  it("rejects a same-path binding with the wrong workspace ID", async () => {
+    const dataDir = await createWorkspace();
+    const first = await startWorkspace(dataDir);
+    await stopWorkspace(first);
+
+    const database = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    try {
+      database
+        .prepare("UPDATE workspace_owners SET workspace_id = ?")
+        .run("ws_same_path_wrong_id");
+    } finally {
+      database.close();
+    }
+
+    let unexpectedServer: LocalServer | undefined;
+    let rejection: unknown;
+    try {
+      unexpectedServer = await startServer({ dataDir, port: 0 });
+      servers.add(unexpectedServer);
+    } catch (error) {
+      rejection = error;
+    }
+
+    if (unexpectedServer) {
+      await stopWorkspace(unexpectedServer);
+    }
+
+    expect(rejection).toMatchObject({
+      name: "WorkspaceBindingError",
+      code: "WORKSPACE_BINDING_MISMATCH"
+    });
+  });
+
   it("rejects a streamed body as soon as it crosses the request limit", async () => {
     const server = await startWorkspace(await createWorkspace());
     const port = Number(new URL(server.origin).port);
@@ -323,7 +361,7 @@ describe("local workspace service", () => {
     });
   });
 
-  it("rejects promise transactions and rolls back failed callbacks", () => {
+  it("blocks async transaction bodies before invocation and rolls back failures", async () => {
     const database = new DatabaseSync(":memory:");
     try {
       database.exec("CREATE TABLE transaction_probe (value TEXT NOT NULL)");
@@ -339,18 +377,60 @@ describe("local workspace service", () => {
         database.prepare("SELECT COUNT(*) AS count FROM transaction_probe").get()
       ).toEqual({ count: 0 });
 
-      const asyncOperation = (() => Promise.resolve("late")) as unknown as (
-        connection: DatabaseSync
-      ) => string;
-      expect(() => runInTransaction(database, asyncOperation)).toThrow(
-        /callbacks? must be synchronous/i
-      );
+      let asyncBodyInvoked = false;
+      const asyncOperation = async (connection: DatabaseSync) => {
+        asyncBodyInvoked = true;
+        await Promise.resolve();
+        connection
+          .prepare("INSERT INTO transaction_probe (value) VALUES (?)")
+          .run("after-await");
+      };
 
-      if (false) {
-        // @ts-expect-error Promise callbacks are outside the transaction contract
-        runInTransaction(database, async () => "late");
+      let operationThrew = false;
+      try {
+        // @ts-expect-error Async callbacks are outside the transaction contract
+        runInTransaction(database, asyncOperation);
+      } catch {
+        operationThrew = true;
       }
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(asyncBodyInvoked).toBe(false);
+      expect(operationThrew).toBe(true);
+      expect(
+        database.prepare("SELECT COUNT(*) AS count FROM transaction_probe").get()
+      ).toEqual({ count: 0 });
     } finally {
+      database.close();
+    }
+  });
+
+  it("contains rejected thenables without unhandledRejection", async () => {
+    const database = new DatabaseSync(":memory:");
+    const unhandledRejections: unknown[] = [];
+    const handleUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", handleUnhandledRejection);
+
+    try {
+      const thenableOperation = () => Promise.reject(new Error("unexpected thenable"));
+      let operationThrew = false;
+
+      try {
+        // @ts-expect-error Promise results are outside the transaction contract
+        runInTransaction(database, thenableOperation);
+      } catch (error) {
+        operationThrew = error instanceof TypeError;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(operationThrew).toBe(true);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", handleUnhandledRejection);
       database.close();
     }
   });

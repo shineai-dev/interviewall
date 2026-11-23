@@ -1,11 +1,11 @@
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isAsyncFunction } from "node:util/types";
 
 import { migrateDatabase } from "./schema.js";
 import {
   WorkspaceBindingError,
-  normalizeWorkspacePath,
   type WorkspaceIdentity
 } from "./workspace.js";
 
@@ -34,21 +34,28 @@ interface WorkspaceBindingRow {
 }
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "then" in value &&
-    typeof value.then === "function"
-  );
+  if (
+    (typeof value !== "object" && typeof value !== "function") ||
+    value === null
+  ) {
+    return false;
+  }
+
+  return typeof (value as { then?: unknown }).then === "function";
 }
 
 export function runInTransaction<T>(
   database: DatabaseSync,
   operation: (database: DatabaseSync) => SynchronousResult<T>
 ): T {
+  if (isAsyncFunction(operation)) {
+    throw new TypeError("Transaction callbacks cannot be async");
+  }
+
   const execute = (): T => {
     const result = operation(database);
     if (isPromiseLike(result)) {
+      void Promise.resolve(result).catch(() => undefined);
       throw new TypeError("Transaction callbacks must be synchronous");
     }
     return result;
@@ -80,9 +87,7 @@ function readWorkspaceBinding(database: DatabaseSync): WorkspaceBindingRow | und
 function bindWorkspace(
   database: DatabaseSync,
   workspace: WorkspaceIdentity,
-  now: number,
-  legacyAliasPath?: string,
-  expectedLegacyBinding?: WorkspaceBindingRow
+  now: number
 ): void {
   runInTransaction(database, (connection) => {
     connection
@@ -115,53 +120,11 @@ function bindWorkspace(
       return;
     }
 
-    if (
-      legacyAliasPath === workspace.normalizedPath &&
-      expectedLegacyBinding?.workspace_id === binding.workspace_id &&
-      expectedLegacyBinding.normalized_path === binding.normalized_path
-    ) {
-      connection
-        .prepare(`
-          UPDATE workspace_owners
-          SET workspace_id = ?, normalized_path = ?
-          WHERE singleton_id = 1
-        `)
-        .run(workspace.id, workspace.normalizedPath);
-      return;
-    }
-
     throw new WorkspaceBindingError(
       "WORKSPACE_BINDING_MISMATCH",
       "The database is already bound to a different workspace"
     );
   });
-}
-
-async function validateWorkspaceBinding(
-  database: DatabaseSync,
-  workspace: WorkspaceIdentity,
-  now: number
-): Promise<void> {
-  const initialBinding = readWorkspaceBinding(database);
-  if (
-    !initialBinding ||
-    (initialBinding.workspace_id === workspace.id &&
-      initialBinding.normalized_path === workspace.normalizedPath)
-  ) {
-    bindWorkspace(database, workspace, now);
-    return;
-  }
-
-  let legacyAliasPath: string | undefined;
-  try {
-    legacyAliasPath = normalizeWorkspacePath(
-      await realpath(initialBinding.normalized_path)
-    );
-  } catch {
-    legacyAliasPath = undefined;
-  }
-
-  bindWorkspace(database, workspace, now, legacyAliasPath, initialBinding);
 }
 
 export async function openLocalDatabase(
@@ -175,14 +138,14 @@ export async function openLocalDatabase(
   try {
     connection.exec(`
       PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
     `);
 
     const now = options.now ?? Date.now();
     migrateDatabase(connection, now);
-    await validateWorkspaceBinding(connection, options.workspace, now);
+    bindWorkspace(connection, options.workspace, now);
   } catch (error) {
     connection.close();
     throw error;
