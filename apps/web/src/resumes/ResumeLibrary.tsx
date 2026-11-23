@@ -29,6 +29,7 @@ import {
   type PendingMutation
 } from "./pending.js";
 import {
+  mergeDetailSummary,
   reconcileConflictRecovery,
   reconcileSaveRefresh
 } from "./sync.js";
@@ -153,13 +154,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
         draft);
 
   function replaceSummary(nextDetail: ResumeDetail): void {
-    const summary = summaryOf(nextDetail);
-    setResumes((current) => {
-      const exists = current.some((resume) => resume.id === summary.id);
-      return exists
-        ? current.map((resume) => (resume.id === summary.id ? summary : resume))
-        : [summary, ...current];
-    });
+    setResumes((current) => mergeDetailSummary(current, nextDetail));
   }
 
   function updateDraft(value: string): void {
@@ -377,6 +372,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
       pendingSaveRef.current = null;
 
       const refreshed = await readResume(requestedResumeId);
+      replaceSummary(refreshed);
       const decision = reconcileSaveRefresh({
         requestedResumeId,
         activeResumeId: activeResumeIdRef.current,
@@ -439,6 +435,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
         setErrorMessage(error.message);
         try {
           const latest = await readResume(requestedResumeId);
+          replaceSummary(latest);
           if (
             activeResumeIdRef.current === requestedResumeId &&
             detailRevisionRef.current === capturedDetailRevision
@@ -522,6 +519,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
       const archived = await archiveResume(requestedResumeId, {
         requestId: nextRequestId()
       });
+      replaceSummary(archived);
       if (
         activeResumeIdRef.current !== requestedResumeId ||
         detailRevisionRef.current !== capturedDetailRevision

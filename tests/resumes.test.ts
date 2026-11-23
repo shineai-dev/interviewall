@@ -25,12 +25,14 @@ import {
   isAmbiguousMutationFailure
 } from "../apps/web/src/resumes/pending.js";
 import {
+  mergeDetailSummary,
   reconcileConflictRecovery,
   reconcileSaveRefresh
 } from "../apps/web/src/resumes/sync.js";
 import type {
   ResumeDetail,
   ResumeListResponse,
+  ResumeSummary,
   ResumeVersion,
   ResumeVersionConflictResponse
 } from "../packages/contracts/src/index.js";
@@ -890,5 +892,108 @@ describe("resume presentation", () => {
       beforeId: "version-3",
       afterId: "version-4"
     });
+  });
+
+  it("merges an offscreen resume mutation without replacing the active editor", () => {
+    const aV1 = {
+      id: "resume-a",
+      name: "简历 A",
+      latestVersionId: "a-v1",
+      latestVersionNumber: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      archivedAt: null
+    } satisfies ResumeSummary;
+    const aV2 = {
+      ...aV1,
+      latestVersionId: "a-v2",
+      latestVersionNumber: 2,
+      updatedAt: 2,
+      versions: [
+        {
+          id: "a-v1",
+          resumeId: "resume-a",
+          versionNumber: 1,
+          baseVersionId: null,
+          markdown: "A v1",
+          source: "manual" as const,
+          createdAt: 1
+        },
+        {
+          id: "a-v2",
+          resumeId: "resume-a",
+          versionNumber: 2,
+          baseVersionId: "a-v1",
+          markdown: "A v2",
+          source: "manual" as const,
+          createdAt: 2
+        }
+      ]
+    } satisfies ResumeDetail;
+    const b = {
+      id: "resume-b",
+      name: "简历 B",
+      latestVersionId: "b-v1",
+      latestVersionNumber: 1,
+      createdAt: 2,
+      updatedAt: 2,
+      archivedAt: null
+    } satisfies ResumeSummary;
+    const bDraft = "B 的未保存草稿";
+    let activeResumeId = b.id;
+    let activeDraft = bDraft;
+    let resumes: ResumeSummary[] = [aV1, b];
+
+    resumes = mergeDetailSummary(resumes, aV2);
+    const saveDecision = reconcileSaveRefresh({
+      requestedResumeId: aV1.id,
+      activeResumeId,
+      capturedDetailRevision: 7,
+      activeDetailRevision: 7,
+      submittedMarkdown: "A v2",
+      currentDraft: "unused while offscreen",
+      capturedBeforeVersionId: "a-v1",
+      capturedAfterVersionId: "a-v1",
+      activeBeforeVersionId: "b-v1",
+      activeAfterVersionId: "b-v1",
+      savedVersionId: "a-v2",
+      latest: aV2
+    });
+
+    if (saveDecision.acceptDetail) {
+      activeResumeId = aV2.id;
+      activeDraft = aV2.versions[1]!.markdown;
+    }
+
+    expect(activeResumeId).toBe(b.id);
+    expect(activeDraft).toBe(bDraft);
+    expect(resumes.find((resume) => resume.id === aV1.id)).toMatchObject({
+      latestVersionId: "a-v2",
+      latestVersionNumber: 2,
+      archivedAt: null
+    });
+
+    const aArchived = {
+      ...aV2,
+      updatedAt: 3,
+      archivedAt: 3
+    } satisfies ResumeDetail;
+    resumes = mergeDetailSummary(resumes, aArchived);
+    resumes = mergeDetailSummary(resumes, aV2);
+
+    expect(resumes.filter((resume) => resume.archivedAt === null)).toEqual([b]);
+    expect(resumes.filter((resume) => resume.archivedAt !== null)).toEqual([
+      {
+        id: "resume-a",
+        name: "简历 A",
+        latestVersionId: "a-v2",
+        latestVersionNumber: 2,
+        createdAt: 1,
+        updatedAt: 3,
+        archivedAt: 3
+      }
+    ]);
+    expect(activeResumeId).toBe(b.id);
+    expect(activeDraft).toBe(bDraft);
   });
 });
