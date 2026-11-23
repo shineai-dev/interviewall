@@ -27,6 +27,7 @@ import type {
 import type { LocalDatabase } from "./db.js";
 import {
   isRoundReminderDue,
+  openPauseOverlapMs,
   promptElapsedMs,
   readClock,
   ROUND_REMINDER_MS,
@@ -403,7 +404,7 @@ function topicStatus(
     if (answers.length > 0) {
       return "answered";
     }
-    if (prompts.length > 0) {
+    if (prompts.some((prompt) => prompt.shownAt !== null)) {
       return "unanswered";
     }
     return "unasked";
@@ -750,7 +751,11 @@ export class RoundStore {
         timingStartedAt === null
           ? 0
           : round.paused_total_ms +
-            (round.paused_at === null ? 0 : now - round.paused_at),
+            openPauseOverlapMs(
+              timingStartedAt,
+              round.paused_at,
+              now
+            ),
       roundElapsedMs:
         timingStartedAt === null
           ? 0
@@ -775,7 +780,11 @@ export class RoundStore {
           ? null
           : timingStartedAt +
             round.paused_total_ms +
-            (round.paused_at === null ? 0 : now - round.paused_at) +
+            openPauseOverlapMs(
+              timingStartedAt,
+              round.paused_at,
+              now
+            ) +
             ROUND_REMINDER_MS,
       reminderDue:
         timingStartedAt !== null &&
@@ -1501,9 +1510,7 @@ export class RoundStore {
           UPDATE round_prompts
           SET
             status = 'skipped',
-            prompt_paused_at = NULL,
-            submitted_at = NULL,
-            elapsed_ms = NULL
+            prompt_paused_at = NULL
           WHERE id = ? AND round_id = ? AND owner_id = ?
         `)
         .run(promptToSkip.id, roundId, this.ownerId);
@@ -1723,10 +1730,11 @@ export class RoundStore {
       }
 
       const now = readClock(this.now);
-      const pausedFor =
-        round.timing_started_at === null
-          ? 0
-          : Math.max(0, now - round.paused_at);
+      const pausedFor = openPauseOverlapMs(
+        round.timing_started_at,
+        round.paused_at,
+        now
+      );
       database
         .prepare(`
           UPDATE interview_rounds
@@ -1802,10 +1810,11 @@ export class RoundStore {
       const round = this.requireRound(database, roundId);
       const now = readClock(this.now);
       if (round.status !== "ended") {
-        const pausedFor =
-          round.timing_started_at === null || round.paused_at === null
-            ? 0
-            : Math.max(0, now - round.paused_at);
+        const pausedFor = openPauseOverlapMs(
+          round.timing_started_at,
+          round.paused_at,
+          now
+        );
         database
           .prepare(`
             UPDATE round_prompts
@@ -2029,6 +2038,13 @@ export class RoundStore {
       }
       this.activeControllers.delete(roundId);
 
+      if (!this.isClaimCurrent(roundId, claim.token)) {
+        if (this.hasPendingJob(roundId)) {
+          continue;
+        }
+        return;
+      }
+
       let shouldContinue: boolean;
       try {
         shouldContinue =
@@ -2037,6 +2053,9 @@ export class RoundStore {
             : this.commitQuestion(roundId, claim.token, raw);
       } catch {
         this.recordGenerationFailure(roundId, claim.token);
+        if (this.hasPendingJob(roundId)) {
+          continue;
+        }
         return;
       }
       if (!shouldContinue) {
@@ -2046,6 +2065,13 @@ export class RoundStore {
         return;
       }
     }
+  }
+
+  private isClaimCurrent(roundId: string, token: string): boolean {
+    return this.database.transaction((database) => {
+      const job = this.readJob(database, roundId);
+      return job?.status === "in_flight" && job.token === token;
+    });
   }
 
   private claimPendingJob(
@@ -2061,14 +2087,24 @@ export class RoundStore {
         !round ||
         !job ||
         round.status === "ended" ||
-        round.status === "paused" ||
-        (job.status !== "pending" && job.status !== "failed")
+        round.status === "paused"
+      ) {
+        return undefined;
+      }
+
+      const now = readClock(this.now);
+      const expiredInFlight =
+        job.status === "in_flight" &&
+        (job.lease_expires_at === null || job.lease_expires_at <= now);
+      if (
+        job.status !== "pending" &&
+        job.status !== "failed" &&
+        !expiredInFlight
       ) {
         return undefined;
       }
 
       const token = `attempt_${this.newId()}`;
-      const now = readClock(this.now);
       const result = database
         .prepare(`
           UPDATE round_generation_jobs
@@ -2081,7 +2117,13 @@ export class RoundStore {
             last_error = NULL,
             updated_at = ?
           WHERE round_id = ? AND owner_id = ?
-            AND status IN ('pending', 'failed')
+            AND (
+              status IN ('pending', 'failed')
+              OR (
+                status = 'in_flight'
+                AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+              )
+            )
         `)
         .run(
           token,
@@ -2089,7 +2131,8 @@ export class RoundStore {
           now + GENERATION_LEASE_MS,
           now,
           roundId,
-          this.ownerId
+          this.ownerId,
+          now
         );
       if (Number(result.changes) !== 1) {
         return undefined;

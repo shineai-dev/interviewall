@@ -49,6 +49,7 @@ class DeterministicModel implements ModelGateway {
       failQuestionNumbers?: number[];
       blockFirstPlan?: boolean;
       blockQuestionAt?: number;
+      malformedQuestionAfterAbort?: boolean;
       completeFirstQuestionOnce?: boolean;
     } = {}
   ) {
@@ -115,14 +116,25 @@ class DeterministicModel implements ModelGateway {
       this.questionCalls += 1;
       if (this.options.blockQuestionAt === this.questionCalls) {
         this.signalQuestionStarted!();
+        let aborted = false;
         await new Promise<void>((resolve, reject) => {
           this.releaseBlockedQuestion = resolve;
           signal.addEventListener(
             "abort",
-            () => reject(new Error("synthetic question aborted")),
+            () => {
+              if (this.options.malformedQuestionAfterAbort) {
+                aborted = true;
+                resolve();
+                return;
+              }
+              reject(new Error("synthetic question aborted"));
+            },
             { once: true }
           );
         });
+        if (aborted) {
+          return '{"version":1,"action":"ask"}';
+        }
       }
       if (this.questionCalls <= (this.options.failQuestions ?? 0)) {
         throw new Error("synthetic question failure");
@@ -859,7 +871,51 @@ describe("interviews and recoverable rounds", () => {
     expect(reminder.timing.reminderDue).toBe(true);
   });
 
-  it("finishes early with unanswered and unasked topics distinguished", async () => {
+  it("counts only pause time after the first actual exposure", async () => {
+    const clock = { value: 1_000 };
+    const server = await startWorkspace(await createWorkspace(), {
+      modelGateway: new DeterministicModel(),
+      now: () => clock.value
+    });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await startRound(port, interview.id);
+
+    clock.value = 2_000;
+    const paused = await callJson<RoundDetail>(port, {
+      path: `/api/rounds/${round.id}/pause`,
+      body: { requestId: "pause-before-show" } satisfies RoundControlRequest
+    });
+    expect(paused.status).toBe(200);
+    expect(paused.data.timing.startedAt).toBeNull();
+    expect(paused.data.timing.pausedMs).toBe(0);
+
+    clock.value = 3_000;
+    const shownWhilePaused = await showCurrentPrompt(port, paused.data);
+    expect(shownWhilePaused.currentPrompt?.shownAt).toBe(3_000);
+    expect(shownWhilePaused.timing.startedAt).toBe(3_000);
+    expect(shownWhilePaused.timing.roundElapsedMs).toBe(0);
+    expect(shownWhilePaused.timing.pausedMs).toBe(0);
+    expect(shownWhilePaused.timing.reminderAt).toBe(3_603_000);
+
+    clock.value = 8_000;
+    const resumed = await callJson<RoundDetail>(port, {
+      path: `/api/rounds/${round.id}/resume`,
+      body: { requestId: "resume-after-paused-show" } satisfies RoundControlRequest
+    });
+    expect(resumed.status).toBe(200);
+    expect(resumed.data.timing.pausedMs).toBe(5_000);
+    expect(resumed.data.timing.roundElapsedMs).toBe(0);
+
+    clock.value = 10_000;
+    const later = await readRound(port, round.id);
+    expect(later.timing.pausedMs).toBe(5_000);
+    expect(later.timing.roundElapsedMs).toBe(2_000);
+    expect(later.timing.promptElapsedMs).toBe(2_000);
+  });
+
+  it("finishes generated but unshown topics as unasked", async () => {
     const server = await startWorkspace(await createWorkspace());
     const port = Number(new URL(server.origin).port);
     const resume = await createResume(port);
@@ -883,9 +939,43 @@ describe("interviews and recoverable rounds", () => {
     expect(finished.data.currentPrompt).toBeNull();
     expect(
       finished.data.plan?.topics.map((topic) => topic.status)
-    ).toEqual(["unanswered", "unasked"]);
+    ).toEqual(["unasked", "unasked"]);
     expect(finished.data.answers).toHaveLength(1);
     expect(active.answers).toHaveLength(1);
+  });
+
+  it("keeps a recovered generated-but-unshown prompt unasked when finished immediately", async () => {
+    const dataDir = await createWorkspace();
+    const first = await startWorkspace(dataDir, {
+      modelGateway: new DeterministicModel()
+    });
+    const firstPort = Number(new URL(first.origin).port);
+    const resume = await createResume(firstPort);
+    const interview = await createInterview(firstPort, resume.id);
+    const round = await startRound(firstPort, interview.id);
+    const generated = JSON.parse(
+      (await answerPrompt(firstPort, round, "重启后首题尚未展示。")).body
+    ) as RoundDetail;
+    expect(generated.currentPrompt?.shownAt).toBeNull();
+    await stopWorkspace(first);
+
+    const recoveryModel = new DeterministicModel();
+    const second = await startWorkspace(dataDir, {
+      modelGateway: recoveryModel
+    });
+    const secondPort = Number(new URL(second.origin).port);
+    const recovered = await readRound(secondPort, round.id);
+    expect(recovered.currentPrompt?.shownAt).toBeNull();
+
+    const finished = await callJson<RoundDetail>(secondPort, {
+      path: `/api/rounds/${round.id}/finish`,
+      body: { requestId: "finish-recovered-hidden-prompt" } satisfies RoundControlRequest
+    });
+    expect(finished.status).toBe(200);
+    expect(
+      finished.data.plan?.topics.map((topic) => topic.status)
+    ).toEqual(["unasked", "unasked"]);
+    expect(recoveryModel.calls).toHaveLength(0);
   });
 
   it("ignores a late model result after the round is finished", async () => {
@@ -948,8 +1038,11 @@ describe("interviews and recoverable rounds", () => {
     expect(skipped.data.prompts.filter((prompt) => prompt.status === "awaiting")).toHaveLength(1);
   });
 
-  it("skips an answered topic while its next follow-up is delayed", async () => {
-    const model = new DeterministicModel({ blockQuestionAt: 2 });
+  it("continues after a malformed obsolete result and preserves skipped answer timing", async () => {
+    const model = new DeterministicModel({
+      blockQuestionAt: 2,
+      malformedQuestionAfterAbort: true
+    });
     const server = await startWorkspace(await createWorkspace(), {
       modelGateway: model
     });
@@ -980,13 +1073,13 @@ describe("interviews and recoverable rounds", () => {
       (detail) => detail.plan?.topics[0]?.status === "skipped",
       "skip while follow-up generation is blocked"
     );
-    model.releaseQuestion();
     const [answerResult, skipResult] = await Promise.all([
       delayedFollowUp,
       skipRequest
     ]);
     expect(answerResult.status, answerResult.body).toBe(200);
     expect(skipResult.status).toBe(200);
+    const afterAnswer = JSON.parse(answerResult.body) as RoundDetail;
     const skipped = JSON.parse(skipResult.body) as RoundDetail;
 
     expect(skipped.plan?.topics[0]?.status).toBe("skipped");
@@ -1003,6 +1096,14 @@ describe("interviews and recoverable rounds", () => {
           prompt.kind === "follow_up"
       )
     ).toBe(false);
+    const answeredPrompt = afterAnswer.prompts.find(
+      (prompt) => prompt.id === answeredRoot.id
+    );
+    const skippedPrompt = skipped.prompts.find(
+      (prompt) => prompt.id === answeredRoot.id
+    );
+    expect(answeredPrompt?.submittedAt).toEqual(expect.any(Number));
+    expect(skippedPrompt?.submittedAt).toBe(answeredPrompt?.submittedAt);
   });
 
   it("returns the stored result for an old answer without advancing a newer job", async () => {
@@ -1161,6 +1262,60 @@ describe("interviews and recoverable rounds", () => {
         stage: "question",
         status: "in_flight"
       });
+    } finally {
+      modelA.releaseQuestion();
+      await Promise.allSettled([pendingAnswer]);
+      await stopWorkspace(first);
+      await stopWorkspace(second);
+    }
+  });
+
+  it("reclaims an expired claim through advance but never an unexpired claim", async () => {
+    const dataDir = await createWorkspace();
+    const clock = { value: 1_000 };
+    const modelA = new DeterministicModel({ blockQuestionAt: 1 });
+    const first = await startWorkspace(dataDir, {
+      modelGateway: modelA,
+      now: () => clock.value
+    });
+    const firstPort = Number(new URL(first.origin).port);
+    const resume = await createResume(firstPort);
+    const interview = await createInterview(firstPort, resume.id);
+    const round = await startRound(firstPort, interview.id);
+    const pendingAnswer = answerPrompt(
+      firstPort,
+      round,
+      "租约过期后由显式推进接管。"
+    );
+    await modelA.questionStarted;
+
+    const modelB = new DeterministicModel();
+    const second = await startWorkspace(dataDir, {
+      modelGateway: modelB,
+      now: () => clock.value
+    });
+    const secondPort = Number(new URL(second.origin).port);
+    try {
+      clock.value = 120_999;
+      const beforeExpiry = await callJson<RoundDetail>(secondPort, {
+        method: "POST",
+        path: `/api/rounds/${round.id}/advance`
+      });
+      expect(beforeExpiry.status).toBe(200);
+      expect(beforeExpiry.data.generation.status).toBe("in_flight");
+      expect(modelB.calls).toHaveLength(0);
+
+      clock.value = 121_001;
+      const reclaimed = await callJson<RoundDetail>(secondPort, {
+        method: "POST",
+        path: `/api/rounds/${round.id}/advance`
+      });
+      expect(reclaimed.status).toBe(200);
+      expect(reclaimed.data.status).toBe("awaiting_answer");
+      expect(reclaimed.data.currentPrompt?.topicId).toBe("topic_1");
+      expect(modelB.calls.map((entry) => entry.purpose)).toEqual([
+        "question"
+      ]);
     } finally {
       modelA.releaseQuestion();
       await Promise.allSettled([pendingAnswer]);

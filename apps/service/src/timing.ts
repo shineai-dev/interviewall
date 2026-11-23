@@ -10,6 +10,17 @@ export function readClock(now: Clock): number {
   return value;
 }
 
+export function openPauseOverlapMs(
+  startedAt: number | null,
+  pausedAt: number | null,
+  now: number
+): number {
+  if (startedAt === null || pausedAt === null) {
+    return 0;
+  }
+  return Math.max(0, now - Math.max(startedAt, pausedAt));
+}
+
 export function elapsedOutsidePauses(
   startedAt: number,
   endedAt: number,
