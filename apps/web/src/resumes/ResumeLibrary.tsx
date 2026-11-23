@@ -547,15 +547,29 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     if (!detail) {
       return;
     }
+    const requestedResumeId = detail.id;
+    const capturedSelectionEpoch = selectionEpochRef.current;
+    const capturedDetailRevision = detailRevisionRef.current;
+    const previousBase = detail.versions.find(
+      (item) => item.id === baseVersionId
+    );
+    const preserveManualDraft =
+      pendingSaveRef.current !== null ||
+      (previousBase !== undefined &&
+        draftRef.current !== previousBase.markdown);
     try {
-      const refreshed = await readResume(detail.id);
-      const previousBase = detail.versions.find(
-        (item) => item.id === baseVersionId
-      );
-      const preserveManualDraft =
-        pendingSaveRef.current !== null ||
-        (previousBase !== undefined &&
-          draftRef.current !== previousBase.markdown);
+      const refreshed = await readResume(requestedResumeId);
+      replaceSummary(refreshed);
+      if (
+        activeResumeIdRef.current !== requestedResumeId ||
+        selectionEpochRef.current !== capturedSelectionEpoch ||
+        detailRevisionRef.current !== capturedDetailRevision
+      ) {
+        setMessage(
+          `「${refreshed.name}」已保存为 v${version.versionNumber}，当前选择保持不变。`
+        );
+        return;
+      }
       applyDetail(refreshed, {
         baseVersionId: preserveManualDraft ? baseVersionId : version.id,
         preferredAfterVersionId: version.id,

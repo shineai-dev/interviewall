@@ -362,7 +362,6 @@ function factSegments(markdown: string): string[] {
         .trim();
       if (
         normalized === "" ||
-        /^#{1,6}\s/.test(line.trim()) ||
         /^```/.test(normalized) ||
         /^[-:| ]+$/.test(normalized)
       ) {
@@ -401,6 +400,52 @@ function numbersIn(value: string): string[] {
   return value.normalize("NFKC").match(/\d+(?:\.\d+)?%?/g) ?? [];
 }
 
+interface QuantifiedContext {
+  anchor: string;
+  number: string;
+}
+
+function metricAnchorBefore(value: string): string {
+  const normalized = value.normalize("NFKC").toLowerCase();
+  const englishWords = [
+    ...normalized.matchAll(/[a-z][a-z0-9+#.-]*/g)
+  ].map((match) => match[0]);
+  for (let index = englishWords.length - 1; index >= 0; index -= 1) {
+    const word = englishWords[index]!;
+    if (!ENGLISH_STOP_WORDS.has(word)) {
+      return word;
+    }
+  }
+  const hanContext = normalized.match(/([\p{Script=Han}]{2,3})\s*$/u);
+  return hanContext?.[1] ?? "";
+}
+
+function quantifiedContexts(value: string): QuantifiedContext[] {
+  const normalized = value.normalize("NFKC").toLowerCase();
+  return [...normalized.matchAll(/\d+(?:\.\d+)?%?/g)].map((match) => ({
+    anchor: metricAnchorBefore(
+      normalized.slice(0, match.index ?? 0)
+    ),
+    number: match[0]
+  }));
+}
+
+function supportsQuantifiedContexts(fact: string, source: string): boolean {
+  const factContexts = quantifiedContexts(fact);
+  if (factContexts.length === 0) {
+    return true;
+  }
+  const sourceContexts = quantifiedContexts(source);
+  return factContexts.every((factContext) =>
+    sourceContexts.some(
+      (sourceContext) =>
+        sourceContext.number === factContext.number &&
+        sourceContext.anchor !== "" &&
+        sourceContext.anchor === factContext.anchor
+    )
+  );
+}
+
 function sourceSupportsFact(fact: string, source: string): boolean {
   const normalizedFact = fact
     .normalize("NFKC")
@@ -412,12 +457,18 @@ function sourceSupportsFact(fact: string, source: string): boolean {
     .toLowerCase()
     .replace(/\s+/g, " ")
     .trim();
+  const factNumbers = numbersIn(normalizedFact);
+  if (
+    factNumbers.length > 0 &&
+    !supportsQuantifiedContexts(normalizedFact, normalizedSource)
+  ) {
+    return false;
+  }
   if (
     normalizedFact === "" ||
     normalizedSource === "" ||
     !normalizedSource.includes(normalizedFact)
   ) {
-    const factNumbers = numbersIn(normalizedFact);
     const sourceNumbers = new Set(numbersIn(normalizedSource));
     if (factNumbers.some((number) => !sourceNumbers.has(number))) {
       return false;
@@ -519,32 +570,7 @@ export class OptimizationStore {
           VALUES (?, ?, ?, ?, NULL)
         `)
         .run(this.instanceId, this.ownerId, now, now);
-      database
-        .prepare(`
-          UPDATE optimization_drafts
-          SET
-            status = 'failed',
-            last_error = 'OPTIMIZATION_GENERATION_INTERRUPTED',
-            token = NULL,
-            owner_instance_id = NULL,
-            lease_expires_at = NULL,
-            revision = revision + 1,
-            updated_at = ?
-          WHERE owner_id = ? AND status = 'generating'
-            AND (
-              owner_instance_id IS NULL
-              OR lease_expires_at IS NULL
-              OR lease_expires_at <= ?
-              OR NOT EXISTS (
-                SELECT 1
-                FROM service_instances AS instance
-                WHERE instance.id = optimization_drafts.owner_instance_id
-                  AND instance.owner_id = optimization_drafts.owner_id
-                  AND instance.closed_at IS NULL
-              )
-            )
-        `)
-        .run(now, this.ownerId, now);
+      this.expireStaleGeneratingDrafts(database);
     });
   }
 
@@ -732,6 +758,47 @@ export class OptimizationStore {
       );
     }
     return this.mapDraft(database, row);
+  }
+
+  private expireStaleGeneratingDrafts(
+    database: LocalDatabase["connection"],
+    draftId?: string
+  ): void {
+    const now = this.now();
+    const draftFilter = draftId ? "AND id = ?" : "";
+    const parameters: Array<string | number> = [
+      now,
+      this.ownerId,
+      now,
+      ...(draftId ? [draftId] : [])
+    ];
+    database
+      .prepare(`
+        UPDATE optimization_drafts
+        SET
+          status = 'failed',
+          last_error = 'OPTIMIZATION_GENERATION_INTERRUPTED',
+          token = NULL,
+          owner_instance_id = NULL,
+          lease_expires_at = NULL,
+          revision = revision + 1,
+          updated_at = ?
+        WHERE owner_id = ? AND status = 'generating'
+          AND (
+            owner_instance_id IS NULL
+            OR lease_expires_at IS NULL
+            OR lease_expires_at <= ?
+            OR NOT EXISTS (
+              SELECT 1
+              FROM service_instances AS instance
+              WHERE instance.id = optimization_drafts.owner_instance_id
+                AND instance.owner_id = optimization_drafts.owner_id
+                AND instance.closed_at IS NULL
+            )
+          )
+          ${draftFilter}
+      `)
+      .run(...parameters);
   }
 
   private readContext(
@@ -1136,9 +1203,10 @@ export class OptimizationStore {
 
   readDraftById(draftId: string): OptimizationDraft {
     assertNonEmpty(draftId, "draftId");
-    return this.database.transaction((database) =>
-      this.readDraft(database, draftId)
-    );
+    return this.database.transaction((database) => {
+      this.expireStaleGeneratingDrafts(database, draftId);
+      return this.readDraft(database, draftId);
+    });
   }
 
   listDrafts(
@@ -1147,6 +1215,7 @@ export class OptimizationStore {
   ): OptimizationDraftListResponse {
     assertNonEmpty(resumeId, "resumeId");
     return this.database.transaction((database) => {
+      this.expireStaleGeneratingDrafts(database);
       const rows = roundId
         ? (database
             .prepare(`

@@ -61,7 +61,7 @@ interface ResumeVersionResponse {
 }
 
 const FIRST_ANSWER =
-  "我主导了交易系统的容量治理，把峰值错误率从 2% 降到 0.3%，并将延迟降低 20%，连续观察十分钟。";
+  "我主导了交易系统的容量治理，把峰值错误率从 2% 降到 0.3%，并将延迟降低 20%，连续观察十分钟。Led a migration and reduced latency by 20%.";
 const SECOND_REFERENCE =
   "HYPOTHETICAL_SHOULD_NOT_APPEAR 我曾虚构完成一次跨洲迁移。";
 
@@ -603,6 +603,34 @@ describe("resume optimization drafts", () => {
     });
     expect(citedTransplantedClaim.status).toBe("failed");
 
+    model.generatedMarkdown = () =>
+      "# 合成候选人\n\n- Increased latency by 20%.";
+    const changedQuantifiedDirection = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-changed-quantified-direction"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    expect(changedQuantifiedDirection.status).toBe("failed");
+
+    model.generatedMarkdown = () =>
+      "# 合成候选人\n\n## Cut costs by 93%";
+    const quantifiedHeading = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-quantified-heading"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    expect(quantifiedHeading.status).toBe("failed");
+
+    model.generatedMarkdown = (context) =>
+      `${context.baseResume.markdown}\n` +
+      "1. 主导容量治理，将峰值错误率从 2% 降到 0.3%。";
+    const decorativeListCounter = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-decorative-list-counter"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    expect(decorativeListCounter.status).toBe("ready");
+
     model.generatedMarkdown = (context) =>
       `${context.baseResume.markdown}\n` +
       "- 主导容量治理，将峰值错误率从 2% 降到 0.3%。";
@@ -999,7 +1027,7 @@ describe("resume optimization drafts", () => {
     expect(afterConflict.data.markdown).toBe(edited.markdown);
   });
 
-  it("keeps live cross-process generation and fences an expired late completion", async () => {
+  it("expires an abandoned generation on read from an already-running second service", async () => {
     let clock = 1_000;
     const now = () => clock;
     const dataDir = await createWorkspace();
@@ -1023,16 +1051,11 @@ describe("resume optimization drafts", () => {
     );
     await held.started;
 
-    let liveSecondCalls = 0;
-    const liveSecondModel: ModelGateway = {
-      async complete() {
-        liveSecondCalls += 1;
-        throw new Error("Live generation must not be claimed");
-      }
-    };
-    const second = await startWorkspace(dataDir, liveSecondModel, now);
-    let recovered: { data: OptimizationDraft; status: number } | undefined;
-    let third: LocalServer | undefined;
+    const secondModel = new OptimizationModel();
+    const second = await startWorkspace(dataDir, secondModel, now);
+    let recovered:
+      | { data: OptimizationDraft; status: number }
+      | undefined;
     try {
       const observedLive = await callJson<OptimizationDraft>(
         second,
@@ -1042,13 +1065,22 @@ describe("resume optimization drafts", () => {
       );
       expect(observedLive.status).toBe(201);
       expect(observedLive.data.status).toBe("generating");
-      expect(liveSecondCalls).toBe(0);
+      expect(secondModel.resumeAttempts).toBe(0);
 
       clock += 130_000;
-      const thirdModel = new OptimizationModel();
-      third = await startWorkspace(dataDir, thirdModel, now);
+      const expired = await callJson<OptimizationDraft>(
+        second,
+        "GET",
+        `/api/optimization/drafts/${encodeURIComponent(observedLive.data.id)}`
+      );
+      expect(expired.status).toBe(200);
+      expect(expired.data.status).toBe("failed");
+      expect(expired.data.lastError).toBe(
+        "OPTIMIZATION_GENERATION_INTERRUPTED"
+      );
+
       recovered = await callJson<OptimizationDraft>(
-        third,
+        second,
         "POST",
         "/api/optimization/drafts",
         createBody
@@ -1059,7 +1091,7 @@ describe("resume optimization drafts", () => {
     } finally {
       held.release();
     }
-    if (!recovered || !third) {
+    if (!recovered) {
       throw new Error("Expired generation was not recovered");
     }
 
@@ -1070,7 +1102,7 @@ describe("resume optimization drafts", () => {
       "Late first-service suggestion"
     );
     const stable = await callJson<OptimizationDraft>(
-      third,
+      second,
       "GET",
       `/api/optimization/drafts/${encodeURIComponent(recovered.data.id)}`
     );

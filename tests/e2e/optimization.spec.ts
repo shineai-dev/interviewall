@@ -210,6 +210,256 @@ test("blocks autosave after a same-draft conflict until two tabs are reconciled"
   await secondPage.close();
 });
 
+test("treats a newer draft revision in a base conflict as a blocking revision conflict", async ({
+  page,
+  request
+}) => {
+  await configureSyntheticRoute(request);
+  const resume = await createSyntheticResume(
+    request,
+    "提交间隙并发验收合成简历",
+    "e2e-optimization-commit-gap-resume"
+  );
+
+  await page.goto(`${baseURL}/#/resumes`);
+  await page
+    .getByRole("button", { name: /提交间隙并发验收合成简历/ })
+    .click();
+  await page.getByRole("button", { name: "AI 优化", exact: true }).click();
+  await page.getByRole("button", { name: "开始生成优化草稿" }).click();
+
+  const editor = page.getByLabel("优化后的简历 Markdown");
+  await expect(editor).toHaveValue(/优化表述/);
+  const localMarkdown =
+    `${await editor.inputValue()}\n- 本标签页的未同步本地正文`;
+  await editor.fill(localMarkdown);
+  await editor.blur();
+  await expect(page.getByText("草稿已自动保存。")).toBeVisible();
+
+  const drafts = await request.get(
+    `${baseURL}/api/optimization/drafts?resumeId=${encodeURIComponent(resume.id)}`
+  );
+  const draft = ((await drafts.json()) as {
+    drafts: Array<{ id: string; revision: number }>;
+  }).drafts[0]!;
+
+  const v2Response = await request.post(
+    `${baseURL}/api/resumes/${encodeURIComponent(resume.id)}/versions`,
+    {
+      data: {
+        baseVersionId: resume.versions[0]!.id,
+        markdown: "# 合成候选人\n\n- 另一客户端先保存的 v2",
+        requestId: "e2e-optimization-commit-gap-v2"
+      }
+    }
+  );
+  expect(v2Response.status()).toBe(200);
+
+  const remoteMarkdown =
+    `${localMarkdown}\n- 提交间隙中另一标签页保存的远端正文`;
+  await page.route(
+    `**/api/optimization/drafts/${encodeURIComponent(draft.id)}/commit`,
+    async (route) => {
+      const response = await route.fetch();
+      expect(response.status()).toBe(409);
+      const payload = (await response.json()) as {
+        error: {
+          code: string;
+          draft: { id: string; revision: number; markdown: string };
+          [key: string]: unknown;
+        };
+      };
+      const updated = await request.patch(
+        `${baseURL}/api/optimization/drafts/${encodeURIComponent(draft.id)}`,
+        {
+          data: {
+            markdown: remoteMarkdown,
+            revision: payload.error.draft.revision
+          }
+        }
+      );
+      expect(updated.status()).toBe(200);
+      payload.error.draft = (await updated.json()) as typeof payload.error.draft;
+      await route.fulfill({
+        body: JSON.stringify(payload),
+        headers: {
+          ...response.headers(),
+          "content-type": "application/json"
+        },
+        status: response.status()
+      });
+    }
+  );
+
+  await page
+    .locator(".optimization-editor")
+    .getByRole("button", { name: "保存为新版本" })
+    .click();
+  const revisionConflict = page.locator(".optimization-revision-conflict");
+  await expect(revisionConflict).toBeVisible();
+  await expect(revisionConflict).toContainText("另一标签页保存的远端正文");
+  await expect(page.locator(".conflict-panel")).toHaveCount(0);
+  await expect(editor).toHaveValue(localMarkdown);
+
+  await editor.blur();
+  await page.waitForTimeout(700);
+  const stored = await request.get(
+    `${baseURL}/api/optimization/drafts/${encodeURIComponent(draft.id)}`
+  );
+  expect(((await stored.json()) as { markdown: string }).markdown).toBe(
+    remoteMarkdown
+  );
+});
+
+test("blocks failed-generation retry while a revision conflict is unresolved", async ({
+  browser,
+  page,
+  request
+}) => {
+  await configureSyntheticRoute(request);
+  const resume = await createSyntheticResume(
+    request,
+    "失败重试并发验收合成简历",
+    "e2e-optimization-retry-conflict-resume",
+    "# 合成候选人\n\n- E2E_OPTIMIZATION_RETRY 负责交易系统可靠性与容量治理"
+  );
+
+  await page.goto(`${baseURL}/#/resumes`);
+  await page
+    .getByRole("button", { name: /失败重试并发验收合成简历/ })
+    .click();
+  await page.getByRole("button", { name: "AI 优化", exact: true }).click();
+  await page.getByRole("button", { name: "开始生成优化草稿" }).click();
+  const firstEditor = page.getByLabel("优化后的简历 Markdown");
+  await expect(
+    page.locator(".optimization-editor").getByText("优化生成失败", {
+      exact: true
+    })
+  ).toBeVisible();
+
+  const secondPage = await browser.newPage();
+  await secondPage.goto(`${baseURL}/#/resumes`);
+  await secondPage
+    .getByRole("button", { name: /失败重试并发验收合成简历/ })
+    .click();
+  await secondPage
+    .getByRole("button", { name: "AI 优化", exact: true })
+    .click();
+  const secondEditor = secondPage.getByLabel("优化后的简历 Markdown");
+  await expect(secondEditor).toBeVisible();
+
+  const remoteMarkdown =
+    `${await firstEditor.inputValue()}\n- 失败草稿的远端用户正文`;
+  await firstEditor.fill(remoteMarkdown);
+  await firstEditor.blur();
+  await expect(page.getByText("草稿已自动保存。")).toBeVisible();
+
+  const localMarkdown =
+    `${await secondEditor.inputValue()}\n- 失败草稿的本地未同步正文`;
+  await secondEditor.fill(localMarkdown);
+  await secondEditor.blur();
+  await expect(
+    secondPage.locator(".optimization-revision-conflict")
+  ).toBeVisible();
+
+  const retry = secondPage
+    .locator(".optimization-editor")
+    .getByRole("button", { name: "重试生成" });
+  await expect(retry).toBeDisabled();
+  await retry.evaluate((button) => {
+    (button as HTMLButtonElement).disabled = false;
+    (button as HTMLButtonElement).click();
+  });
+  await secondPage.waitForTimeout(700);
+
+  const drafts = await request.get(
+    `${baseURL}/api/optimization/drafts?resumeId=${encodeURIComponent(resume.id)}`
+  );
+  const stored = ((await drafts.json()) as {
+    drafts: Array<{ markdown: string; status: string }>;
+  }).drafts[0]!;
+  expect(stored.status).toBe("failed");
+  expect(stored.markdown).toBe(remoteMarkdown);
+  await secondPage.close();
+});
+
+test("keeps a newly selected resume when an earlier optimization refresh completes", async ({
+  page,
+  request
+}) => {
+  await configureSyntheticRoute(request);
+  const firstResume = await createSyntheticResume(
+    request,
+    "后台刷新甲合成简历",
+    "e2e-optimization-background-refresh-a"
+  );
+  const secondResumeMarkdown =
+    "# 乙候选人\n\n- 当前选择乙简历的正文必须保持可见";
+  await createSyntheticResume(
+    request,
+    "后台刷新乙合成简历",
+    "e2e-optimization-background-refresh-b",
+    secondResumeMarkdown
+  );
+
+  await page.goto(`${baseURL}/#/resumes`);
+  await page
+    .getByRole("button", { name: /后台刷新甲合成简历/ })
+    .click();
+  await page.getByRole("button", { name: "AI 优化", exact: true }).click();
+  await page.getByRole("button", { name: "开始生成优化草稿" }).click();
+  await expect(page.getByLabel("优化后的简历 Markdown")).toHaveValue(
+    /优化表述/
+  );
+
+  let markRefreshStarted: (() => void) | undefined;
+  let releaseRefresh: (() => void) | undefined;
+  const refreshStarted = new Promise<void>((resolve) => {
+    markRefreshStarted = resolve;
+  });
+  const refreshGate = new Promise<void>((resolve) => {
+    releaseRefresh = resolve;
+  });
+  await page.route(
+    `**/api/resumes/${encodeURIComponent(firstResume.id)}`,
+    async (route) => {
+      const response = await route.fetch();
+      markRefreshStarted?.();
+      await refreshGate;
+      await route.fulfill({ response });
+    }
+  );
+
+  await page
+    .locator(".optimization-editor")
+    .getByRole("button", { name: "保存为新版本" })
+    .click();
+  await refreshStarted;
+  await page
+    .getByRole("button", { name: /后台刷新乙合成简历/ })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "后台刷新乙合成简历" })
+  ).toBeVisible();
+  const editor = page.getByLabel("简历 Markdown 正文");
+  await expect(editor).toHaveValue(secondResumeMarkdown);
+
+  releaseRefresh?.();
+  await expect(
+    page.getByText(/「后台刷新甲合成简历」已保存为 v2/)
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "后台刷新乙合成简历" })
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "后台刷新甲合成简历" })
+  ).toHaveCount(0);
+  await expect(editor).toHaveValue(secondResumeMarkdown);
+  await expect(
+    page.getByRole("button", { name: /后台刷新甲合成简历.*v2/ })
+  ).toBeVisible();
+});
+
 test("keeps unsaved manual resume text when optimization commits a new version", async ({
   page,
   request

@@ -207,9 +207,13 @@ export function OptimizationEditor({
     const operation = saveChainRef.current.then(async () => {
       const current = draftRef.current;
       const submitted = markdownRef.current;
+      if (!current) {
+        return null;
+      }
+      if (revisionConflictRef.current !== null) {
+        return null;
+      }
       if (
-        !current ||
-        revisionConflictRef.current !== null ||
         (current.status !== "ready" && current.status !== "failed") ||
         submitted === current.markdown
       ) {
@@ -331,7 +335,7 @@ export function OptimizationEditor({
   }
 
   async function beginGeneration(): Promise<void> {
-    if (!route) {
+    if (!route || revisionConflictRef.current !== null) {
       return;
     }
     setBusy("generate");
@@ -391,17 +395,19 @@ export function OptimizationEditor({
     setErrorMessage("");
     setMessage("");
     setConflict(null);
+    let commitRevision: number | null = null;
     try {
       const saved = await enqueueSave();
       if (!saved || saved.status !== "ready") {
         throw new Error("草稿尚未保存完成。");
       }
+      commitRevision = revisionRef.current;
       const requestId =
         commitRequestIdRef.current || `optimization-commit-${crypto.randomUUID()}`;
       commitRequestIdRef.current = requestId;
       const version = await commitOptimizationDraft(saved.id, {
         requestId,
-        revision: revisionRef.current
+        revision: commitRevision
       });
       commitRequestIdRef.current = "";
       const committedDraft = await readOptimizationDraft(saved.id);
@@ -415,6 +421,17 @@ export function OptimizationEditor({
       ) {
         const currentVersion = asVersion(error.details.currentVersion);
         const latestDraft = asDraft(error.details.draft);
+        if (
+          latestDraft &&
+          commitRevision !== null &&
+          latestDraft.revision !== commitRevision
+        ) {
+          applyRemoteRevision(latestDraft);
+          setErrorMessage(
+            "提交期间草稿已在其他位置更新。自动保存和提交已暂停，请先核对远端与本地正文。"
+          );
+          return;
+        }
         if (latestDraft) {
           applyDraft(latestDraft, { preserveMarkdown: true });
         }
@@ -628,7 +645,7 @@ export function OptimizationEditor({
                 className="button button--primary"
                 type="button"
                 onClick={() => void beginGeneration()}
-                disabled={busy !== ""}
+                disabled={busy !== "" || revisionConflict !== null}
               >
                 重试生成
               </button>
