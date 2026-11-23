@@ -93,7 +93,8 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
     setErrorMessage("");
     try {
       const settings = await saveConnection(draft.id, {
-        apiKey: draft.apiKey || undefined,
+        apiKey:
+          draft.kind === "api" ? draft.apiKey || undefined : undefined,
         defaultModel: draft.defaultModel,
         endpoint: draft.kind === "api" ? draft.endpoint : undefined,
         kind: draft.kind,
@@ -186,6 +187,9 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
     state.status === "ready" ? state.settings.connections : [];
   const defaultRoute =
     state.status === "ready" ? state.settings.defaultRoute : null;
+  const editingExisting = connections.some(
+    (connection) => connection.id === draft.id
+  );
 
   return (
     <section className="settings-workspace" aria-labelledby="settings-title">
@@ -308,9 +312,7 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
             <div className="panel-heading panel-heading--compact">
               <div>
                 <p className="section-kicker">
-                  {connections.some((item) => item.id === draft.id)
-                    ? "编辑连接"
-                    : "添加连接"}
+                  {editingExisting ? "编辑连接" : "添加连接"}
                 </p>
                 <h3>{draft.name || "新连接"}</h3>
               </div>
@@ -319,6 +321,7 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
               <span>连接类型</span>
               <select
                 value={draft.kind}
+                disabled={editingExisting}
                 onChange={(event) =>
                   update("kind", event.target.value as ProviderKind)
                 }
@@ -344,9 +347,14 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
                 onChange={(event) => update("id", event.target.value)}
                 pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
                 required
-                readOnly={connections.some((item) => item.id === draft.id)}
+                readOnly={editingExisting}
               />
             </label>
+            {editingExisting ? (
+              <p className="setup-note">
+                连接目标已固定。需要更换连接类型或接口地址时，请新建连接。
+              </p>
+            ) : null}
             {draft.kind === "api" ? (
               <>
                 <label className="field">
@@ -356,6 +364,7 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
                     value={draft.endpoint}
                     onChange={(event) => update("endpoint", event.target.value)}
                     placeholder="https://provider.example/v1"
+                    readOnly={editingExisting}
                     required
                   />
                 </label>
@@ -366,7 +375,7 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
                     value={draft.apiKey}
                     onChange={(event) => update("apiKey", event.target.value)}
                     placeholder={
-                      connections.some((item) => item.id === draft.id)
+                      editingExisting
                         ? "已保存，留空保持不变"
                         : "仅保存到本机受保护凭据"
                     }

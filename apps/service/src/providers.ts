@@ -57,6 +57,13 @@ interface PersistedSettings {
   version: 1;
   connections: PersistedConnection[];
   defaultRoute: Route | null;
+  destinations: Record<
+    string,
+    {
+      kind: ProviderKind;
+      endpoint: string | null;
+    }
+  >;
 }
 
 interface CredentialBundle {
@@ -306,6 +313,7 @@ function defaultSettings(): PersistedSettings {
   return {
     connections: [],
     defaultRoute: null,
+    destinations: {},
     version: 1
   };
 }
@@ -331,7 +339,19 @@ export class ProviderSettingsService {
         await readFile(this.#settingsPath, "utf8")
       ) as Partial<PersistedSettings>;
       this.#validatePersisted(parsed);
-      this.#settings = parsed as PersistedSettings;
+      const destinations = { ...(parsed.destinations ?? {}) };
+      for (const connection of parsed.connections!) {
+        destinations[connection.id] ??= {
+          endpoint: connection.endpoint,
+          kind: connection.kind
+        };
+      }
+      this.#settings = {
+        connections: parsed.connections!,
+        defaultRoute: parsed.defaultRoute ?? null,
+        destinations,
+        version: 1
+      };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         this.#settings = defaultSettings();
@@ -431,12 +451,13 @@ export class ProviderSettingsService {
         "Default model is required"
       );
     }
+    const apiKey = input.apiKey?.trim();
 
     let endpoint: string | null = null;
     if (kind === "api") {
       try {
         endpoint = normalizeOpenAIEndpoint(input.endpoint ?? "", {
-          credentialed: Boolean(input.apiKey?.trim())
+          credentialed: Boolean(apiKey)
         });
       } catch {
         throw new ProviderSettingsError(
@@ -452,10 +473,31 @@ export class ProviderSettingsService {
         "Local agent connections do not accept an endpoint"
       );
     }
+    if (apiKey && kind !== "api") {
+      throw new ProviderSettingsError(
+        400,
+        "INVALID_PROVIDER_INPUT",
+        "Only API connections accept an API key"
+      );
+    }
 
     const prior = this.#settings.connections.find(
       (connection) => connection.id === id
     );
+    const knownDestination = this.#settings.destinations[id];
+    if (
+      (prior &&
+        (prior.kind !== kind || prior.endpoint !== endpoint)) ||
+      (knownDestination &&
+        (knownDestination.kind !== kind ||
+          knownDestination.endpoint !== endpoint))
+    ) {
+      throw new ProviderSettingsError(
+        409,
+        "PROVIDER_DESTINATION_IMMUTABLE",
+        "A connection destination is immutable. Create a new connection ID to change its kind or endpoint"
+      );
+    }
     let credentialReference = prior?.credentialReference ?? null;
     let credentialOrigin = prior?.credentialOrigin ?? null;
     const newOrigin = endpoint ? endpointOrigin(endpoint) : null;
@@ -467,13 +509,12 @@ export class ProviderSettingsService {
       credentialOrigin = null;
     }
 
-    const apiKey = input.apiKey?.trim();
     if (apiKey) {
-      if (kind !== "api" || newOrigin === null) {
+      if (newOrigin === null) {
         throw new ProviderSettingsError(
           400,
           "INVALID_PROVIDER_INPUT",
-          "Only API connections accept an API key"
+          "API connections require an endpoint"
         );
       }
       credentialReference = id;
@@ -510,7 +551,15 @@ export class ProviderSettingsService {
         : this.#settings.defaultRoute.connectionId === id
           ? { connectionId: id, model: defaultModel }
           : this.#settings.defaultRoute;
-    await this.#commit({ connections, defaultRoute, version: 1 });
+    await this.#commit({
+      connections,
+      defaultRoute,
+      destinations: {
+        ...this.#settings.destinations,
+        [id]: { endpoint, kind }
+      },
+      version: 1
+    });
     return this.getPublicSettings();
   }
 
@@ -531,7 +580,11 @@ export class ProviderSettingsService {
             }
           : null
         : this.#settings.defaultRoute;
-    await this.#commit({ connections, defaultRoute, version: 1 });
+    await this.#commit({
+      ...this.#settings,
+      connections,
+      defaultRoute
+    });
     return this.getPublicSettings();
   }
 
@@ -597,6 +650,35 @@ export class ProviderSettingsService {
         "Provider settings do not match version 1"
       );
     }
+    if (
+      value.destinations !== undefined &&
+      (typeof value.destinations !== "object" ||
+        value.destinations === null ||
+        Array.isArray(value.destinations))
+    ) {
+      throw new ProviderSettingsError(
+        500,
+        "PROVIDER_SETTINGS_INVALID",
+        "Provider destination identities are invalid"
+      );
+    }
+    for (const destination of Object.values(value.destinations ?? {})) {
+      if (
+        typeof destination !== "object" ||
+        destination === null ||
+        !PROVIDER_KINDS.has(destination.kind) ||
+        !(
+          destination.endpoint === null ||
+          typeof destination.endpoint === "string"
+        )
+      ) {
+        throw new ProviderSettingsError(
+          500,
+          "PROVIDER_SETTINGS_INVALID",
+          "Provider destination identity is invalid"
+        );
+      }
+    }
     for (const connection of value.connections) {
       if (
         typeof connection !== "object" ||
@@ -654,6 +736,49 @@ function textFromEvents(events: readonly ModelEvent[]): {
   };
 }
 
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new Error("MODEL_CANCELLED");
+}
+
+function raceWithSignal<T>(
+  operation: Promise<T>,
+  signal: AbortSignal
+): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(abortReason(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      cleanup();
+      reject(abortReason(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    operation.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      }
+    );
+  });
+}
+
+function closeWithoutWaiting(connection: unknown): void {
+  try {
+    void Promise.resolve(
+      (connection as ConnectionCloseResult | undefined)?.close?.()
+    ).catch(() => undefined);
+  } catch {
+    // Best-effort cleanup must not hold the request or shutdown path.
+  }
+}
+
 export class ProviderGateway implements ModelGateway {
   readonly #settings: ProviderSettingsService;
   readonly #dataDir: string;
@@ -662,7 +787,6 @@ export class ProviderGateway implements ModelGateway {
   readonly #timeoutMs: number;
   readonly #newId: () => string;
   readonly #connections = new Map<string, CachedConnection>();
-  readonly #runtime: ConversationRuntime;
   #closed = false;
 
   constructor(options: ProviderGatewayOptions) {
@@ -686,14 +810,6 @@ export class ProviderGateway implements ModelGateway {
         "Provider timeout must be between 1 and 90000 milliseconds"
       );
     }
-    this.#runtime = new ConversationRuntime({
-      historyBudget: {
-        maxBytes: 128 * 1024,
-        maxMessages: 240
-      },
-      resolve: async (connectionId, workspace) =>
-        this.#resolve(connectionId, workspace)
-    });
   }
 
   async complete(
@@ -717,20 +833,38 @@ export class ProviderGateway implements ModelGateway {
     }, this.#timeoutMs);
     timeout.unref();
 
-    const events: ModelEvent[] = [];
-    try {
-      for await (const event of this.#runtime.sendTurn(
+    const attemptId = this.#newId();
+    const runtime = new ConversationRuntime({
+      historyBudget: {
+        maxBytes: 128 * 1024,
+        maxMessages: 240
+      },
+      resolve: async (connectionId, workspace) =>
+        this.#resolve(connectionId, workspace, controller.signal)
+    });
+    const iterator = runtime
+      .sendTurn(
         {
           connectionId: input.route.connectionId,
-          conversationId: input.conversationId,
+          conversationId: `transport_conversation_${attemptId}`,
           history: [],
           messages: [...input.messages],
           model: input.route.model,
-          requestId: `transport_${this.#newId()}`
+          requestId: `transport_${attemptId}`
         },
         controller.signal
-      )) {
-        events.push(event);
+      )
+      [Symbol.asyncIterator]();
+    const events: ModelEvent[] = [];
+    let exhausted = false;
+    try {
+      while (true) {
+        const next = await raceWithSignal(iterator.next(), controller.signal);
+        if (next.done) {
+          exhausted = true;
+          break;
+        }
+        events.push(next.value);
       }
     } catch (error) {
       if (timedOut) {
@@ -746,6 +880,9 @@ export class ProviderGateway implements ModelGateway {
     } finally {
       clearTimeout(timeout);
       signal.removeEventListener("abort", abortFromCaller);
+      if (!exhausted) {
+        void Promise.resolve(iterator.return?.()).catch(() => undefined);
+      }
     }
 
     const result = textFromEvents(events);
@@ -780,8 +917,8 @@ export class ProviderGateway implements ModelGateway {
     try {
       models =
         connection.kind === "api"
-          ? await this.#listApiModels(connection)
-          : await this.#listAgentModels(connection);
+          ? await this.#listApiModels(connection, checkController.signal)
+          : await this.#listAgentModels(connection, checkController.signal);
       const answer = await this.complete(
         {
           conversationId: `provider_check_${this.#newId()}`,
@@ -831,7 +968,9 @@ export class ProviderGateway implements ModelGateway {
     for (const id of ids) {
       const cached = this.#connections.get(id);
       this.#connections.delete(id);
-      await (cached?.connection as ConnectionCloseResult | undefined)?.close?.();
+      if (cached) {
+        closeWithoutWaiting(cached.connection);
+      }
     }
   }
 
@@ -845,18 +984,21 @@ export class ProviderGateway implements ModelGateway {
 
   async #resolve(
     connectionId: string,
-    workspace: string | undefined
+    workspace: string | undefined,
+    signal: AbortSignal
   ): Promise<ConversationConnection> {
+    signal.throwIfAborted();
     const settingsRevision = this.#settings.revision();
     const connection = this.#settings.readConnection(connectionId);
     const signature = `${settingsRevision}:${connection.updatedAt}:${workspace ?? ""}`;
     const cached = this.#connections.get(connectionId);
     if (cached?.signature === signature) {
+      signal.throwIfAborted();
       return cached.connection;
     }
     if (cached) {
       this.#connections.delete(connectionId);
-      await (cached.connection as ConnectionCloseResult).close?.();
+      closeWithoutWaiting(cached.connection);
     }
 
     let resolved: ConversationConnection;
@@ -866,10 +1008,15 @@ export class ProviderGateway implements ModelGateway {
           code: "configuration"
         });
       }
+      const apiKey = await raceWithSignal(
+        this.#settings.getApiKey(connectionId),
+        signal
+      );
+      signal.throwIfAborted();
       resolved = this.#connectionFactory({
         kind: "api",
         options: {
-          apiKey: await this.#settings.getApiKey(connectionId),
+          apiKey,
           endpoint: connection.endpoint,
           timeoutMs: this.#timeoutMs
         }
@@ -880,37 +1027,54 @@ export class ProviderGateway implements ModelGateway {
         "agent-cwd",
         connectionId.replace(/[^A-Za-z0-9._-]/g, "_")
       );
-      await mkdir(cwd, { recursive: true });
+      await raceWithSignal(mkdir(cwd, { recursive: true }), signal);
+      const command = await raceWithSignal(
+        this.#commandResolver(connection.kind),
+        signal
+      );
+      signal.throwIfAborted();
       resolved = this.#connectionFactory({
         kind: connection.kind === "dsh" ? "acp" : connection.kind,
         options: {
-          command: await this.#commandResolver(connection.kind),
+          command,
           connectionId,
           cwd,
           timeoutMs: this.#timeoutMs
         }
       });
     }
+    if (signal.aborted) {
+      closeWithoutWaiting(resolved);
+      signal.throwIfAborted();
+    }
     this.#connections.set(connectionId, { connection: resolved, signature });
     return resolved;
   }
 
   async #listApiModels(
-    connection: PersistedConnection
+    connection: PersistedConnection,
+    signal: AbortSignal
   ): Promise<ProviderModel[]> {
     if (!connection.endpoint) {
       throw new Error("API endpoint is missing");
     }
+    const apiKey = await raceWithSignal(
+      this.#settings.getApiKey(connection.id),
+      signal
+    );
+    signal.throwIfAborted();
     const api = new OpenAICompatibleConnection({
-      apiKey: await this.#settings.getApiKey(connection.id),
+      apiKey,
       endpoint: connection.endpoint,
       timeoutMs: Math.min(this.#timeoutMs, 20_000)
     });
-    return (await api.listModels()).map((item) => ({ id: item.id }));
+    const listed = await raceWithSignal(api.listModels(), signal);
+    return listed.map((item) => ({ id: item.id }));
   }
 
   async #listAgentModels(
-    connection: PersistedConnection
+    connection: PersistedConnection,
+    signal: AbortSignal
   ): Promise<ProviderModel[]> {
     const kind = connection.kind as AgentKind;
     const cwd = join(
@@ -918,9 +1082,11 @@ export class ProviderGateway implements ModelGateway {
       "agent-probe",
       connection.id.replace(/[^A-Za-z0-9._-]/g, "_")
     );
-    await mkdir(cwd, { recursive: true });
+    await raceWithSignal(mkdir(cwd, { recursive: true }), signal);
+    const command = await raceWithSignal(this.#commandResolver(kind), signal);
+    signal.throwIfAborted();
     const options = {
-      command: await this.#commandResolver(kind),
+      command,
       connectionId: connection.id,
       cwd,
       timeoutMs: Math.min(this.#timeoutMs, 20_000)
@@ -930,7 +1096,7 @@ export class ProviderGateway implements ModelGateway {
         ? new CodexAgentConnection(options)
         : new AcpAgentConnection({ ...options, kind });
     try {
-      const capabilities = await agent.probe();
+      const capabilities = await raceWithSignal(agent.probe(), signal);
       if (!capabilities.available) {
         throw new Error(capabilities.error ?? "Agent unavailable");
       }
@@ -939,7 +1105,11 @@ export class ProviderGateway implements ModelGateway {
         label: item.label
       }));
     } finally {
-      await agent.close();
+      if (signal.aborted) {
+        closeWithoutWaiting({ close: () => agent.close() });
+      } else {
+        await raceWithSignal(agent.close(), signal).catch(() => undefined);
+      }
     }
   }
 }

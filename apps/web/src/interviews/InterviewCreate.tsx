@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 
 import type {
+  Interview,
   ProviderSettings,
   ResumeSummary,
   Route
@@ -10,6 +11,7 @@ import { createInterview, startRound } from "./api.js";
 
 interface InterviewCreateProps {
   resume: ResumeSummary;
+  interview?: Interview;
   onStarted: (roundId: string) => void;
   onOpenSettings: () => void;
   onCancel: () => void;
@@ -17,19 +19,23 @@ interface InterviewCreateProps {
 
 export function InterviewCreate({
   resume,
+  interview,
   onStarted,
   onOpenSettings,
   onCancel
 }: InterviewCreateProps) {
+  const nextFormalRound = interview !== undefined;
   const [settings, setSettings] = useState<
     | { status: "loading" }
     | { status: "ready"; value: ProviderSettings }
     | { status: "error"; message: string }
   >({ status: "loading" });
-  const [role, setRole] = useState("");
-  const [company, setCompany] = useState("");
-  const [jd, setJd] = useState("");
-  const [compensation, setCompensation] = useState("");
+  const [role, setRole] = useState(interview?.role ?? "");
+  const [company, setCompany] = useState(interview?.company ?? "");
+  const [jd, setJd] = useState(interview?.jd ?? "");
+  const [compensation, setCompensation] = useState(
+    interview?.compensation ?? ""
+  );
   const [route, setRoute] = useState<Route | null>(null);
   const [ignoreHistory, setIgnoreHistory] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -87,15 +93,17 @@ export function InterviewCreate({
     setSubmitting(true);
     setErrorMessage("");
     try {
-      const interview = await createInterview({
-        company: company.trim() || null,
-        compensation: compensation.trim() || null,
-        jd: jd.trim() || null,
-        requestId: createRequestId,
-        resumeId: resume.id,
-        role: role.trim()
-      });
-      const round = await startRound(interview.id, {
+      const activeInterview =
+        interview ??
+        (await createInterview({
+          company: company.trim() || null,
+          compensation: compensation.trim() || null,
+          jd: jd.trim() || null,
+          requestId: createRequestId,
+          resumeId: resume.id,
+          role: role.trim()
+        }));
+      const round = await startRound(activeInterview.id, {
         ignoreHistory,
         requestId: startRequestId,
         route
@@ -114,8 +122,12 @@ export function InterviewCreate({
     <section className="interview-setup" aria-labelledby="interview-setup-title">
       <header className="page-accent">
         <div>
-          <p className="section-kicker">新模拟</p>
-          <h2 id="interview-setup-title">创建模拟面试</h2>
+          <p className="section-kicker">
+            {nextFormalRound ? "已有面试" : "新模拟"}
+          </p>
+          <h2 id="interview-setup-title">
+            {nextFormalRound ? "开始新一轮" : "创建模拟面试"}
+          </h2>
         </div>
         <button className="button button--quiet" type="button" onClick={onCancel}>
           返回
@@ -135,6 +147,7 @@ export function InterviewCreate({
             value={role}
             onChange={(event) => setRole(event.target.value)}
             placeholder="例如：高级 SRE"
+            readOnly={nextFormalRound}
             required
           />
         </label>
@@ -145,6 +158,7 @@ export function InterviewCreate({
               value={company}
               onChange={(event) => setCompany(event.target.value)}
               placeholder="可选"
+              readOnly={nextFormalRound}
             />
           </label>
           <label className="field">
@@ -153,6 +167,7 @@ export function InterviewCreate({
               value={compensation}
               onChange={(event) => setCompensation(event.target.value)}
               placeholder="可选"
+                readOnly={nextFormalRound}
             />
           </label>
         </div>
@@ -163,6 +178,7 @@ export function InterviewCreate({
             value={jd}
             onChange={(event) => setJd(event.target.value)}
             placeholder="粘贴岗位职责、技术范围和能力要求"
+            readOnly={nextFormalRound}
           />
         </label>
 
@@ -229,7 +245,11 @@ export function InterviewCreate({
           type="submit"
           disabled={submitting || route === null || !role.trim()}
         >
-          {submitting ? "正在开始…" : "开始面试"}
+          {submitting
+            ? "正在开始…"
+            : nextFormalRound
+              ? "开始新一轮"
+              : "开始面试"}
         </button>
       </form>
     </section>

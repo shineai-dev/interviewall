@@ -21,7 +21,7 @@ const modelGateway = {
     const payload = JSON.parse(input.messages[1].content);
     if (
       input.purpose === "question" &&
-      input.route.connectionId === "e2e-api" &&
+      input.route.connectionId !== "e2e-backup" &&
       payload.resume.includes("E2E_ROUTE_FAILURE")
     ) {
       throw new Error("Synthetic route failure");

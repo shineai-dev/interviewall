@@ -59,6 +59,12 @@ export function createInterview(
   });
 }
 
+export function readInterview(interviewId: string): Promise<Interview> {
+  return requestJson<Interview>(
+    `/api/interviews/${encodeURIComponent(interviewId)}`
+  );
+}
+
 export function listRounds(interviewId: string): Promise<RoundListResponse> {
   return requestJson<RoundListResponse>(
     `/api/interviews/${encodeURIComponent(interviewId)}/rounds`

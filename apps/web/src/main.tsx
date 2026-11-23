@@ -3,10 +3,12 @@ import { createRoot } from "react-dom/client";
 
 import type {
   HealthResponse,
+  Interview,
   ResumeSummary
 } from "../../../packages/contracts/src/index.js";
 import { InterviewCreate } from "./interviews/InterviewCreate.js";
 import { InterviewList } from "./interviews/InterviewList.js";
+import { readInterview } from "./interviews/api.js";
 import { RoundScreen } from "./rounds/RoundScreen.js";
 import { ResumeLibrary } from "./resumes/ResumeLibrary.js";
 import { listResumes } from "./resumes/api.js";
@@ -22,17 +24,23 @@ type AppRoute =
   | { page: "resumes" }
   | { page: "interviews" }
   | { page: "settings" }
-  | { page: "create"; resumeId: string }
+  | { page: "create"; resumeId: string; interviewId?: string }
   | { page: "round"; roundId: string };
 
 function readRoute(): AppRoute {
   const hash = window.location.hash.replace(/^#\/?/, "");
-  const [page, id] = hash.split("/");
+  const [page, id, secondaryId] = hash.split("/");
   if (page === "interviews" && id) {
     return { page: "interviews" };
   }
   if (page === "new" && id) {
-    return { page: "create", resumeId: decodeURIComponent(id) };
+    return {
+      page: "create",
+      resumeId: decodeURIComponent(id),
+      ...(secondaryId
+        ? { interviewId: decodeURIComponent(secondaryId) }
+        : {})
+    };
   }
   if (page === "rounds" && id) {
     return { page: "round", roundId: decodeURIComponent(id) };
@@ -57,6 +65,9 @@ function App() {
   const [route, setRoute] = useState<AppRoute>(readRoute);
   const [resumes, setResumes] = useState<ResumeSummary[]>([]);
   const [selectedResume, setSelectedResume] = useState<ResumeSummary | null>(
+    null
+  );
+  const [selectedInterview, setSelectedInterview] = useState<Interview | null>(
     null
   );
 
@@ -93,6 +104,13 @@ function App() {
     if (connection.status !== "connected") {
       return;
     }
+    if (
+      route.page !== "resumes" &&
+      route.page !== "interviews" &&
+      route.page !== "create"
+    ) {
+      return;
+    }
     const controller = new AbortController();
     void listResumes()
       .then(({ resumes: loaded }) => {
@@ -102,7 +120,26 @@ function App() {
       })
       .catch(() => undefined);
     return () => controller.abort();
-  }, [connection.status]);
+  }, [connection.status, route.page]);
+
+  useEffect(() => {
+    if (route.page !== "create" || !route.interviewId) {
+      setSelectedInterview(null);
+      return;
+    }
+    if (selectedInterview?.id === route.interviewId) {
+      return;
+    }
+    const controller = new AbortController();
+    void readInterview(route.interviewId)
+      .then((interview) => {
+        if (!controller.signal.aborted) {
+          setSelectedInterview(interview);
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [route, selectedInterview]);
 
   useEffect(() => {
     if (route.page !== "create") {
@@ -187,9 +224,13 @@ function App() {
           onOpenRound={(roundId) =>
             navigate(`/rounds/${encodeURIComponent(roundId)}`)
           }
-          onStartNew={(resume) => {
+          onStartNextRound={(interview, resume) => {
+            setSelectedInterview(interview);
             setSelectedResume(resume);
-            navigate(`/new/${encodeURIComponent(resume.id)}`);
+            navigate(
+              `/new/${encodeURIComponent(resume.id)}/` +
+                encodeURIComponent(interview.id)
+            );
           }}
           onOpenResumes={() => navigate("/resumes")}
         />
@@ -197,14 +238,27 @@ function App() {
         <SettingsPage onOpenInterviews={() => navigate("/interviews")} />
       ) : connection.status === "connected" && route.page === "create" ? (
         selectedResume?.id === route.resumeId ? (
-          <InterviewCreate
-            resume={selectedResume}
-            onCancel={() => navigate("/resumes")}
-            onOpenSettings={() => navigate("/settings")}
-            onStarted={(roundId) =>
-              navigate(`/rounds/${encodeURIComponent(roundId)}`)
-            }
-          />
+          route.interviewId &&
+          selectedInterview?.id !== route.interviewId ? (
+            <section className="service-gate">
+              <h2>正在读取面试</h2>
+            </section>
+          ) : (
+            <InterviewCreate
+              key={`${selectedResume.id}:${route.interviewId ?? "new"}`}
+              resume={selectedResume}
+              interview={
+                route.interviewId ? selectedInterview ?? undefined : undefined
+              }
+              onCancel={() =>
+                navigate(route.interviewId ? "/interviews" : "/resumes")
+              }
+              onOpenSettings={() => navigate("/settings")}
+              onStarted={(roundId) =>
+                navigate(`/rounds/${encodeURIComponent(roundId)}`)
+              }
+            />
+          )
         ) : (
           <section className="service-gate">
             <h2>找不到这份简历</h2>

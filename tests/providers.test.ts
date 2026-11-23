@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,12 +10,18 @@ import type {
   CreateInterviewRequest,
   CreateResumeRequest,
   Interview,
+  ModelCompletionRequest,
   ResumeDetail,
   RoundControlRequest,
   RoundDetail,
   StartRoundRequest
 } from "../packages/contracts/src/index.js";
 import { openLocalDatabase } from "../apps/service/src/db.js";
+import {
+  MemoryCredentialVault,
+  openProviderSettings,
+  ProviderGateway
+} from "../apps/service/src/providers.js";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
 import { resolveWorkspaceIdentity } from "../apps/service/src/workspace.js";
 
@@ -69,6 +75,51 @@ class MemoryVault {
   }
 }
 
+class HeldReadVault extends MemoryVault {
+  #readRelease: ((value: string | undefined) => void) | undefined;
+  #readStarted: () => void = () => undefined;
+  readonly readStarted = new Promise<void>((resolve) => {
+    this.#readStarted = resolve;
+  });
+
+  override async read(): Promise<string | undefined> {
+    this.#readStarted();
+    return new Promise((resolve) => {
+      this.#readRelease = resolve;
+    });
+  }
+
+  release(value: string | undefined): void {
+    this.#readRelease?.(value);
+  }
+}
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+} {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
+}
+
+function settleWithin<T>(
+  milliseconds: number,
+  operation: Promise<T>
+): Promise<"fulfilled" | "rejected" | "pending"> {
+  return Promise.race([
+    operation.then(
+      () => "fulfilled" as const,
+      () => "rejected" as const
+    ),
+    new Promise<"pending">((resolve) =>
+      setTimeout(() => resolve("pending"), milliseconds)
+    )
+  ]);
+}
+
 function nextId(prefix: string): string {
   requestSequence += 1;
   return `${prefix}-${requestSequence}`;
@@ -84,6 +135,29 @@ function agentCommand(kind: "codex" | "dsh" | "codebuddy") {
   return kind === "codex"
     ? { args: [codexFixture], executable: process.execPath }
     : { args: [agentFixture, "acp"], executable: process.execPath };
+}
+
+function codexCommand(logPath?: string) {
+  return {
+    args: logPath ? [codexFixture, logPath] : [codexFixture],
+    executable: process.execPath
+  };
+}
+
+async function readProtocolLog(
+  path: string
+): Promise<Array<{ method?: string; params?: Record<string, unknown> }>> {
+  const content = await readFile(path, "utf8");
+  return content
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map(
+      (line) =>
+        JSON.parse(line) as {
+          method?: string;
+          params?: Record<string, unknown>;
+        }
+    );
 }
 
 async function startWorkspace(
@@ -397,9 +471,359 @@ describe("provider settings and four routes", () => {
     expect(checked.data.valid).toBe(false);
     expect(checked.raw).not.toContain(apiKey);
   });
+
+  it("rejects destination and kind changes before mutating a stored credential", async () => {
+    const vault = new MemoryVault();
+    const workspace = await startWorkspace(await createWorkspace(), { vault });
+    const apiKey = "sk-destination-must-stay";
+    await saveConnection(workspace, "pinned-api", {
+      apiKey,
+      defaultModel: "fixture-api",
+      endpoint: "http://127.0.0.1:11/v1",
+      kind: "api",
+      models: ["fixture-api"],
+      name: "固定目标"
+    });
+
+    const endpointChange = await callJson<{
+      error: { code: string };
+    }>(workspace, "PUT", "/api/settings/connections/pinned-api", {
+      defaultModel: "fixture-api",
+      endpoint: "http://127.0.0.1:12/v1",
+      kind: "api",
+      models: ["fixture-api"],
+      name: "试图改地址"
+    });
+    expect(endpointChange.status).toBe(409);
+    expect(endpointChange.data.error.code).toBe(
+      "PROVIDER_DESTINATION_IMMUTABLE"
+    );
+
+    const kindChange = await callJson<{
+      error: { code: string };
+    }>(workspace, "PUT", "/api/settings/connections/pinned-api", {
+      apiKey: "stale-hidden-agent-key",
+      defaultModel: "fixture-codex",
+      kind: "codex",
+      models: ["fixture-codex"],
+      name: "试图改为 Agent"
+    });
+    expect(kindChange.status).toBe(400);
+    expect(kindChange.data.error.code).toBe("INVALID_PROVIDER_INPUT");
+
+    const settings = await callJson<SettingsView>(
+      workspace,
+      "GET",
+      "/api/settings"
+    );
+    expect(settings.data.connections[0]).toMatchObject({
+      credentialStored: true,
+      defaultModel: "fixture-api",
+      endpoint: "http://127.0.0.1:11/v1",
+      id: "pinned-api",
+      kind: "api",
+      name: "固定目标"
+    });
+    expect([...vault.values.values()].join("\n")).toContain(apiKey);
+    expect([...vault.values.values()].join("\n")).not.toContain(
+      "stale-hidden-agent-key"
+    );
+  });
+
+  it("keeps an active round on its locked model after same-destination edits", async () => {
+    const upstream = await startOpenAIUpstream((request) => {
+      const task = readTask(request);
+      if (task === "interview_plan") {
+        return responseJson({
+          topics: Array.from({ length: 6 }, (_, index) => ({
+            id: `topic_${index + 1}`,
+            objective: `目标 ${index + 1}`,
+            title: `主题 ${index + 1}`
+          })),
+          version: 1
+        });
+      }
+      return responseJson({
+        action: "ask",
+        followUpNumber: 0,
+        kind: "question",
+        text: "请说明不可变目标测试的结果。",
+        topicId: "topic_1",
+        version: 1
+      });
+    });
+    const workspace = await startWorkspace(await createWorkspace());
+    await saveConnection(workspace, "stable-api", {
+      apiKey: "sk-stable-destination",
+      defaultModel: "locked-model",
+      endpoint: `${upstream.origin}/v1`,
+      kind: "api",
+      models: ["locked-model"],
+      name: "原名称"
+    });
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const round = await startRound(
+      workspace,
+      interview.id,
+      "stable-api",
+      "locked-model"
+    );
+
+    const updated = await saveConnection(workspace, "stable-api", {
+      defaultModel: "new-default-model",
+      endpoint: `${upstream.origin}/v1`,
+      kind: "api",
+      models: ["locked-model", "new-default-model"],
+      name: "已重命名"
+    });
+    expect(updated.connections[0]).toMatchObject({
+      credentialStored: true,
+      defaultModel: "new-default-model",
+      name: "已重命名"
+    });
+
+    const answered = await answerIntro(workspace, round);
+    expect(answered.status).toBe("awaiting_answer");
+    const completions = upstream.requests.filter(
+      (request) => request.body.messages !== undefined
+    );
+    expect(completions).toHaveLength(2);
+    expect(
+      completions.every((request) => request.body.model === "locked-model")
+    ).toBe(true);
+  });
+
+  it("does not recycle a deleted connection ID for another destination", async () => {
+    const workspace = await startWorkspace(await createWorkspace());
+    await saveConnection(workspace, "retired-api", {
+      apiKey: "sk-retired-api",
+      defaultModel: "fixture-api",
+      endpoint: "http://127.0.0.1:11/v1",
+      kind: "api",
+      models: ["fixture-api"],
+      name: "旧目标"
+    });
+    const deleted = await callJson<SettingsView>(
+      workspace,
+      "DELETE",
+      "/api/settings/connections/retired-api"
+    );
+    expect(deleted.status).toBe(200);
+    expect(deleted.data.connections).toEqual([]);
+
+    const recreated = await callJson<{
+      error: { code: string };
+    }>(workspace, "PUT", "/api/settings/connections/retired-api", {
+      apiKey: "sk-replacement",
+      defaultModel: "fixture-api",
+      endpoint: "http://127.0.0.1:12/v1",
+      kind: "api",
+      models: ["fixture-api"],
+      name: "新目标"
+    });
+    expect(recreated.status).toBe(409);
+    expect(recreated.data.error.code).toBe(
+      "PROVIDER_DESTINATION_IMMUTABLE"
+    );
+  });
 });
 
 describe("model transport integration", () => {
+  it("times out a held credential read and closes without waiting for it", async () => {
+    const dataDir = await createWorkspace();
+    const vault = new HeldReadVault();
+    const settings = await openProviderSettings({ dataDir, vault });
+    await settings.saveConnection("held-credential", {
+      apiKey: "sk-held-credential",
+      defaultModel: "fixture-api",
+      endpoint: "http://127.0.0.1:1/v1",
+      kind: "api",
+      models: ["fixture-api"],
+      name: "挂起凭据"
+    });
+    const gateway = new ProviderGateway({
+      dataDir,
+      settings,
+      timeoutMs: 10
+    });
+    const input: ModelCompletionRequest = {
+      conversationId: "held-credential-conversation",
+      messages: [{ content: "Reply with OK", role: "user" }],
+      purpose: "plan",
+      requestId: "held-credential-request",
+      route: { connectionId: "held-credential", model: "fixture-api" }
+    };
+    const started = performance.now();
+    const outcome = await settleWithin(
+      150,
+      gateway.complete(input, new AbortController().signal)
+    );
+    const elapsed = performance.now() - started;
+    const closed = await settleWithin(150, gateway.close());
+
+    expect(outcome).toBe("rejected");
+    expect(elapsed).toBeLessThan(150);
+    expect(closed).toBe("fulfilled");
+    vault.release(undefined);
+  });
+
+  it("discards a command resolution that finishes after the attempt deadline", async () => {
+    const dataDir = await createWorkspace();
+    const settings = await openProviderSettings({
+      dataDir,
+      vault: new MemoryCredentialVault()
+    });
+    await settings.saveConnection("held-command", {
+      defaultModel: "fixture-codex",
+      kind: "codex",
+      models: ["fixture-codex"],
+      name: "挂起命令"
+    });
+    const command = deferred<{
+      args: string[];
+      executable: string;
+    }>();
+    let factoryCalls = 0;
+    const gateway = new ProviderGateway({
+      commandResolver: () => command.promise,
+      connectionFactory: () => {
+        factoryCalls += 1;
+        throw new Error("A late transport factory call is forbidden");
+      },
+      dataDir,
+      settings,
+      timeoutMs: 10
+    });
+    const outcome = await settleWithin(
+      150,
+      gateway.complete(
+        {
+          conversationId: "held-command-conversation",
+          messages: [{ content: "Reply with OK", role: "user" }],
+          purpose: "plan",
+          requestId: "held-command-request",
+          route: { connectionId: "held-command", model: "fixture-codex" }
+        },
+        new AbortController().signal
+      )
+    );
+
+    expect(outcome).toBe("rejected");
+    command.resolve({ args: [codexFixture], executable: process.execPath });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(factoryCalls).toBe(0);
+    expect(await settleWithin(150, gateway.close())).toBe("fulfilled");
+  });
+
+  it("uses a fresh stateful SDK session after malformed plan text", async () => {
+    const dataDir = await createWorkspace();
+    const logPath = join(dataDir, "codex-protocol.jsonl");
+    const workspace = await startWorkspace(dataDir, {
+      commandResolver: () => Promise.resolve(codexCommand(logPath))
+    });
+    await saveConnection(workspace, "stateful-codex", {
+      defaultModel: "fixture-codex",
+      kind: "codex",
+      models: ["fixture-codex"],
+      name: "有状态 Codex"
+    });
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const round = await startRound(
+      workspace,
+      interview.id,
+      "stateful-codex",
+      "fixture-codex"
+    );
+    const failed = await answerIntro(workspace, round);
+    expect(failed.status).toBe("needs_retry");
+    expect(failed.answers).toHaveLength(1);
+
+    const advanced = await callJson<RoundDetail>(
+      workspace,
+      "POST",
+      `/api/rounds/${round.id}/advance`
+    );
+    const entries = await readProtocolLog(logPath);
+    const protocolSummary = entries
+      .map((entry) => entry.method ?? "unknown")
+      .join(",");
+    expect(advanced.status).toBe(200);
+    expect(
+      advanced.data.status,
+      `${advanced.data.generation.lastError ?? "no generation error"} [${protocolSummary}]`
+    ).toBe("awaiting_answer");
+    expect(advanced.data.currentPrompt?.text).toContain("容量治理");
+    expect(advanced.data.answers).toHaveLength(1);
+
+    const methods = entries.map((entry) => entry.method);
+    expect(methods.filter((method) => method === "thread/start").length).toBe(3);
+    expect(methods).not.toContain("thread/resume");
+    const planTurns = entries.filter(
+      (entry) =>
+        entry.method === "turn/start" &&
+        JSON.stringify(entry.params).includes("interview_plan")
+    );
+    expect(planTurns).toHaveLength(2);
+    expect(JSON.stringify(planTurns[1]?.params)).toContain(
+      "八年合成系统 SRE 经验"
+    );
+  });
+
+  it("isolates report and resume stages that share a durable conversation ID", async () => {
+    const dataDir = await createWorkspace();
+    const logPath = join(dataDir, "codex-stages.jsonl");
+    const settings = await openProviderSettings({
+      dataDir,
+      vault: new MemoryCredentialVault()
+    });
+    await settings.saveConnection("stage-codex", {
+      defaultModel: "fixture-codex",
+      kind: "codex",
+      models: ["fixture-codex"],
+      name: "阶段隔离 Codex"
+    });
+    const gateway = new ProviderGateway({
+      commandResolver: () => Promise.resolve(codexCommand(logPath)),
+      dataDir,
+      settings,
+      timeoutMs: 5_000
+    });
+    const signal = new AbortController().signal;
+    const report = await gateway.complete(
+      {
+        conversationId: "shared-durable-conversation",
+        messages: [{ content: "provider_stage_report", role: "user" }],
+        purpose: "report",
+        requestId: "durable-report-job",
+        route: { connectionId: "stage-codex", model: "fixture-codex" }
+      },
+      signal
+    );
+    const resume = await gateway.complete(
+      {
+        conversationId: "shared-durable-conversation",
+        messages: [{ content: "provider_stage_resume", role: "user" }],
+        purpose: "resume",
+        requestId: "durable-resume-job",
+        route: { connectionId: "stage-codex", model: "fixture-codex" }
+      },
+      signal
+    );
+
+    expect(report).toBe("REPORT");
+    expect(resume).toBe("RESUME");
+    const methods = (await readProtocolLog(logPath)).map(
+      (entry) => entry.method
+    );
+    expect(methods.filter((method) => method === "thread/start")).toHaveLength(
+      2
+    );
+    expect(methods).not.toContain("thread/resume");
+    await gateway.close();
+  });
+
   it("retries invalid JSON with a new transport attempt, then switches route from saved answers", async () => {
     let planCalls = 0;
     let questionCalls = 0;
@@ -670,6 +1094,107 @@ describe("model transport integration", () => {
 });
 
 describe("round route changes", () => {
+  it("rejects a route switch while a paused round still has a live model claim", async () => {
+    let signalStarted: (() => void) | undefined;
+    let signalClosed: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    const closed = new Promise<void>((resolve) => {
+      signalClosed = resolve;
+    });
+    const upstream = createServer((_request, response) => {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(
+        `data: ${JSON.stringify({
+          choices: [{ delta: { content: "partial" } }]
+        })}\n\n`
+      );
+      response.flushHeaders();
+      signalStarted?.();
+      response.once("close", () => signalClosed?.());
+    });
+    await new Promise<void>((resolve) =>
+      upstream.listen(0, "127.0.0.1", resolve)
+    );
+    upstreams.add(upstream);
+    const address = upstream.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("Paused claim fixture did not expose a port");
+    }
+
+    const workspace = await startWorkspace(await createWorkspace(), {
+      providerTimeoutMs: 2_000
+    });
+    await saveConnection(workspace, "live-route", {
+      apiKey: "sk-live-route",
+      defaultModel: "fixture-api",
+      endpoint: `http://127.0.0.1:${address.port}/v1`,
+      kind: "api",
+      models: ["fixture-api"],
+      name: "在途路由"
+    });
+    await saveConnection(workspace, "replacement-route", {
+      defaultModel: "fixture-api",
+      endpoint: "http://127.0.0.1:1/v1",
+      kind: "api",
+      models: ["fixture-api"],
+      name: "替换路由"
+    });
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const round = await startRound(
+      workspace,
+      interview.id,
+      "live-route",
+      "fixture-api"
+    );
+    const pendingAnswer = answerIntro(workspace, round);
+    await started;
+
+    const paused = await callJson<RoundDetail>(
+      workspace,
+      "POST",
+      `/api/rounds/${round.id}/pause`,
+      {
+        requestId: nextId("pause-live-route")
+      } satisfies RoundControlRequest
+    );
+    expect(paused.status).toBe(200);
+    expect(paused.data.status).toBe("paused");
+
+    const switched = await callJson<{
+      error: { code: string };
+    }>(workspace, "POST", `/api/rounds/${round.id}/route`, {
+      requestId: nextId("switch-live-route"),
+      route: { connectionId: "replacement-route", model: "fixture-api" }
+    });
+    expect(switched.status).toBe(409);
+    expect(switched.data.error.code).toBe("ROUND_STATE_CONFLICT");
+
+    const current = await callJson<RoundDetail>(
+      workspace,
+      "GET",
+      `/api/rounds/${round.id}`
+    );
+    expect(current.data.route).toEqual({
+      connectionId: "live-route",
+      model: "fixture-api"
+    });
+    expect(current.data.routeHistory).toEqual([]);
+    expect(current.data.generation.status).toBe("in_flight");
+
+    const finished = await callJson<RoundDetail>(
+      workspace,
+      "POST",
+      `/api/rounds/${round.id}/finish`,
+      { requestId: nextId("finish-live-route") }
+    );
+    expect(finished.status).toBe(200);
+    await expect(pendingAnswer).resolves.toMatchObject({ status: "ended" });
+    await closed;
+  }, 15_000);
+
   it("returns an empty route history when replaying a legacy Task 3 receipt", async () => {
     const dataDir = await createWorkspace();
     const workspace = await startWorkspace(dataDir);

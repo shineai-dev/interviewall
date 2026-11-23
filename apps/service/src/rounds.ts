@@ -1123,6 +1123,28 @@ export class RoundStore {
       }
 
       const now = readClock(this.now);
+      const liveClaim = database
+        .prepare(`
+          SELECT 1 AS live
+          FROM round_generation_jobs AS job
+          JOIN service_instances AS instance
+            ON instance.id = job.owner_instance_id
+           AND instance.owner_id = job.owner_id
+          WHERE job.round_id = ? AND job.owner_id = ?
+            AND job.status = 'in_flight'
+            AND job.token IS NOT NULL
+            AND job.lease_expires_at IS NOT NULL
+            AND job.lease_expires_at > ?
+            AND instance.closed_at IS NULL
+        `)
+        .get(roundId, this.ownerId, now);
+      if (liveClaim) {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "Wait for the current model request before switching routes"
+        );
+      }
       const conversationId = `conversation_${this.newId()}`;
       database
         .prepare(`

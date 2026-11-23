@@ -15,7 +15,7 @@ interface InterviewWithRound {
 interface InterviewListProps {
   resumes: ResumeSummary[];
   onOpenRound: (roundId: string) => void;
-  onStartNew: (resume: ResumeSummary) => void;
+  onStartNextRound: (interview: Interview, resume: ResumeSummary) => void;
   onOpenResumes: () => void;
 }
 
@@ -40,7 +40,7 @@ function formatTime(timestamp: number): string {
 export function InterviewList({
   resumes,
   onOpenRound,
-  onStartNew,
+  onStartNextRound,
   onOpenResumes
 }: InterviewListProps) {
   const [state, setState] = useState<
@@ -158,7 +158,7 @@ export function InterviewList({
                     <button
                       className="button button--primary"
                       type="button"
-                      onClick={() => onStartNew(resume)}
+                      onClick={() => onStartNextRound(interview, resume)}
                     >
                       开新一轮
                     </button>

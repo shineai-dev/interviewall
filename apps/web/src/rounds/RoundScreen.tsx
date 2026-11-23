@@ -284,6 +284,12 @@ export function RoundScreen({
         </div>
       </header>
 
+      {round.versionNotice.updated ? (
+        <p className="round-version-note" role="status">
+          本轮使用简历 v{round.versionNotice.currentVersionNumber}，上一轮为
+          v{round.versionNotice.previousVersionNumber}。
+        </p>
+      ) : null}
       {round.timing.reminderDue ? (
         <p className="round-reminder" role="status">
           本轮已进行约 60 分钟。可以收尾，也可以继续作答。
@@ -373,9 +379,12 @@ export function RoundScreen({
                       "switch-route",
                       "切换模型",
                       async () => {
+                        const routeKey =
+                          `switch-round-route:${switchRoute.connectionId}:` +
+                          switchRoute.model;
                         await switchRoundRoute(round.id, {
                           requestId: stableRequestId(
-                            "switch-round-route",
+                            routeKey,
                             "switch-route"
                           ),
                           route: switchRoute
