@@ -1077,7 +1077,22 @@ export class ProviderGateway implements ModelGateway {
       this.#settings.readConnection(connectionId, signal),
       signal
     );
-    const signature = `${revision ?? "legacy"}:${connection.updatedAt}:${workspace ?? ""}`;
+    const cwd = join(
+      this.#dataDir,
+      "agent-cwd",
+      connectionId.replace(/[^A-Za-z0-9._-]/g, "_")
+    );
+    // Credential rotations can keep the same timestamp and endpoint.
+    const signature =
+      connection.kind === "api"
+        ? JSON.stringify([
+            connection.kind,
+            connection.endpoint,
+            revision,
+            connection.updatedAt,
+            workspace
+          ])
+        : JSON.stringify([connection.kind, connection.endpoint, cwd]);
     const cached = this.#connections.get(connectionId);
     if (cached?.signature === signature) {
       signal.throwIfAborted();
@@ -1109,11 +1124,6 @@ export class ProviderGateway implements ModelGateway {
         }
       });
     } else {
-      const cwd = join(
-        this.#dataDir,
-        "agent-cwd",
-        connectionId.replace(/[^A-Za-z0-9._-]/g, "_")
-      );
       await raceWithSignal(mkdir(cwd, { recursive: true }), signal);
       const command = await raceWithSignal(
         this.#commandResolver(connection.kind),

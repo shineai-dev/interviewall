@@ -443,7 +443,9 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
         const settings = await withServiceErrorsAsync(() =>
           context.providerSettings.saveConnection(connectionId, requestBody)
         );
-        await context.providerGateway.invalidate(connectionId);
+        if (requestBody.kind === "api") {
+          await context.providerGateway.invalidate(connectionId);
+        }
         sendJson(response, 200, settings);
         return true;
       }

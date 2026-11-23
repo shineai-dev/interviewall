@@ -716,6 +716,137 @@ describe("model transport integration", () => {
     expect(await settleWithin(150, gateway.close())).toBe("fulfilled");
   });
 
+  it.each(["default route", "model catalog"] as const)(
+    "keeps a live Agent transport when another service changes only the %s",
+    async (changedSetting) => {
+      const dataDir = await createWorkspace();
+      const vault = new MemoryCredentialVault();
+      const writer = await openProviderSettings({ dataDir, vault });
+      await writer.saveConnection("cached-agent", {
+        defaultModel: "fixture-codex",
+        kind: "codex",
+        models: ["alternate"],
+        name: "Synthetic Agent"
+      });
+      const reader = await openProviderSettings({ dataDir, vault });
+      const firstStarted = deferred<void>();
+      const releaseFirst = deferred<void>();
+      const transportClosed = deferred<void>();
+      let factoryCalls = 0;
+      let closeCalls = 0;
+      const gateway = new ProviderGateway({
+        commandResolver: async () => ({ executable: process.execPath, args: [] }),
+        connectionFactory: () => {
+          factoryCalls += 1;
+          return {
+            stateful: true,
+            async close() {
+              closeCalls += 1;
+              transportClosed.resolve();
+            },
+            async *stream(request) {
+              const text = request.messages.at(-1)!.content;
+              if (text === "first") {
+                firstStarted.resolve();
+                await Promise.race([
+                  releaseFirst.promise,
+                  transportClosed.promise.then(() => {
+                    throw new Error("The live Agent transport was closed");
+                  })
+                ]);
+              }
+              yield { type: "text-delta", delta: text };
+              yield {
+                type: "completed",
+                finishReason: "stop",
+                reportedModel: request.model,
+                usage: {
+                  inputTokens: null,
+                  outputTokens: null,
+                  reported: false,
+                  totalTokens: null
+                }
+              };
+            }
+          };
+        },
+        dataDir,
+        settings: reader,
+        timeoutMs: 5_000
+      });
+      const complete = (text: string) => gateway.complete(
+        {
+          conversationId: `conversation-${text}`,
+          messages: [{ content: text, role: "user" }],
+          purpose: "question",
+          requestId: `request-${text}`,
+          route: { connectionId: "cached-agent", model: "fixture-codex" }
+        },
+        new AbortController().signal
+      );
+      const first = complete("first").then(
+        (text) => ({ text }),
+        (error: Error) => ({ error: error.message })
+      );
+      try {
+        await firstStarted.promise;
+        if (changedSetting === "default route") {
+          await writer.setDefaultRoute({ connectionId: "cached-agent", model: "alternate" });
+        } else {
+          await writer.setModels("cached-agent", ["discovered"]);
+        }
+        await expect(complete("second")).resolves.toBe("second");
+        releaseFirst.resolve();
+        expect(await first).toEqual({ text: "first" });
+        expect(factoryCalls).toBe(1);
+        expect(closeCalls).toBe(0);
+      } finally {
+        releaseFirst.resolve();
+        await gateway.close();
+        await first;
+      }
+    }
+  );
+
+  it("uses a rotated API key written by another service at the same timestamp", async () => {
+    const upstream = await startOpenAIUpstream(() => "OK");
+    const dataDir = await createWorkspace();
+    const vault = new MemoryCredentialVault();
+    const now = () => 1;
+    const writer = await openProviderSettings({ dataDir, now, vault });
+    const api = {
+      kind: "api",
+      endpoint: `${upstream.origin}/v1`,
+      defaultModel: "fixture-api",
+      name: "Synthetic API"
+    } as const;
+    await writer.saveConnection("cached-api", { ...api, apiKey: "fixture-initial-key" });
+    const reader = await openProviderSettings({ dataDir, now, vault });
+    const gateway = new ProviderGateway({ dataDir, settings: reader, timeoutMs: 5_000 });
+
+    const complete = (requestId: string) => gateway.complete(
+      {
+        conversationId: "api-rotation",
+        messages: [{ content: "Reply with OK", role: "user" }],
+        purpose: "question",
+        requestId,
+        route: { connectionId: "cached-api", model: api.defaultModel }
+      },
+      new AbortController().signal
+    );
+    try {
+      await expect(complete("before-rotation")).resolves.toBe("OK");
+      await writer.saveConnection("cached-api", { ...api, apiKey: "fixture-rotated-key" });
+      await expect(complete("after-rotation")).resolves.toBe("OK");
+      expect(upstream.requests.map(({ headers }) => headers.authorization)).toEqual([
+        "Bearer fixture-initial-key",
+        "Bearer fixture-rotated-key"
+      ]);
+    } finally {
+      await gateway.close();
+    }
+  });
+
   it("uses a fresh stateful SDK session after malformed plan text", async () => {
     const dataDir = await createWorkspace();
     const logPath = join(dataDir, "codex-protocol.jsonl");
