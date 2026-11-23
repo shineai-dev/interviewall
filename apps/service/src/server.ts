@@ -71,19 +71,22 @@ async function closeServer(
   beforeClose: () => Promise<void>
 ): Promise<void> {
   try {
-    await new Promise<void>((resolveClose, rejectClose) => {
-      server.close((error) => {
-        if (error) {
-          rejectClose(error);
-          return;
-        }
-        resolveClose();
-      });
-      server.closeIdleConnections();
-    });
     await beforeClose();
   } finally {
-    database.close();
+    try {
+      await new Promise<void>((resolveClose, rejectClose) => {
+        server.close((error) => {
+          if (error) {
+            rejectClose(error);
+            return;
+          }
+          resolveClose();
+        });
+        server.closeIdleConnections();
+      });
+    } finally {
+      database.close();
+    }
   }
 }
 
@@ -161,6 +164,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
   try {
     localPort = await listenOnLoopback(server, options.port);
   } catch (error) {
+    await rounds.close();
     database.close();
     throw error;
   }
@@ -177,7 +181,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     },
     close() {
       closePromise ??= closeServer(server, database, async () => {
-        await rounds.waitForIdle();
+        await rounds.close();
         await recovery;
       });
       return closePromise;

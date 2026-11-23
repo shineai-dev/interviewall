@@ -219,13 +219,13 @@ export interface RoundVersionNotice {
 }
 
 export interface RoundTiming {
-  startedAt: number;
+  startedAt: number | null;
   endedAt: number | null;
   pausedAt: number | null;
   pausedMs: number;
   roundElapsedMs: number;
   promptElapsedMs: number | null;
-  reminderAt: number;
+  reminderAt: number | null;
   reminderDue: boolean;
 }
 

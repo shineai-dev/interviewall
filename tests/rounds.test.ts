@@ -46,28 +46,51 @@ class DeterministicModel implements ModelGateway {
     private readonly options: {
       failPlans?: number;
       failQuestions?: number;
+      failQuestionNumbers?: number[];
       blockFirstPlan?: boolean;
+      blockQuestionAt?: number;
+      completeFirstQuestionOnce?: boolean;
     } = {}
-  ) {}
+  ) {
+    if (options.blockFirstPlan) {
+      this.planStarted = new Promise((resolve) => {
+        this.signalPlanStarted = resolve;
+      });
+    }
+    if (options.blockQuestionAt !== undefined) {
+      this.questionStarted = new Promise((resolve) => {
+        this.signalQuestionStarted = resolve;
+      });
+    }
+  }
 
   planStarted: Promise<void> = Promise.resolve();
+  questionStarted: Promise<void> = Promise.resolve();
   private signalPlanStarted: (() => void) | undefined;
+  private signalQuestionStarted: (() => void) | undefined;
   private releaseBlockedPlan: (() => void) | undefined;
+  private releaseBlockedQuestion: (() => void) | undefined;
+  private completeUntouchedQuestion: boolean | undefined;
 
-  async complete(input: ModelCompletionRequest): Promise<string> {
+  async complete(
+    input: ModelCompletionRequest,
+    signal: AbortSignal
+  ): Promise<string> {
     this.calls.push(input);
 
     if (input.purpose === "plan") {
       this.planCalls += 1;
       if (this.options.blockFirstPlan && this.planCalls === 1) {
-        this.planStarted = new Promise((resolve) => {
-          this.signalPlanStarted = resolve;
-        });
-        await new Promise<void>((resolve) => {
+        this.signalPlanStarted!();
+        await new Promise<void>((resolve, reject) => {
           this.releaseBlockedPlan = resolve;
+          signal.addEventListener(
+            "abort",
+            () => reject(new Error("synthetic plan aborted")),
+            { once: true }
+          );
         });
       }
-      this.signalPlanStarted?.();
       if (this.planCalls <= (this.options.failPlans ?? 0)) {
         throw new Error("synthetic plan failure");
       }
@@ -90,8 +113,34 @@ class DeterministicModel implements ModelGateway {
 
     if (input.purpose === "question") {
       this.questionCalls += 1;
+      if (this.options.blockQuestionAt === this.questionCalls) {
+        this.signalQuestionStarted!();
+        await new Promise<void>((resolve, reject) => {
+          this.releaseBlockedQuestion = resolve;
+          signal.addEventListener(
+            "abort",
+            () => reject(new Error("synthetic question aborted")),
+            { once: true }
+          );
+        });
+      }
       if (this.questionCalls <= (this.options.failQuestions ?? 0)) {
         throw new Error("synthetic question failure");
+      }
+      if (
+        this.options.failQuestionNumbers?.includes(this.questionCalls)
+      ) {
+        throw new Error("synthetic numbered question failure");
+      }
+      if (
+        this.options.completeFirstQuestionOnce &&
+        this.completeUntouchedQuestion === undefined
+      ) {
+        this.completeUntouchedQuestion = true;
+      }
+      if (this.completeUntouchedQuestion) {
+        this.completeUntouchedQuestion = false;
+        return JSON.stringify({ version: 1, action: "complete" });
       }
       const currentCount =
         (this.questionCounts.get(input.conversationId) ?? 0) + 1;
@@ -144,6 +193,10 @@ class DeterministicModel implements ModelGateway {
   releasePlan(): void {
     this.releaseBlockedPlan?.();
   }
+
+  releaseQuestion(): void {
+    this.releaseBlockedQuestion?.();
+  }
 }
 
 class AdvancingModel extends DeterministicModel {
@@ -154,13 +207,16 @@ class AdvancingModel extends DeterministicModel {
     super();
   }
 
-  override async complete(input: ModelCompletionRequest): Promise<string> {
+  override async complete(
+    input: ModelCompletionRequest,
+    signal: AbortSignal
+  ): Promise<string> {
     const previous = this.clock.value;
     if (input.purpose === "plan") {
       this.clock.value += this.advanceBy;
     }
     try {
-      return await super.complete(input);
+      return await super.complete(input, signal);
     } finally {
       if (this.clock.value < previous) {
         this.clock.value = previous;
@@ -358,6 +414,22 @@ async function answerPrompt(
     path: `/api/rounds/${round.id}/prompts/${promptId}/answer`,
     body: input
   });
+}
+
+async function showCurrentPrompt(
+  port: number,
+  round: RoundDetail
+): Promise<RoundDetail> {
+  const promptId = round.currentPrompt?.id;
+  if (!promptId) {
+    throw new Error("round has no current prompt");
+  }
+  const response = await callJson<RoundDetail>(port, {
+    method: "POST",
+    path: `/api/rounds/${round.id}/prompts/${promptId}/show`
+  });
+  expect(response.status).toBe(200);
+  return response.data;
 }
 
 afterEach(async () => {
@@ -649,7 +721,14 @@ describe("interviews and recoverable rounds", () => {
     expect(pendingReplayResult.status).toBe(200);
     expect(
       (JSON.parse(pendingReplayResult.body) as RoundDetail).status
-    ).toBe("awaiting_answer");
+    ).toBe("generating");
+
+    const advancedAfterReplay = await callJson<RoundDetail>(port, {
+      method: "POST",
+      path: `/api/rounds/${round.id}/advance`
+    });
+    expect(advancedAfterReplay.status).toBe(200);
+    expect(advancedAfterReplay.data.status).toBe("awaiting_answer");
 
     const detail = await readRound(port, round.id);
     expect(detail.answers).toHaveLength(1);
@@ -664,6 +743,9 @@ describe("interviews and recoverable rounds", () => {
       } satisfies AnswerRequest
     });
     expect(replay.status).toBe(200);
+    expect((JSON.parse(replay.body) as RoundDetail).status).toBe(
+      "generating"
+    );
     expect((JSON.parse(replay.body) as RoundDetail).answers).toHaveLength(1);
     expect(model.planCalls).toBe(1);
   });
@@ -716,7 +798,9 @@ describe("interviews and recoverable rounds", () => {
     const interview = await createInterview(port, resume.id);
     const round = await startRound(port, interview.id);
 
-    expect(round.currentPrompt?.shownAt).toBe(0);
+    expect(round.currentPrompt?.shownAt).toBeNull();
+    expect(round.timing.startedAt).toBeNull();
+    expect(round.timing.roundElapsedMs).toBe(0);
 
     clock.value = 5_000;
     const shownAgain = await callJson<RoundDetail>(port, {
@@ -724,7 +808,8 @@ describe("interviews and recoverable rounds", () => {
       path: `/api/rounds/${round.id}/prompts/${round.currentPrompt!.id}/show`,
     });
     expect(shownAgain.status).toBe(200);
-    expect(shownAgain.data.currentPrompt?.shownAt).toBe(0);
+    expect(shownAgain.data.currentPrompt?.shownAt).toBe(5_000);
+    expect(shownAgain.data.timing.startedAt).toBe(5_000);
 
     clock.value = 10_000;
     const paused = await callJson<RoundDetail>(port, {
@@ -751,21 +836,26 @@ describe("interviews and recoverable rounds", () => {
     expect(answered.status).toBe(200);
     const afterAnswer = JSON.parse(answered.body) as RoundDetail;
 
-    expect(afterAnswer.timing.roundElapsedMs).toBe(35_000);
+    expect(afterAnswer.timing.roundElapsedMs).toBe(30_000);
     expect(afterAnswer.timing.pausedMs).toBe(30_000);
     expect(afterAnswer.answers[0]).toMatchObject({
-      shownAt: 0,
+      shownAt: 5_000,
       submittedAt: 60_000,
-      elapsedMs: 30_000
+      elapsedMs: 25_000
     });
-    expect(afterAnswer.currentPrompt?.shownAt).toBe(65_000);
-    expect(afterAnswer.timing.promptElapsedMs).toBe(0);
+    expect(afterAnswer.currentPrompt?.shownAt).toBeNull();
+    expect(afterAnswer.timing.promptElapsedMs).toBeNull();
     expect(afterAnswer.timing.reminderDue).toBe(false);
 
-    clock.value = 3_630_000;
+    clock.value = 65_000;
+    const shownQuestion = await showCurrentPrompt(port, afterAnswer);
+    expect(shownQuestion.currentPrompt?.shownAt).toBe(65_000);
+    expect(shownQuestion.timing.promptElapsedMs).toBe(0);
+
+    clock.value = 3_635_000;
     const reminder = await readRound(port, round.id);
     expect(reminder.timing.roundElapsedMs).toBe(3_600_000);
-    expect(reminder.timing.reminderAt).toBe(3_630_000);
+    expect(reminder.timing.reminderAt).toBe(3_635_000);
     expect(reminder.timing.reminderDue).toBe(true);
   });
 
@@ -856,5 +946,303 @@ describe("interviews and recoverable rounds", () => {
     expect(skipped.data.plan?.topics[0]?.status).toBe("skipped");
     expect(skipped.data.currentPrompt?.topicId).toBe("topic_2");
     expect(skipped.data.prompts.filter((prompt) => prompt.status === "awaiting")).toHaveLength(1);
+  });
+
+  it("skips an answered topic while its next follow-up is delayed", async () => {
+    const model = new DeterministicModel({ blockQuestionAt: 2 });
+    const server = await startWorkspace(await createWorkspace(), {
+      modelGateway: model
+    });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await startRound(port, interview.id);
+    const afterIntro = JSON.parse(
+      (await answerPrompt(port, round, "跳过生成中的追问介绍。")).body
+    ) as RoundDetail;
+    const answeredRoot = afterIntro.currentPrompt!;
+
+    const delayedFollowUp = answerPrompt(
+      port,
+      afterIntro,
+      "该主题已有一条提交回答。"
+    );
+    await model.questionStarted;
+
+    const skipRequest = call(port, {
+      path: `/api/rounds/${round.id}/prompts/${answeredRoot.id}/skip`,
+      body: {
+        requestId: "skip-while-follow-up-generates"
+      } satisfies SkipRequest
+    });
+    await waitFor(
+      () => readRound(port, round.id),
+      (detail) => detail.plan?.topics[0]?.status === "skipped",
+      "skip while follow-up generation is blocked"
+    );
+    model.releaseQuestion();
+    const [answerResult, skipResult] = await Promise.all([
+      delayedFollowUp,
+      skipRequest
+    ]);
+    expect(answerResult.status, answerResult.body).toBe(200);
+    expect(skipResult.status).toBe(200);
+    const skipped = JSON.parse(skipResult.body) as RoundDetail;
+
+    expect(skipped.plan?.topics[0]?.status).toBe("skipped");
+    expect(skipped.currentPrompt).toMatchObject({
+      kind: "question",
+      topicId: "topic_2",
+      shownAt: null
+    });
+    expect(skipped.answers).toHaveLength(2);
+    expect(
+      skipped.prompts.some(
+        (prompt) =>
+          prompt.topicId === "topic_1" &&
+          prompt.kind === "follow_up"
+      )
+    ).toBe(false);
+  });
+
+  it("returns the stored result for an old answer without advancing a newer job", async () => {
+    const model = new DeterministicModel({
+      failPlans: 1,
+      failQuestionNumbers: [4]
+    });
+    const server = await startWorkspace(await createWorkspace(), {
+      modelGateway: model
+    });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await startRound(port, interview.id);
+    const introText = "重放时只能返回第一次提交结果。";
+    const introRequestId = "answer-intro-stable-replay";
+
+    const needsPlanRetry = JSON.parse(
+      (await answerPrompt(port, round, introText, introRequestId)).body
+    ) as RoundDetail;
+    expect(needsPlanRetry.status).toBe("needs_retry");
+
+    const afterPlanRetry = await callJson<RoundDetail>(port, {
+      method: "POST",
+      path: `/api/rounds/${round.id}/advance`
+    });
+    expect(afterPlanRetry.status).toBe(200);
+
+    const afterRoot = JSON.parse(
+      (await answerPrompt(port, afterPlanRetry.data, "第一条主题回答。")).body
+    ) as RoundDetail;
+    const afterFollowUp = JSON.parse(
+      (await answerPrompt(port, afterRoot, "追问回答。")).body
+    ) as RoundDetail;
+    expect(afterFollowUp.status).toBe("needs_retry");
+    const callsBeforeReplay = model.calls.length;
+
+    const replay = await callJson<RoundDetail>(port, {
+      path: `/api/rounds/${round.id}/prompts/${round.currentPrompt!.id}/answer`,
+      body: {
+        text: introText,
+        input: { mode: "text" },
+        requestId: introRequestId
+      } satisfies AnswerRequest
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.data.status).toBe("generating");
+    expect(replay.data.plan).toBeNull();
+    expect(replay.data.answers).toHaveLength(1);
+    expect(model.calls).toHaveLength(callsBeforeReplay);
+
+    const explicitAdvance = await callJson<RoundDetail>(port, {
+      method: "POST",
+      path: `/api/rounds/${round.id}/advance`
+    });
+    expect(explicitAdvance.status).toBe(200);
+    expect(model.calls).toHaveLength(callsBeforeReplay + 1);
+  });
+
+  it("starts clocks on first exposure and keeps generated prompts hidden until shown", async () => {
+    const clock = { value: 1_000 };
+    const model = new AdvancingModel(5_000, clock);
+    const server = await startWorkspace(await createWorkspace(), {
+      modelGateway: model,
+      now: () => clock.value
+    });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await startRound(port, interview.id);
+
+    expect(round.currentPrompt?.shownAt).toBeNull();
+    expect(round.timing.startedAt).toBeNull();
+    expect(round.timing.roundElapsedMs).toBe(0);
+
+    clock.value = 5_000;
+    const [firstShow, secondShow] = await Promise.all([
+      showCurrentPrompt(port, round),
+      showCurrentPrompt(port, round)
+    ]);
+    expect(firstShow.currentPrompt?.shownAt).toBe(5_000);
+    expect(secondShow.currentPrompt?.shownAt).toBe(5_000);
+    expect(firstShow.timing.startedAt).toBe(5_000);
+    expect(secondShow.timing.startedAt).toBe(5_000);
+
+    clock.value = 6_000;
+    const afterIntro = JSON.parse(
+      (await answerPrompt(port, firstShow, "按首次展示开始计时。")).body
+    ) as RoundDetail;
+    expect(afterIntro.currentPrompt?.shownAt).toBeNull();
+    expect(afterIntro.timing.promptElapsedMs).toBeNull();
+    expect(afterIntro.timing.roundElapsedMs).toBe(6_000);
+
+    clock.value = 20_000;
+    const shownQuestion = await showCurrentPrompt(port, afterIntro);
+    expect(shownQuestion.currentPrompt?.shownAt).toBe(20_000);
+    expect(shownQuestion.timing.promptElapsedMs).toBe(0);
+    expect(shownQuestion.timing.roundElapsedMs).toBe(15_000);
+  });
+
+  it("rejects complete for a topic that has no main prompt", async () => {
+    const model = new DeterministicModel({
+      completeFirstQuestionOnce: true
+    });
+    const server = await startWorkspace(await createWorkspace(), {
+      modelGateway: model
+    });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await startRound(port, interview.id);
+    const afterIntro = JSON.parse(
+      (await answerPrompt(port, round, "先验证题目必须存在。")).body
+    ) as RoundDetail;
+
+    expect(afterIntro.status).toBe("needs_retry");
+    expect(afterIntro.plan?.topics).toHaveLength(2);
+    expect(afterIntro.prompts).toHaveLength(1);
+
+    const retried = await callJson<RoundDetail>(port, {
+      method: "POST",
+      path: `/api/rounds/${round.id}/advance`
+    });
+    expect(retried.status).toBe(200);
+    expect(retried.data.status).toBe("awaiting_answer");
+    expect(retried.data.currentPrompt?.topicId).toBe("topic_1");
+  });
+
+  it("does not steal a live generation claim from another service", async () => {
+    const dataDir = await createWorkspace();
+    const modelA = new DeterministicModel({ blockQuestionAt: 1 });
+    const first = await startWorkspace(dataDir, {
+      modelGateway: modelA
+    });
+    const firstPort = Number(new URL(first.origin).port);
+    const resume = await createResume(firstPort);
+    const interview = await createInterview(firstPort, resume.id);
+    const round = await startRound(firstPort, interview.id);
+    const pendingAnswer = answerPrompt(
+      firstPort,
+      round,
+      "两个服务共享数据时只允许一个占用生成。"
+    );
+    await modelA.questionStarted;
+
+    const modelB = new DeterministicModel();
+    const second = await startWorkspace(dataDir, {
+      modelGateway: modelB
+    });
+    const secondPort = Number(new URL(second.origin).port);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(modelB.calls).toHaveLength(0);
+      const live = await readRound(secondPort, round.id);
+      expect(live.generation).toMatchObject({
+        stage: "question",
+        status: "in_flight"
+      });
+    } finally {
+      modelA.releaseQuestion();
+      await Promise.allSettled([pendingAnswer]);
+      await stopWorkspace(first);
+      await stopWorkspace(second);
+    }
+  });
+
+  it("stops local generation on close and recovers it from a restarted service", async () => {
+    const dataDir = await createWorkspace();
+    const modelA = new DeterministicModel({ blockQuestionAt: 1 });
+    const first = await startWorkspace(dataDir, {
+      modelGateway: modelA
+    });
+    const firstPort = Number(new URL(first.origin).port);
+    const resume = await createResume(firstPort);
+    const interview = await createInterview(firstPort, resume.id);
+    const round = await startRound(firstPort, interview.id);
+    const pendingAnswer = answerPrompt(
+      firstPort,
+      round,
+      "关闭服务时必须中止旧任务。"
+    );
+    await modelA.questionStarted;
+
+    const closeResult = await Promise.race([
+      first.close().then(() => ({ completed: true })),
+      new Promise<{ completed: boolean }>((resolve) => {
+        setTimeout(() => resolve({ completed: false }), 500);
+      })
+    ]);
+    if (!closeResult.completed) {
+      modelA.releaseQuestion();
+      await Promise.allSettled([pendingAnswer]);
+      await first.close();
+    } else {
+      servers.delete(first);
+      await Promise.allSettled([pendingAnswer]);
+    }
+    expect(closeResult.completed).toBe(true);
+
+    const modelB = new DeterministicModel();
+    const second = await startWorkspace(dataDir, {
+      modelGateway: modelB
+    });
+    const secondPort = Number(new URL(second.origin).port);
+    const recovered = await waitFor(
+      () => readRound(secondPort, round.id),
+      (detail) =>
+        detail.status === "awaiting_answer" &&
+        detail.currentPrompt?.topicId === "topic_1",
+      "close and restart recovery"
+    );
+    expect(modelB.calls.map((entry) => entry.purpose)).toEqual([
+      "question"
+    ]);
+    expect(recovered.answers).toHaveLength(1);
+  });
+
+  it("limits planning history to formal rounds before the current round", async () => {
+    const model = new DeterministicModel();
+    const server = await startWorkspace(await createWorkspace(), {
+      modelGateway: model
+    });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const firstRound = await startRound(port, interview.id);
+    const secondRound = await startRound(port, interview.id);
+
+    await answerPrompt(port, secondRound, "后开轮次先提交的回答。");
+    await answerPrompt(port, firstRound, "先开轮次后提交的回答。");
+
+    const firstPlanCall = model.calls.find(
+      (entry) =>
+        entry.purpose === "plan" &&
+        entry.conversationId === firstRound.conversationId
+    );
+    expect(firstPlanCall).toBeDefined();
+    const planInput = JSON.parse(
+      firstPlanCall!.messages[1]!.content
+    ) as { history: unknown[] };
+    expect(planInput.history).toEqual([]);
   });
 });

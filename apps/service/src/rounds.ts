@@ -36,6 +36,7 @@ import {
 
 const FIXED_INTRO =
   "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";
+const GENERATION_LEASE_MS = 120_000;
 
 interface ReceiptRow {
   request_hash: string;
@@ -63,6 +64,7 @@ interface RoundRow {
   current_prompt_id: string | null;
   plan_generated_at: number | null;
   started_at: number;
+  timing_started_at: number | null;
   ended_at: number | null;
   paused_at: number | null;
   paused_total_ms: number;
@@ -114,6 +116,8 @@ interface JobRow {
   after_prompt_id: string | null;
   request_id: string;
   token: string | null;
+  owner_instance_id: string | null;
+  lease_expires_at: number | null;
   attempt: number;
   last_error: string | null;
   updated_at: number;
@@ -411,6 +415,10 @@ export class RoundStore {
   private readonly now: Clock;
   private readonly newId: () => string;
   private readonly activeGenerations = new Map<string, Promise<void>>();
+  private readonly activeControllers = new Map<string, AbortController>();
+  private readonly instanceId: string;
+  private closed = false;
+  private closePromise: Promise<void> | undefined;
 
   constructor(
     private readonly database: LocalDatabase,
@@ -420,6 +428,22 @@ export class RoundStore {
   ) {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
+    this.instanceId = `service_${this.newId()}`;
+    const now = readClock(this.now);
+    this.database.transaction((database) => {
+      database
+        .prepare(`
+          INSERT INTO service_instances (
+            id,
+            owner_id,
+            started_at,
+            heartbeat_at,
+            closed_at
+          )
+          VALUES (?, ?, ?, ?, NULL)
+        `)
+        .run(this.instanceId, this.ownerId, now, now);
+    });
   }
 
   private readReceipt(
@@ -479,21 +503,6 @@ export class RoundStore {
       );
   }
 
-  private updateReceiptResult(
-    database: LocalDatabase["connection"],
-    operation: string,
-    requestId: string,
-    result: RoundDetail
-  ): void {
-    database
-      .prepare(`
-        UPDATE request_receipts
-        SET result_json = ?
-        WHERE owner_id = ? AND operation = ? AND request_id = ?
-      `)
-      .run(JSON.stringify(result), this.ownerId, operation, requestId);
-  }
-
   private readRoundRow(
     database: LocalDatabase["connection"],
     roundId: string
@@ -516,6 +525,7 @@ export class RoundStore {
           current_prompt_id,
           plan_generated_at,
           started_at,
+          timing_started_at,
           ended_at,
           paused_at,
           paused_total_ms,
@@ -649,6 +659,8 @@ export class RoundStore {
           after_prompt_id,
           request_id,
           token,
+          owner_instance_id,
+          lease_expires_at,
           attempt,
           last_error,
           updated_at
@@ -729,20 +741,26 @@ export class RoundStore {
     const currentPromptRow = promptRows.find(
       (prompt) => prompt.id === round.current_prompt_id
     );
+    const timingStartedAt = round.timing_started_at;
     const timing: RoundTiming = {
-      startedAt: round.started_at,
+      startedAt: timingStartedAt,
       endedAt: round.ended_at,
       pausedAt: round.paused_at,
       pausedMs:
-        round.paused_total_ms +
-        (round.paused_at === null ? 0 : now - round.paused_at),
-      roundElapsedMs: roundElapsedMs(
-        round.started_at,
-        round.ended_at,
-        round.paused_total_ms,
-        round.paused_at,
-        now
-      ),
+        timingStartedAt === null
+          ? 0
+          : round.paused_total_ms +
+            (round.paused_at === null ? 0 : now - round.paused_at),
+      roundElapsedMs:
+        timingStartedAt === null
+          ? 0
+          : roundElapsedMs(
+              timingStartedAt,
+              round.ended_at,
+              round.paused_total_ms,
+              round.paused_at,
+              now
+            ),
       promptElapsedMs: currentPromptRow
         ? promptElapsedMs(
             currentPromptRow.shown_at,
@@ -753,17 +771,21 @@ export class RoundStore {
           )
         : null,
       reminderAt:
-        round.started_at +
-        round.paused_total_ms +
-        (round.paused_at === null ? 0 : now - round.paused_at) +
-        ROUND_REMINDER_MS,
-      reminderDue: isRoundReminderDue(
-        round.started_at,
-        round.ended_at,
-        round.paused_total_ms,
-        round.paused_at,
-        now
-      )
+        timingStartedAt === null
+          ? null
+          : timingStartedAt +
+            round.paused_total_ms +
+            (round.paused_at === null ? 0 : now - round.paused_at) +
+            ROUND_REMINDER_MS,
+      reminderDue:
+        timingStartedAt !== null &&
+        isRoundReminderDue(
+          timingStartedAt,
+          round.ended_at,
+          round.paused_total_ms,
+          round.paused_at,
+          now
+        )
     };
 
     return {
@@ -964,9 +986,9 @@ export class RoundStore {
             elapsed_ms,
             created_at
           )
-          VALUES (?, ?, ?, NULL, 1, 'intro', 'fixed', ?, 'awaiting', ?, NULL, NULL, 0, NULL, ?)
+          VALUES (?, ?, ?, NULL, 1, 'intro', 'fixed', ?, 'awaiting', NULL, NULL, NULL, 0, NULL, ?)
         `)
-        .run(promptId, this.ownerId, roundId, FIXED_INTRO, now, now);
+        .run(promptId, this.ownerId, roundId, FIXED_INTRO, now);
 
       database
         .prepare(`
@@ -1088,17 +1110,29 @@ export class RoundStore {
         database
           .prepare(`
             UPDATE round_prompts
-            SET shown_at = ?
+            SET
+              shown_at = ?,
+              prompt_paused_at = CASE WHEN ? = 1 THEN ? ELSE NULL END
             WHERE id = ? AND round_id = ? AND owner_id = ?
           `)
-          .run(now, input.promptId, input.roundId, this.ownerId);
+          .run(
+            now,
+            round.status === "paused" ? 1 : 0,
+            now,
+            input.promptId,
+            input.roundId,
+            this.ownerId
+          );
         database
           .prepare(`
             UPDATE interview_rounds
-            SET state_version = state_version + 1, updated_at = ?
+            SET
+              timing_started_at = COALESCE(timing_started_at, ?),
+              state_version = state_version + 1,
+              updated_at = ?
             WHERE id = ? AND owner_id = ?
           `)
-          .run(now, input.roundId, this.ownerId);
+          .run(now, now, input.roundId, this.ownerId);
       }
       return this.readDetail(database, input.roundId);
     });
@@ -1221,6 +1255,17 @@ export class RoundStore {
 
       const now = readClock(this.now);
       const shownAt = prompt.shown_at ?? now;
+      if (prompt.shown_at === null) {
+        database
+          .prepare(`
+            UPDATE interview_rounds
+            SET
+              timing_started_at = COALESCE(timing_started_at, ?),
+              updated_at = ?
+            WHERE id = ? AND owner_id = ?
+          `)
+          .run(now, now, roundId, this.ownerId);
+      }
       const elapsed = promptElapsedMs(
         shownAt,
         now,
@@ -1343,23 +1388,11 @@ export class RoundStore {
       return { detail, replay: false };
     });
 
-    if (
-      !initial.replay ||
-      initial.detail.generation.status === "pending" ||
-      initial.detail.generation.status === "failed"
-    ) {
-      await this.driveRound(roundId);
+    if (initial.replay) {
+      return initial.detail;
     }
-    const final = this.readRound(roundId);
-    this.database.transaction((database) =>
-      this.updateReceiptResult(
-        database,
-        "answer_prompt",
-        input.requestId,
-        final
-      )
-    );
-    return final;
+    await this.driveRound(roundId);
+    return this.readRound(roundId);
   }
 
   async skip(roundId: string, promptId: string, input: SkipRequest) {
@@ -1397,14 +1430,6 @@ export class RoundStore {
           "Resume the round before skipping"
         );
       }
-      if (round.current_prompt_id !== promptId) {
-        throw new RoundServiceError(
-          409,
-          "PROMPT_NOT_CURRENT",
-          "Only the current prompt can be skipped"
-        );
-      }
-
       const prompt = database
         .prepare(`
           SELECT
@@ -1440,11 +1465,33 @@ export class RoundStore {
           "The introduction is required before the topic plan"
         );
       }
-      if (prompt.status !== "awaiting") {
+      const generationJob = this.readJob(database, roundId);
+      const latestPrompt = this.readPrompts(database, roundId).at(-1);
+      const isCurrent = round.current_prompt_id === promptId;
+      const canSkipDuringGeneration =
+        prompt.status === "answered" &&
+        prompt.topic_id !== null &&
+        (round.status === "generating" ||
+          round.status === "needs_retry") &&
+        generationJob?.stage === "question" &&
+        generationJob.topic_id === prompt.topic_id &&
+        latestPrompt?.topic_id === prompt.topic_id;
+      if (!isCurrent && !canSkipDuringGeneration) {
+        throw new RoundServiceError(
+          409,
+          "PROMPT_NOT_CURRENT",
+          "Only the current topic prompt can be skipped"
+        );
+      }
+      const promptToSkip =
+        canSkipDuringGeneration && latestPrompt
+          ? latestPrompt
+          : prompt;
+      if (promptToSkip.status === "skipped") {
         throw new RoundServiceError(
           409,
           "ROUND_STATE_CONFLICT",
-          "Only an awaiting prompt can be skipped"
+          "The topic has already been skipped"
         );
       }
 
@@ -1459,7 +1506,7 @@ export class RoundStore {
             elapsed_ms = NULL
           WHERE id = ? AND round_id = ? AND owner_id = ?
         `)
-        .run(promptId, roundId, this.ownerId);
+        .run(promptToSkip.id, roundId, this.ownerId);
 
       const nextTopic = database
         .prepare(`
@@ -1472,7 +1519,7 @@ export class RoundStore {
           ORDER BY next.ordinal ASC
           LIMIT 1
         `)
-        .get(prompt.topic_id, roundId, this.ownerId) as
+        .get(promptToSkip.topic_id, roundId, this.ownerId) as
         | { id: string; ordinal: number }
         | undefined;
 
@@ -1488,11 +1535,13 @@ export class RoundStore {
               after_prompt_id,
               request_id,
               token,
+              owner_instance_id,
+              lease_expires_at,
               attempt,
               last_error,
               updated_at
             )
-            VALUES (?, ?, 'question', 'pending', ?, NULL, ?, NULL, 0, NULL, ?)
+            VALUES (?, ?, 'question', 'pending', ?, NULL, ?, NULL, NULL, NULL, 0, NULL, ?)
             ON CONFLICT(round_id) DO UPDATE SET
               stage = 'question',
               status = 'pending',
@@ -1500,6 +1549,8 @@ export class RoundStore {
               after_prompt_id = NULL,
               request_id = excluded.request_id,
               token = NULL,
+              owner_instance_id = NULL,
+              lease_expires_at = NULL,
               attempt = 0,
               last_error = NULL,
               updated_at = excluded.updated_at
@@ -1528,7 +1579,13 @@ export class RoundStore {
         database
           .prepare(`
             UPDATE round_generation_jobs
-            SET status = 'idle', token = NULL, last_error = NULL, updated_at = ?
+            SET
+              status = 'idle',
+              token = NULL,
+              owner_instance_id = NULL,
+              lease_expires_at = NULL,
+              last_error = NULL,
+              updated_at = ?
             WHERE round_id = ? AND owner_id = ?
           `)
           .run(now, roundId, this.ownerId);
@@ -1560,23 +1617,12 @@ export class RoundStore {
       return { detail, replay: false };
     });
 
-    if (
-      !initial.replay ||
-      initial.detail.generation.status === "pending" ||
-      initial.detail.generation.status === "failed"
-    ) {
-      await this.driveRound(roundId);
+    if (initial.replay) {
+      return initial.detail;
     }
-    const final = this.readRound(roundId);
-    this.database.transaction((database) =>
-      this.updateReceiptResult(
-        database,
-        "skip_prompt",
-        input.requestId,
-        final
-      )
-    );
-    return final;
+    this.activeControllers.get(roundId)?.abort();
+    await this.driveRound(roundId);
+    return this.readRound(roundId);
   }
 
   pause(roundId: string, input: RoundControlRequest): RoundDetail {
@@ -1622,7 +1668,8 @@ export class RoundStore {
             UPDATE round_prompts
             SET prompt_paused_at = ?
             WHERE id = ? AND round_id = ? AND owner_id = ?
-              AND status = 'awaiting' AND prompt_paused_at IS NULL
+              AND status = 'awaiting' AND shown_at IS NOT NULL
+              AND prompt_paused_at IS NULL
           `)
           .run(
             now,
@@ -1676,7 +1723,10 @@ export class RoundStore {
       }
 
       const now = readClock(this.now);
-      const pausedFor = Math.max(0, now - round.paused_at);
+      const pausedFor =
+        round.timing_started_at === null
+          ? 0
+          : Math.max(0, now - round.paused_at);
       database
         .prepare(`
           UPDATE interview_rounds
@@ -1721,22 +1771,16 @@ export class RoundStore {
       return { detail, replay: false };
     });
 
+    if (initial.replay) {
+      return initial.detail;
+    }
     if (
       initial.detail.generation.status === "pending" ||
       initial.detail.generation.status === "failed"
     ) {
       await this.driveRound(roundId);
     }
-    const final = this.readRound(roundId);
-    this.database.transaction((database) =>
-      this.updateReceiptResult(
-        database,
-        "resume_round",
-        input.requestId,
-        final
-      )
-    );
-    return final;
+    return this.readRound(roundId);
   }
 
   finish(roundId: string, input: RoundControlRequest): RoundDetail {
@@ -1759,7 +1803,9 @@ export class RoundStore {
       const now = readClock(this.now);
       if (round.status !== "ended") {
         const pausedFor =
-          round.paused_at === null ? 0 : Math.max(0, now - round.paused_at);
+          round.timing_started_at === null || round.paused_at === null
+            ? 0
+            : Math.max(0, now - round.paused_at);
         database
           .prepare(`
             UPDATE round_prompts
@@ -1826,10 +1872,33 @@ export class RoundStore {
       database
         .prepare(`
           UPDATE round_generation_jobs
-          SET status = 'pending', token = NULL, updated_at = ?
-          WHERE owner_id = ? AND status IN ('in_flight', 'failed')
+          SET
+            status = 'pending',
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            updated_at = ?
+          WHERE owner_id = ?
+            AND (
+              status = 'failed'
+              OR (
+                status = 'in_flight'
+                AND (
+                  owner_instance_id IS NULL
+                  OR lease_expires_at IS NULL
+                  OR lease_expires_at <= ?
+                  OR NOT EXISTS (
+                    SELECT 1
+                    FROM service_instances AS instance
+                    WHERE instance.id = round_generation_jobs.owner_instance_id
+                      AND instance.owner_id = round_generation_jobs.owner_id
+                      AND instance.closed_at IS NULL
+                  )
+                )
+              )
+            )
         `)
-        .run(now, this.ownerId);
+        .run(now, this.ownerId, now);
       database
         .prepare(`
           UPDATE interview_rounds
@@ -1859,13 +1928,72 @@ export class RoundStore {
     }
   }
 
+  async close(): Promise<void> {
+    this.closePromise ??= this.closeInternal();
+    return this.closePromise;
+  }
+
   async waitForIdle(): Promise<void> {
     while (this.activeGenerations.size > 0) {
       await Promise.allSettled([...this.activeGenerations.values()]);
     }
   }
 
+  private async closeInternal(): Promise<void> {
+    this.closed = true;
+    for (const controller of this.activeControllers.values()) {
+      controller.abort();
+    }
+    await this.waitForIdle();
+
+    if (!this.database.connection.isOpen) {
+      return;
+    }
+    this.database.transaction((database) => {
+      const now = readClock(this.now);
+      database
+        .prepare(`
+          UPDATE service_instances
+          SET closed_at = ?, heartbeat_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(now, now, this.instanceId, this.ownerId);
+      database
+        .prepare(`
+          UPDATE round_generation_jobs
+          SET
+            status = 'pending',
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            updated_at = ?
+          WHERE owner_id = ? AND owner_instance_id = ?
+            AND status = 'in_flight'
+        `)
+        .run(now, this.ownerId, this.instanceId);
+    });
+  }
+
+  private hasPendingJob(roundId: string): boolean {
+    if (this.closed) {
+      return false;
+    }
+    return this.database.transaction((database) => {
+      const round = this.readRoundRow(database, roundId);
+      const job = this.readJob(database, roundId);
+      return (
+        round !== undefined &&
+        round.status !== "ended" &&
+        round.status !== "paused" &&
+        job?.status === "pending"
+      );
+    });
+  }
+
   private driveRound(roundId: string): Promise<void> {
+    if (this.closed) {
+      return Promise.resolve();
+    }
     const existing = this.activeGenerations.get(roundId);
     if (existing) {
       return existing;
@@ -1889,9 +2017,17 @@ export class RoundStore {
       try {
         raw = await this.callModel(claim.job, claim.round);
       } catch {
+        this.activeControllers.delete(roundId);
+        if (this.closed) {
+          return;
+        }
         this.recordGenerationFailure(roundId, claim.token);
+        if (this.hasPendingJob(roundId)) {
+          continue;
+        }
         return;
       }
+      this.activeControllers.delete(roundId);
 
       let shouldContinue: boolean;
       try {
@@ -1904,6 +2040,9 @@ export class RoundStore {
         return;
       }
       if (!shouldContinue) {
+        if (this.hasPendingJob(roundId)) {
+          continue;
+        }
         return;
       }
     }
@@ -1912,6 +2051,9 @@ export class RoundStore {
   private claimPendingJob(
     roundId: string
   ): { job: JobRow; round: RoundRow; token: string } | undefined {
+    if (this.closed) {
+      return undefined;
+    }
     return this.database.transaction((database) => {
       const round = this.readRoundRow(database, roundId);
       const job = this.readJob(database, roundId);
@@ -1933,13 +2075,22 @@ export class RoundStore {
           SET
             status = 'in_flight',
             token = ?,
+            owner_instance_id = ?,
+            lease_expires_at = ?,
             attempt = attempt + 1,
             last_error = NULL,
             updated_at = ?
           WHERE round_id = ? AND owner_id = ?
             AND status IN ('pending', 'failed')
         `)
-        .run(token, now, roundId, this.ownerId);
+        .run(
+          token,
+          this.instanceId,
+          now + GENERATION_LEASE_MS,
+          now,
+          roundId,
+          this.ownerId
+        );
       if (Number(result.changes) !== 1) {
         return undefined;
       }
@@ -1963,6 +2114,8 @@ export class RoundStore {
           ...job,
           status: "in_flight",
           token,
+          owner_instance_id: this.instanceId,
+          lease_expires_at: now + GENERATION_LEASE_MS,
           attempt: job.attempt + 1
         },
         token
@@ -1983,6 +2136,7 @@ export class RoundStore {
       messages
     };
     const controller = new AbortController();
+    this.activeControllers.set(round.id, controller);
     return this.modelGateway.complete(request, controller.signal);
   }
 
@@ -2031,6 +2185,7 @@ export class RoundStore {
                    AND previous.owner_id = prompt.owner_id
                   WHERE previous.interview_id = ?
                     AND previous.id <> ?
+                    AND previous.formal_number < ?
                     AND previous.owner_id = ?
                   ORDER BY previous.formal_number DESC, prompt.ordinal ASC
                   LIMIT 40
@@ -2038,6 +2193,7 @@ export class RoundStore {
                 .all(
                   round.interview_id,
                   round.id,
+                  round.formal_number,
                   this.ownerId
                 )
             );
@@ -2241,6 +2397,14 @@ export class RoundStore {
       }
 
       if (output.action === "complete") {
+        const topicPrompts = this.readPrompts(database, roundId).filter(
+          (prompt) => prompt.topic_id === job.topic_id
+        );
+        if (topicPrompts.length === 0) {
+          throw new ModelOutputError(
+            "Cannot complete a topic before its main prompt exists"
+          );
+        }
         const topics = this.readTopics(database, roundId);
         const currentIndex = topics.findIndex(
           (topic) => topic.id === job.topic_id
@@ -2346,7 +2510,7 @@ export class RoundStore {
             elapsed_ms,
             created_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, 'model', ?, 'awaiting', ?, NULL, NULL, 0, NULL, ?)
+          VALUES (?, ?, ?, ?, ?, ?, 'model', ?, 'awaiting', NULL, NULL, NULL, 0, NULL, ?)
         `)
         .run(
           promptId,
@@ -2356,7 +2520,6 @@ export class RoundStore {
           ordinalRow.value + 1,
           output.kind,
           output.text,
-          now,
           now
         );
       database

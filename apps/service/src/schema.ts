@@ -426,6 +426,43 @@ const migrations: Migration[] = [
           ON round_generation_jobs(owner_id, status, updated_at);
       `);
     }
+  },
+  {
+    version: 5,
+    name: "round_exposure_and_generation_ownership",
+    apply(database) {
+      database.exec(`
+        ALTER TABLE interview_rounds
+          ADD COLUMN timing_started_at INTEGER;
+
+        UPDATE interview_rounds
+        SET timing_started_at = started_at
+        WHERE timing_started_at IS NULL;
+
+        CREATE TABLE service_instances (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          started_at INTEGER NOT NULL,
+          heartbeat_at INTEGER NOT NULL,
+          closed_at INTEGER,
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE INDEX service_instances_owner_heartbeat_idx
+          ON service_instances(owner_id, closed_at, heartbeat_at DESC);
+
+        ALTER TABLE round_generation_jobs
+          ADD COLUMN owner_instance_id TEXT;
+
+        ALTER TABLE round_generation_jobs
+          ADD COLUMN lease_expires_at INTEGER;
+
+        CREATE INDEX round_generation_jobs_instance_idx
+          ON round_generation_jobs(owner_instance_id, lease_expires_at);
+      `);
+    }
   }
 ];
 
