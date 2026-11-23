@@ -1,7 +1,10 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { renameSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   AcpAgentConnection,
@@ -34,6 +37,7 @@ const MAX_MODELS = 200;
 const MAX_MODEL_LENGTH = 240;
 const MAX_NAME_LENGTH = 120;
 const PROVIDER_TIMEOUT_MS = 85_000;
+const SQLITE_BUSY = 5;
 const PROVIDER_KINDS = new Set<ProviderKind>([
   "api",
   "codex",
@@ -55,6 +59,7 @@ interface PersistedConnection {
 
 interface PersistedSettings {
   version: 1;
+  revision?: string;
   connections: PersistedConnection[];
   defaultRoute: Route | null;
   destinations: Record<
@@ -75,7 +80,7 @@ interface CredentialBundle {
 export interface CredentialVault {
   delete(reference: string): Promise<void>;
   has(reference: string): Promise<boolean>;
-  read(reference: string): Promise<string | undefined>;
+  read(reference: string, signal?: AbortSignal): Promise<string | undefined>;
   write(reference: string, secret: string): Promise<void>;
 }
 
@@ -155,8 +160,13 @@ function encodedPowerShell(script: string): string {
   return Buffer.from(script, "utf16le").toString("base64");
 }
 
-async function runPowerShell(script: string, input: string): Promise<string> {
-  const child = spawn("powershell.exe", [
+async function runPowerShell(
+  script: string,
+  input: string,
+  signal?: AbortSignal
+): Promise<string> {
+  signal?.throwIfAborted();
+  const args = [
     "-NoLogo",
     "-NoProfile",
     "-NonInteractive",
@@ -164,16 +174,17 @@ async function runPowerShell(script: string, input: string): Promise<string> {
     "Bypass",
     "-EncodedCommand",
     encodedPowerShell(script)
-  ]);
+  ];
+  const child = spawn("powershell.exe", args, { signal, windowsHide: true });
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
   child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
   child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-  child.stdin.end(input, "utf8");
-
   const exitCode = await new Promise<number>((resolve, reject) => {
     child.once("error", reject);
     child.once("close", (code) => resolve(code ?? 1));
+    child.stdin.once("error", reject);
+    child.stdin.end(input, "utf8");
   });
   if (exitCode !== 0) {
     throw new Error(
@@ -207,17 +218,21 @@ export class DpapiCredentialVault implements CredentialVault {
     }
   }
 
-  async read(reference: string): Promise<string | undefined> {
+  async read(reference: string, signal?: AbortSignal): Promise<string | undefined> {
+    signal?.throwIfAborted();
     let stored: string;
     try {
-      stored = await readFile(this.#pathFor(reference), "utf8");
+      stored = await readFile(this.#pathFor(reference), {
+        encoding: "utf8",
+        signal
+      });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return undefined;
       }
       throw error;
     }
-    return runPowerShell(DPAPI_UNPROTECT_SCRIPT, stored);
+    return runPowerShell(DPAPI_UNPROTECT_SCRIPT, stored, signal);
   }
 
   async write(reference: string, secret: string): Promise<void> {
@@ -322,8 +337,6 @@ export class ProviderSettingsService {
   readonly #settingsPath: string;
   readonly #vault: CredentialVault;
   readonly #now: () => number;
-  #settings = defaultSettings();
-  #revision = 0;
 
   constructor(options: ProviderSettingsOptions) {
     this.#settingsPath = join(options.dataDir, "settings.json");
@@ -334,10 +347,16 @@ export class ProviderSettingsService {
   }
 
   async load(): Promise<void> {
+    await this.#readPersisted();
+  }
+
+  async #readPersisted(signal?: AbortSignal): Promise<PersistedSettings> {
     try {
-      const parsed = JSON.parse(
-        await readFile(this.#settingsPath, "utf8")
-      ) as Partial<PersistedSettings>;
+      const text = await readFile(this.#settingsPath, {
+        encoding: "utf8",
+        signal
+      });
+      const parsed = JSON.parse(text) as Partial<PersistedSettings>;
       this.#validatePersisted(parsed);
       const destinations = { ...(parsed.destinations ?? {}) };
       for (const connection of parsed.connections!) {
@@ -346,17 +365,18 @@ export class ProviderSettingsService {
           kind: connection.kind
         };
       }
-      this.#settings = {
+      return {
         connections: parsed.connections!,
         defaultRoute: parsed.defaultRoute ?? null,
         destinations,
+        revision: parsed.revision,
         version: 1
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        this.#settings = defaultSettings();
-        return;
+        return defaultSettings();
       }
+      signal?.throwIfAborted();
       if (error instanceof ProviderSettingsError) {
         throw error;
       }
@@ -368,13 +388,13 @@ export class ProviderSettingsService {
     }
   }
 
-  revision(): number {
-    return this.#revision;
+  async getPublicSettings(): Promise<ProviderSettings> {
+    return this.#toPublicSettings(await this.#readPersisted());
   }
 
-  async getPublicSettings(): Promise<ProviderSettings> {
+  async #toPublicSettings(settings: PersistedSettings): Promise<ProviderSettings> {
     const connections: ProviderConnection[] = [];
-    for (const connection of this.#settings.connections) {
+    for (const connection of settings.connections) {
       connections.push({
         credentialStored:
           connection.credentialReference !== null &&
@@ -390,16 +410,20 @@ export class ProviderSettingsService {
     }
     return {
       connections,
-      defaultRoute: this.#settings.defaultRoute
-        ? { ...this.#settings.defaultRoute }
-        : null
+      defaultRoute: settings.defaultRoute ? { ...settings.defaultRoute } : null
     };
   }
 
-  readConnection(id: string): PersistedConnection {
-    const connection = this.#settings.connections.find(
-      (candidate) => candidate.id === id
-    );
+  async readConnection(id: string, signal?: AbortSignal) {
+    const settings = await this.#readPersisted(signal);
+    return {
+      connection: this.#findConnection(settings, id),
+      revision: settings.revision
+    };
+  }
+
+  #findConnection(settings: PersistedSettings, id: string): PersistedConnection {
+    const connection = settings.connections.find((candidate) => candidate.id === id);
     if (!connection) {
       throw new ProviderSettingsError(
         404,
@@ -407,11 +431,13 @@ export class ProviderSettingsService {
         "Provider connection was not found"
       );
     }
-    return structuredClone(connection);
+    return connection;
   }
 
-  async getApiKey(id: string): Promise<string | undefined> {
-    const connection = this.readConnection(id);
+  async getApiKey(id: string, signal?: AbortSignal): Promise<string | undefined> {
+    signal?.throwIfAborted();
+    const settings = await this.#readPersisted(signal);
+    const connection = this.#findConnection(settings, id);
     if (
       connection.kind !== "api" ||
       connection.credentialReference === null ||
@@ -421,7 +447,9 @@ export class ProviderSettingsService {
     ) {
       return undefined;
     }
-    const stored = await this.#vault.read(connection.credentialReference);
+    signal?.throwIfAborted();
+    const stored = await this.#vault.read(connection.credentialReference, signal);
+    signal?.throwIfAborted();
     const bundle = stored ? decodeBundle(stored) : null;
     return bundle?.origin === connection.credentialOrigin
       ? bundle.apiKey
@@ -481,156 +509,199 @@ export class ProviderSettingsService {
       );
     }
 
-    const prior = this.#settings.connections.find(
-      (connection) => connection.id === id
-    );
-    const knownDestination = this.#settings.destinations[id];
-    if (
-      (prior &&
-        (prior.kind !== kind || prior.endpoint !== endpoint)) ||
-      (knownDestination &&
-        (knownDestination.kind !== kind ||
-          knownDestination.endpoint !== endpoint))
-    ) {
-      throw new ProviderSettingsError(
-        409,
-        "PROVIDER_DESTINATION_IMMUTABLE",
-        "A connection destination is immutable. Create a new connection ID to change its kind or endpoint"
+    const nextSettings = await this.#updateSettings(async (settings) => {
+      const prior = settings.connections.find(
+        (connection) => connection.id === id
       );
-    }
-    let credentialReference = prior?.credentialReference ?? null;
-    let credentialOrigin = prior?.credentialOrigin ?? null;
-    const newOrigin = endpoint ? endpointOrigin(endpoint) : null;
-    if (prior && prior.credentialOrigin !== newOrigin) {
-      if (credentialReference) {
-        await this.#vault.delete(credentialReference);
-      }
-      credentialReference = null;
-      credentialOrigin = null;
-    }
-
-    if (apiKey) {
-      if (newOrigin === null) {
+      const knownDestination = settings.destinations[id];
+      if (
+        (prior &&
+          (prior.kind !== kind || prior.endpoint !== endpoint)) ||
+        (knownDestination &&
+          (knownDestination.kind !== kind ||
+            knownDestination.endpoint !== endpoint))
+      ) {
         throw new ProviderSettingsError(
-          400,
-          "INVALID_PROVIDER_INPUT",
-          "API connections require an endpoint"
+          409,
+          "PROVIDER_DESTINATION_IMMUTABLE",
+          "A connection destination is immutable. Create a new connection ID to change its kind or endpoint"
         );
       }
-      credentialReference = id;
-      credentialOrigin = newOrigin;
-      await this.#vault.write(
-        id,
-        JSON.stringify({
-          apiKey,
-          origin: newOrigin,
-          version: 1
-        } satisfies CredentialBundle)
-      );
-    }
+      let credentialReference = prior?.credentialReference ?? null;
+      let credentialOrigin = prior?.credentialOrigin ?? null;
+      const newOrigin = endpoint ? endpointOrigin(endpoint) : null;
+      if (prior && prior.credentialOrigin !== newOrigin) {
+        if (credentialReference) {
+          await this.#vault.delete(credentialReference);
+        }
+        credentialReference = null;
+        credentialOrigin = null;
+      }
 
-    const next: PersistedConnection = {
-      credentialOrigin,
-      credentialReference,
-      defaultModel,
-      endpoint,
-      id,
-      kind,
-      models: normalizeModels(input.models, defaultModel),
-      name,
-      updatedAt: this.#now()
-    };
-    const connections = this.#settings.connections.filter(
-      (connection) => connection.id !== id
-    );
-    connections.push(next);
-    connections.sort((left, right) => left.id.localeCompare(right.id));
-    const defaultRoute =
-      this.#settings.defaultRoute === null
-        ? { connectionId: id, model: defaultModel }
-        : this.#settings.defaultRoute.connectionId === id
+      if (apiKey) {
+        if (newOrigin === null) {
+          throw new ProviderSettingsError(
+            400,
+            "INVALID_PROVIDER_INPUT",
+            "API connections require an endpoint"
+          );
+        }
+        credentialReference = id;
+        credentialOrigin = newOrigin;
+        await this.#vault.write(
+          id,
+          JSON.stringify({
+            apiKey,
+            origin: newOrigin,
+            version: 1
+          } satisfies CredentialBundle)
+        );
+      }
+
+      const next: PersistedConnection = {
+        credentialOrigin,
+        credentialReference,
+        defaultModel,
+        endpoint,
+        id,
+        kind,
+        models: normalizeModels(input.models, defaultModel),
+        name,
+        updatedAt: this.#now()
+      };
+      const connections = settings.connections.filter(
+        (connection) => connection.id !== id
+      );
+      connections.push(next);
+      connections.sort((left, right) => left.id.localeCompare(right.id));
+      const defaultRoute =
+        settings.defaultRoute === null
           ? { connectionId: id, model: defaultModel }
-          : this.#settings.defaultRoute;
-    await this.#commit({
-      connections,
-      defaultRoute,
-      destinations: {
-        ...this.#settings.destinations,
-        [id]: { endpoint, kind }
-      },
-      version: 1
+          : settings.defaultRoute.connectionId === id
+            ? { connectionId: id, model: defaultModel }
+            : settings.defaultRoute;
+      return {
+        connections,
+        defaultRoute,
+        destinations: {
+          ...settings.destinations,
+          [id]: { endpoint, kind }
+        },
+        version: 1
+      };
     });
-    return this.getPublicSettings();
+    return this.#toPublicSettings(nextSettings);
   }
 
   async deleteConnection(id: string): Promise<ProviderSettings> {
-    const connection = this.readConnection(id);
-    if (connection.credentialReference) {
-      await this.#vault.delete(connection.credentialReference);
-    }
-    const connections = this.#settings.connections.filter(
-      (candidate) => candidate.id !== id
-    );
-    const defaultRoute =
-      this.#settings.defaultRoute?.connectionId === id
-        ? connections[0]
-          ? {
-              connectionId: connections[0].id,
-              model: connections[0].defaultModel
-            }
-          : null
-        : this.#settings.defaultRoute;
-    await this.#commit({
-      ...this.#settings,
-      connections,
-      defaultRoute
+    const next = await this.#updateSettings(async (settings) => {
+      const connection = this.#findConnection(settings, id);
+      if (connection.credentialReference) {
+        await this.#vault.delete(connection.credentialReference);
+      }
+      const connections = settings.connections.filter(
+        (candidate) => candidate.id !== id
+      );
+      const defaultRoute =
+        settings.defaultRoute?.connectionId === id
+          ? connections[0]
+            ? {
+                connectionId: connections[0].id,
+                model: connections[0].defaultModel
+              }
+            : null
+          : settings.defaultRoute;
+      return { ...settings, connections, defaultRoute };
     });
-    return this.getPublicSettings();
+    return this.#toPublicSettings(next);
   }
 
   async setDefaultRoute(route: Route): Promise<ProviderSettings> {
-    const connection = this.readConnection(route.connectionId);
-    if (!connection.models.includes(route.model)) {
-      throw new ProviderSettingsError(
-        400,
-        "INVALID_PROVIDER_INPUT",
-        "The selected model is not available for this connection"
-      );
-    }
-    await this.#commit({
-      ...this.#settings,
-      defaultRoute: { ...route }
+    const next = await this.#updateSettings((settings) => {
+      const connection = this.#findConnection(settings, route.connectionId);
+      if (!connection.models.includes(route.model)) {
+        throw new ProviderSettingsError(
+          400,
+          "INVALID_PROVIDER_INPUT",
+          "The selected model is not available for this connection"
+        );
+      }
+      return { ...settings, defaultRoute: { ...route } };
     });
-    return this.getPublicSettings();
+    return this.#toPublicSettings(next);
   }
 
-  async setModels(id: string, models: readonly string[]): Promise<void> {
-    const connection = this.readConnection(id);
-    const normalized = normalizeModels(models, connection.defaultModel);
-    await this.#commit({
-      ...this.#settings,
-      connections: this.#settings.connections.map((candidate) =>
-        candidate.id === id
-          ? {
-              ...candidate,
-              models: normalized,
-              updatedAt: this.#now()
-            }
-          : candidate
-      )
-    });
+  async setModels(
+    id: string,
+    models: readonly string[],
+    signal?: AbortSignal
+  ): Promise<void> {
+    await this.#updateSettings(
+      (settings) => {
+        const connection = this.#findConnection(settings, id);
+        const normalized = normalizeModels(models, connection.defaultModel);
+        return {
+          ...settings,
+          connections: settings.connections.map((candidate) =>
+            candidate.id === id
+              ? { ...candidate, models: normalized, updatedAt: this.#now() }
+              : candidate
+          )
+        };
+      },
+      signal
+    );
   }
 
-  async #commit(next: PersistedSettings): Promise<void> {
+  async #updateSettings(
+    update: (settings: PersistedSettings) => PersistedSettings | Promise<PersistedSettings>,
+    signal?: AbortSignal
+  ): Promise<PersistedSettings> {
+    signal?.throwIfAborted();
     await mkdir(dirname(this.#settingsPath), { recursive: true });
+    signal?.throwIfAborted();
+    // A dedicated SQLite lock serializes writers across processes without locking
+    // interview data. The OS releases the lock if a writer exits.
+    const lock = new DatabaseSync(`${this.#settingsPath}.lock.sqlite`, { timeout: 0 });
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        try {
+          lock.exec("BEGIN IMMEDIATE");
+          break;
+        } catch (error) {
+          if ((error as { errcode?: number }).errcode !== SQLITE_BUSY) {
+            throw error;
+          }
+          await delay(10, undefined, { signal });
+        }
+      }
+      const current = await this.#readPersisted(signal);
+      signal?.throwIfAborted();
+      const next = await update(current);
+      next.revision = randomUUID();
+      await this.#commit(next, signal);
+      return next;
+    } finally {
+      lock.close();
+    }
+  }
+
+  async #commit(next: PersistedSettings, signal?: AbortSignal): Promise<void> {
     const temporary = `${this.#settingsPath}.${randomUUID()}.tmp`;
-    await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600
-    });
-    await rename(temporary, this.#settingsPath);
-    this.#settings = structuredClone(next);
-    this.#revision += 1;
+    try {
+      await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+        signal
+      });
+      // Publish in the same turn as the final cancellation check.
+      signal?.throwIfAborted();
+      renameSync(temporary, this.#settingsPath);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   #validatePersisted(value: Partial<PersistedSettings>): void {
@@ -899,26 +970,32 @@ export class ProviderGateway implements ModelGateway {
     connectionId: string,
     model: string
   ): Promise<ProviderConnectionCheck> {
-    const connection = this.#settings.readConnection(connectionId);
-    if (typeof model !== "string" || !model.trim()) {
-      throw new ProviderSettingsError(
-        400,
-        "INVALID_PROVIDER_INPUT",
-        "Model is required"
-      );
-    }
     const checkController = new AbortController();
     const checkTimeout = setTimeout(
       () => checkController.abort(new Error("PROVIDER_CHECK_TIMEOUT")),
       90_000
     );
     checkTimeout.unref();
+    const signal = checkController.signal;
+    let connection: PersistedConnection | undefined;
     let models: ProviderModel[] = [];
     try {
+      const snapshot = await raceWithSignal(
+        this.#settings.readConnection(connectionId, signal),
+        signal
+      );
+      if (typeof model !== "string" || !model.trim()) {
+        throw new ProviderSettingsError(
+          400,
+          "INVALID_PROVIDER_INPUT",
+          "Model is required"
+        );
+      }
+      connection = snapshot.connection;
       models =
         connection.kind === "api"
-          ? await this.#listApiModels(connection, checkController.signal)
-          : await this.#listAgentModels(connection, checkController.signal);
+          ? await this.#listApiModels(connection, signal)
+          : await this.#listAgentModels(connection, signal);
       const answer = await this.complete(
         {
           conversationId: `provider_check_${this.#newId()}`,
@@ -933,15 +1010,20 @@ export class ProviderGateway implements ModelGateway {
           requestId: `provider_check_${this.#newId()}`,
           route: { connectionId, model: model.trim() }
         },
-        checkController.signal
+        signal
       );
+      signal.throwIfAborted();
       if (!answer.trim()) {
         throw new Error("Empty model response");
       }
       if (models.length > 0) {
-        await this.#settings.setModels(
-          connectionId,
-          models.map((item) => item.id)
+        await raceWithSignal(
+          this.#settings.setModels(
+            connectionId,
+            models.map((item) => item.id),
+            signal
+          ),
+          signal
         );
       }
       return {
@@ -949,7 +1031,10 @@ export class ProviderGateway implements ModelGateway {
         models,
         valid: true
       };
-    } catch {
+    } catch (error) {
+      if (!connection && !signal.aborted) {
+        throw error;
+      }
       return {
         message: "连接不可用，请检查地址、凭据或本机 Agent 安装。",
         models,
@@ -988,9 +1073,11 @@ export class ProviderGateway implements ModelGateway {
     signal: AbortSignal
   ): Promise<ConversationConnection> {
     signal.throwIfAborted();
-    const settingsRevision = this.#settings.revision();
-    const connection = this.#settings.readConnection(connectionId);
-    const signature = `${settingsRevision}:${connection.updatedAt}:${workspace ?? ""}`;
+    const { connection, revision } = await raceWithSignal(
+      this.#settings.readConnection(connectionId, signal),
+      signal
+    );
+    const signature = `${revision ?? "legacy"}:${connection.updatedAt}:${workspace ?? ""}`;
     const cached = this.#connections.get(connectionId);
     if (cached?.signature === signature) {
       signal.throwIfAborted();
@@ -1009,7 +1096,7 @@ export class ProviderGateway implements ModelGateway {
         });
       }
       const apiKey = await raceWithSignal(
-        this.#settings.getApiKey(connectionId),
+        this.#settings.getApiKey(connectionId, signal),
         signal
       );
       signal.throwIfAborted();
@@ -1059,13 +1146,18 @@ export class ProviderGateway implements ModelGateway {
       throw new Error("API endpoint is missing");
     }
     const apiKey = await raceWithSignal(
-      this.#settings.getApiKey(connection.id),
+      this.#settings.getApiKey(connection.id, signal),
       signal
     );
     signal.throwIfAborted();
     const api = new OpenAICompatibleConnection({
       apiKey,
       endpoint: connection.endpoint,
+      fetchImpl: (input, init) =>
+        fetch(input, {
+          ...init,
+          signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal
+        }),
       timeoutMs: Math.min(this.#timeoutMs, 20_000)
     });
     const listed = await raceWithSignal(api.listModels(), signal);
