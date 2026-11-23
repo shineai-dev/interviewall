@@ -462,9 +462,16 @@ function sourceSupportsFact(fact: string, source: string): boolean {
     return false;
   }
   const factNumbers = numbersIn(normalizedFact);
+  // A comma alone can belong to a number or a metric qualifier.
+  const endsBeforeAttribution =
+    factNumbers.length > 0 &&
+    normalizedSource.startsWith(normalizedFact) &&
+    /^ *, *(?:as )?(?:confirmed|reported|validated|verified) by \S/.test(
+      normalizedSource.slice(normalizedFact.length)
+    );
   if (
     factNumbers.length > 0
-      ? normalizedSource === normalizedFact
+      ? normalizedSource === normalizedFact || endsBeforeAttribution
       : normalizedSource.includes(normalizedFact)
   ) {
     return true;

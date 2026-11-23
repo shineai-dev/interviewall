@@ -546,9 +546,50 @@ afterEach(async () => {
 
 describe("resume optimization drafts", () => {
   it.each([
+    [
+      "20% reduction in latency",
+      "20% reduction in latency, verified by the SRE team"
+    ],
+    [
+      "2.5% reduction in latency",
+      "２．５％ REDUCTION  IN LATENCY， as confirmed by the SRE team."
+    ]
+  ])("accepts leading quantified claim %s with source %s", async (claim, source) => {
+    const model = new OptimizationModel();
+    const markdown = `# 合成候选人\n\n- ${claim}`;
+    model.generatedMarkdown = () => markdown;
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(
+      workspace,
+      `# 合成候选人\n\n- ${source}`
+    );
+
+    const draft = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-leading-quantified-source"),
+      resumeId: resume.id
+    });
+
+    expect(draft.status).toBe("ready");
+    expect(draft.markdown).toBe(markdown);
+  });
+
+  it.each([
     ["5% reduction in latency", "25% reduction in latency"],
     ["20% reduction in latency", "20% reduction in latency variance"],
-    ["5% reduction in latency", "2.5% reduction in latency"]
+    ["5% reduction in latency", "2.5% reduction in latency"],
+    [
+      "20% reduction in latency",
+      "20% reduction in latency variance, verified by the SRE team"
+    ],
+    [
+      "20% reduction in latency",
+      "20% reduction in latency, p99 only, verified by the SRE team"
+    ],
+    [
+      "20% reduction in latency",
+      "Observed a 20% reduction in latency, verified by the SRE team"
+    ],
+    ["500", "500,000 requests, verified by the SRE team"]
   ])("rejects quantified claim %s with source %s", async (claim, source) => {
     const model = new OptimizationModel();
     model.generatedMarkdown = () => `# 合成候选人\n\n- ${claim}`;
