@@ -426,22 +426,32 @@ function defaultReport(context: ReportContext): unknown {
         (item) => item.topicId === topic.id
       );
       if (status === "answered") {
+        const evidence = answer
+          ? [
+              {
+                answerId: answer.id,
+                end: answer.text.length,
+                quote: answer.text,
+                start: 0
+              }
+            ]
+          : [];
         return {
           dimensions: [
             {
-              evidence: [],
+              evidence,
               id: "technical_accuracy",
               reason: "回答给出了定位步骤。",
               score: 4
             },
             {
-              evidence: [],
+              evidence,
               id: "depth_tradeoffs",
               reason: "取舍说明还可以更具体。",
               score: 4
             }
           ],
-          evidence: [],
+          evidence,
           gaps: [],
           improvements: ["补充恢复验证的具体指标。"],
           referenceAnswer: null,
@@ -611,7 +621,7 @@ describe("round reports", () => {
     let secondAnswerId = "";
     let validStart = 0;
     let validEnd = 0;
-    const firstAnswerText = "前文。重复证据。😀 重复证据。";
+    const firstAnswerText = "ababa。前文。重复证据。😀 重复证据。";
     const secondAnswerText = "我用团队目标拆解分歧，并让双方共同验证结果。";
 
     model.reportResolver = (context) => {
@@ -667,20 +677,45 @@ describe("round reports", () => {
           end: 4,
           quote: secondAnswer.text.slice(0, 4),
           start: 0
+        },
+        {
+          answerId: firstAnswer.id,
+          quote: "aba"
+        }
+      ];
+      const validDimensionEvidence = [
+        {
+          answerId: firstAnswer.id,
+          end: validEnd,
+          quote: "重复证据",
+          start: validStart
         }
       ];
       first.dimensions = [
         {
-          evidence: [],
+          evidence: validDimensionEvidence,
           id: "technical_accuracy",
           reason: "事实和步骤准确。",
           score: 5
         },
         {
-          evidence: [],
+          evidence: validDimensionEvidence,
           id: "communication",
           reason: "表达清楚。",
           score: 2
+        },
+        {
+          evidence: [
+            {
+              answerId: firstAnswer.id,
+              end: 999,
+              quote: "不存在",
+              start: 998
+            }
+          ],
+          id: "depth_tradeoffs",
+          reason: "证据不存在的取舍判断。",
+          score: 5
         }
       ];
       second.score = 2;
@@ -694,7 +729,14 @@ describe("round reports", () => {
       ];
       second.dimensions = [
         {
-          evidence: [],
+          evidence: [
+            {
+              answerId: secondAnswer.id,
+              end: secondAnswer.text.length,
+              quote: secondAnswer.text,
+              start: 0
+            }
+          ],
           id: "technical_accuracy",
           reason: "技术细节有限。",
           score: 3
@@ -766,6 +808,14 @@ describe("round reports", () => {
     ]);
     expect(report.questions[0].notes.length).toBeGreaterThan(0);
     expect(report.questions[0].notes.join(" ")).toContain("题级");
+    expect(report.questions[0].notes.join(" ")).toContain(
+      "证据不存在的取舍判断"
+    );
+    expect(
+      report.questions[0].dimensions.some(
+        (dimension: { id: string }) => dimension.id === "depth_tradeoffs"
+      )
+    ).toBe(false);
     expect(report.questions[2].score).toBeNull();
     expect(report.questions[2].dimensions).toEqual([]);
   });
@@ -978,6 +1028,27 @@ describe("retests and bounded planning context", () => {
       previousVersionNumber: 1,
       updated: true
     });
+    const interviewAfterRetest = await callJson<Interview>(
+      workspace,
+      "GET",
+      `/api/interviews/${interview.id}`
+    );
+    expect(interviewAfterRetest.status).toBe(200);
+    expect(interviewAfterRetest.data.defaultResumeVersionId).toBe(
+      child.data.resumeVersion.id
+    );
+
+    const savedResumeV3 = await callJson<ResumeDetail>(
+      workspace,
+      "POST",
+      `/api/resumes/${resume.id}/versions`,
+      {
+        baseVersionId: savedResume.data.id,
+        markdown: "# 合成候选人\n\n- 交易系统可靠性 v3",
+        requestId: nextRequestId("retest-resume-v3")
+      }
+    );
+    expect(savedResumeV3.status).toBe(200);
 
     const answeredChild = await answerCurrent(
       workspace,
@@ -1005,6 +1076,25 @@ describe("retests and bounded planning context", () => {
         }
       }
     });
+    const childReportCall = model.calls.find((call) => {
+      if (call.purpose !== "report") {
+        return false;
+      }
+      const context = JSON.parse(call.messages[1]!.content) as {
+        roundId?: string;
+      };
+      return context.roundId === child.data.id;
+    });
+    expect(childReportCall).toBeDefined();
+    const childReportContext = JSON.parse(
+      childReportCall!.messages[1]!.content
+    ) as {
+      resume?: string;
+      resumeVersion?: number;
+    };
+    expect(childReportContext.resume).toContain("交易系统可靠性 v2");
+    expect(childReportContext.resume).not.toContain("交易系统可靠性 v3");
+    expect(childReportContext.resumeVersion).toBe(2);
 
     const formalTwo = await startRound(workspace, interview.id);
     expect(formalTwo.formalNumber).toBe(2);

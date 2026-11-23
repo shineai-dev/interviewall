@@ -284,7 +284,7 @@ function evidenceForQuestion(
           break;
         }
         matches.push(found);
-        cursor = found + Math.max(1, evidence.quote.length);
+        cursor = found + 1;
       }
       if (matches.length !== 1) {
         invalid = true;
@@ -347,6 +347,13 @@ function normalizeDimensions(
     }
     seen.add(dimension.id);
     const evidence = evidenceForQuestion(item.evidence, detail, topicId);
+    const reason = readRequiredText(item.reason, "dimensions.reason");
+    if (evidence.evidence.length === 0) {
+      questionNotes.push(
+        `${dimension.label} ${item.score} 分缺少可验证证据，已从维度均分排除。原因：${reason}`
+      );
+      continue;
+    }
     if (evidence.invalid) {
       questionNotes.push(INVALID_EVIDENCE_NOTE);
     }
@@ -354,7 +361,7 @@ function normalizeDimensions(
       id: dimension.id,
       label: dimension.label,
       score: item.score,
-      reason: readRequiredText(item.reason, "dimensions.reason"),
+      reason,
       evidence: evidence.evidence
     });
   }

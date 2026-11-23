@@ -110,6 +110,8 @@ export function buildInterviewReportMessages(
         plan: context.round.plan,
         prompts: context.questions,
         reportTopicStates: context.reportTopicStates,
+        resume: context.round.resumeVersion.markdown,
+        resumeVersion: context.round.resumeVersion.versionNumber,
         role: context.role,
         roundId: context.round.id,
         roundKind: context.round.roundKind,

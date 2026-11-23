@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   InterviewReport,
@@ -10,6 +10,11 @@ import type {
   Route
 } from "../../../../packages/contracts/src/index.js";
 import { readSettings } from "../settings/api.js";
+import {
+  ensurePendingMutation,
+  isAmbiguousMutationFailure,
+  type PendingMutation
+} from "../resumes/pending.js";
 import { generateReport, readReport, startRetest } from "./api.js";
 
 interface ReportPanelProps {
@@ -54,51 +59,146 @@ function readStoredSelection(roundId: string): string[] {
   }
 }
 
+function evidenceKey(evidence: ReportEvidence): string {
+  return `${evidence.answerId}:${evidence.start}:${evidence.end}`;
+}
+
+function answerElementId(answerId: string): string {
+  return `report-answer-${answerId}`;
+}
+
+function uniqueEvidence(evidence: readonly ReportEvidence[]): ReportEvidence[] {
+  const seen = new Set<string>();
+  return evidence.filter((item) => {
+    const key = evidenceKey(item);
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
+
+function EvidenceLinks({
+  activeKey,
+  evidence,
+  label,
+  onActivate
+}: {
+  activeKey: string;
+  evidence: readonly ReportEvidence[];
+  label: string;
+  onActivate: (evidence: ReportEvidence) => void;
+}) {
+  const items = uniqueEvidence(evidence);
+  if (items.length === 0) {
+    return null;
+  }
+  return (
+    <div
+      className="report-evidence-links"
+      aria-label={label}
+      role="group"
+    >
+      <span>证据</span>
+      <div>
+        {items.map((item) => {
+          const key = evidenceKey(item);
+          return (
+            <button
+              aria-label={`查看证据 ${item.quote}`}
+              aria-pressed={activeKey === key}
+              className="report-evidence-link"
+              key={key}
+              type="button"
+              onClick={() => onActivate(item)}
+            >
+              “{item.quote}”
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function EvidenceText({
   answerId,
+  activeKey,
   evidence,
+  onActivate,
   text
 }: {
   answerId: string;
-  evidence: ReportEvidence[];
+  activeKey: string;
+  evidence: readonly ReportEvidence[];
+  onActivate: (evidence: ReportEvidence) => void;
   text: string;
 }) {
-  const spans = evidence
-    .filter((item) => item.answerId === answerId)
-    .sort((left, right) => left.start - right.start || left.end - right.end);
+  const spans = uniqueEvidence(
+    evidence.filter((item) => item.answerId === answerId)
+  ).sort((left, right) => left.start - right.start || left.end - right.end);
   if (spans.length === 0) {
     return <>{text}</>;
   }
 
-  const pieces: Array<{ kind: "plain" | "mark"; text: string }> = [];
-  let cursor = 0;
+  const boundaries = new Set<number>([0, text.length]);
   for (const span of spans) {
-    if (span.start < cursor) {
-      continue;
-    }
-    if (span.start > cursor) {
-      pieces.push({
-        kind: "plain",
-        text: text.slice(cursor, span.start)
-      });
-    }
-    pieces.push({
-      kind: "mark",
-      text: text.slice(span.start, span.end)
-    });
-    cursor = span.end;
+    boundaries.add(span.start);
+    boundaries.add(span.end);
   }
-  if (cursor < text.length) {
-    pieces.push({ kind: "plain", text: text.slice(cursor) });
-  }
+  const ordered = [...boundaries].sort((left, right) => left - right);
+  const pieces = ordered.slice(0, -1).map((start, index) => {
+    const end = ordered[index + 1]!;
+    const keys = spans
+      .filter((span) => span.start < end && span.end > start)
+      .map(evidenceKey);
+    return {
+      active: keys.includes(activeKey),
+      end,
+      keys,
+      start,
+      text: text.slice(start, end)
+    };
+  });
 
   return (
     <>
-      {pieces.map((piece, index) =>
-        piece.kind === "mark" ? (
-          <mark key={index}>{piece.text}</mark>
+      {pieces.map((piece) =>
+        piece.keys.length > 0 ? (
+          <mark
+            aria-label={`查看证据 ${piece.keys
+              .map(
+                (key) =>
+                  spans.find((span) => evidenceKey(span) === key)?.quote ?? ""
+              )
+              .join("、")}`}
+            className={
+              piece.active ? "report-evidence-mark--active" : undefined
+            }
+            data-evidence-active={piece.active ? "true" : undefined}
+            data-evidence-keys={piece.keys.join(" ")}
+            key={`${piece.start}:${piece.end}`}
+            role="button"
+            tabIndex={0}
+            onClick={() =>
+              onActivate(
+                spans.find((span) => evidenceKey(span) === piece.keys[0])!
+              )
+            }
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onActivate(
+                  spans.find((span) => evidenceKey(span) === piece.keys[0])!
+                );
+              }
+            }}
+          >
+            {piece.text}
+          </mark>
         ) : (
-          <Fragment key={index}>{piece.text}</Fragment>
+          <Fragment key={`${piece.start}:${piece.end}`}>{piece.text}</Fragment>
         )
       )}
     </>
@@ -106,10 +206,23 @@ function EvidenceText({
 }
 
 function QuestionReport({ question }: { question: ReportQuestion }) {
+  const [activeKey, setActiveKey] = useState("");
   const transcriptEvidence = [
     ...question.evidence,
     ...question.dimensions.flatMap((dimension) => dimension.evidence)
   ];
+
+  function activateEvidence(evidence: ReportEvidence): void {
+    setActiveKey(evidenceKey(evidence));
+    window.requestAnimationFrame(() => {
+      const answer = document.getElementById(
+        answerElementId(evidence.answerId)
+      );
+      answer?.scrollIntoView({ behavior: "smooth", block: "center" });
+      answer?.focus({ preventScroll: true });
+    });
+  }
+
   return (
     <article
       className="report-question"
@@ -150,10 +263,16 @@ function QuestionReport({ question }: { question: ReportQuestion }) {
             {prompt.answerText && prompt.answerId ? (
               <div className="report-answer-line">
                 <span>原始回答</span>
-                <p className="report-answer-text">
+                <p
+                  className="report-answer-text"
+                  id={answerElementId(prompt.answerId)}
+                  tabIndex={-1}
+                >
                   <EvidenceText
                     answerId={prompt.answerId}
+                    activeKey={activeKey}
                     evidence={transcriptEvidence}
+                    onActivate={activateEvidence}
                     text={prompt.answerText}
                   />
                 </p>
@@ -163,6 +282,13 @@ function QuestionReport({ question }: { question: ReportQuestion }) {
         ))}
       </div>
 
+      <EvidenceLinks
+        activeKey={activeKey}
+        evidence={question.evidence}
+        label={`${question.title}主问题证据`}
+        onActivate={activateEvidence}
+      />
+
       {question.dimensions.length > 0 ? (
         <dl className="report-question-dimensions">
           {question.dimensions.map((dimension) => (
@@ -170,6 +296,12 @@ function QuestionReport({ question }: { question: ReportQuestion }) {
               <dt>{dimension.label}</dt>
               <dd>{dimension.score.toFixed(1)}</dd>
               <p>{dimension.reason}</p>
+              <EvidenceLinks
+                activeKey={activeKey}
+                evidence={dimension.evidence}
+                label={`${dimension.label}证据`}
+                onActivate={activateEvidence}
+              />
             </div>
           ))}
         </dl>
@@ -194,15 +326,19 @@ function QuestionReport({ question }: { question: ReportQuestion }) {
       {question.status === "skipped" || question.gaps.length > 0 ? (
         <section className="report-gap">
           <h5>待补内容</h5>
-          <ul>
-            {question.gaps.map((item) => <li key={item}>{item}</li>)}
-          </ul>
-          {question.referenceAnswer ? (
-            <div>
-              <strong>参考答法</strong>
-              <p>{question.referenceAnswer}</p>
-            </div>
-          ) : null}
+          {question.gaps.length > 0 ? (
+            <ul>
+              {question.gaps.map((item) => <li key={item}>{item}</li>)}
+            </ul>
+          ) : (
+            <p>本题已跳过，暂无补充项。</p>
+          )}
+        </section>
+      ) : null}
+      {question.referenceAnswer ? (
+        <section className="report-reference">
+          <h5>参考答法</h5>
+          <p>{question.referenceAnswer}</p>
         </section>
       ) : null}
       {question.notes.length > 0 ? (
@@ -232,15 +368,18 @@ export function ReportPanel({
   );
   const [busy, setBusy] = useState("");
   const [actionError, setActionError] = useState("");
-
-  async function refresh(): Promise<void> {
-    const value = await readReport(round.id);
-    setState({ status: "loaded", value });
-  }
+  const [introActiveKey, setIntroActiveKey] = useState("");
+  const pendingRetest = useRef<
+    PendingMutation<{
+      parentRoundId: string;
+      questionIds: string[];
+      route: Route;
+    }> | null
+  >(null);
 
   useEffect(() => {
     const controller = new AbortController();
-    void readReport(round.id)
+    void readReport(round.id, controller.signal)
       .then((value) => {
         if (!controller.signal.aborted) {
           setState({ status: "loaded", value });
@@ -276,19 +415,55 @@ export function ReportPanel({
     return () => controller.abort();
   }, [round.id]);
 
+  const pollingStatus =
+    state.status === "loaded" ? state.value.status : null;
+
   useEffect(() => {
     if (
-      state.status !== "loaded" ||
-      (state.value.status !== "pending" &&
-        state.value.status !== "generating")
+      pollingStatus !== "pending" &&
+      pollingStatus !== "generating"
     ) {
       return;
     }
-    const timer = window.setTimeout(() => {
-      void refresh().catch(() => undefined);
-    }, 900);
-    return () => window.clearTimeout(timer);
-  }, [state]);
+    const controller = new AbortController();
+    let disposed = false;
+    let timer: number | null = null;
+
+    const schedule = (): void => {
+      timer = window.setTimeout(() => {
+        void poll();
+      }, 900);
+    };
+
+    const poll = async (): Promise<void> => {
+      let keepPolling = true;
+      try {
+        const value = await readReport(round.id, controller.signal);
+        if (disposed) {
+          return;
+        }
+        setState({ status: "loaded", value });
+        keepPolling =
+          value.status === "pending" || value.status === "generating";
+      } catch {
+        if (disposed || controller.signal.aborted) {
+          return;
+        }
+      }
+      if (keepPolling && !disposed) {
+        schedule();
+      }
+    };
+
+    schedule();
+    return () => {
+      disposed = true;
+      controller.abort();
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [pollingStatus, round.id]);
 
   useEffect(() => {
     try {
@@ -335,14 +510,29 @@ export function ReportPanel({
     }
     setBusy("retest");
     setActionError("");
+    const payload = {
+      parentRoundId: round.id,
+      questionIds: [...selectedTopics].sort(),
+      route
+    };
+    const mutation = ensurePendingMutation(
+      pendingRetest.current,
+      payload,
+      () => `retest-${crypto.randomUUID()}`
+    );
+    pendingRetest.current = mutation;
     try {
-      const child = await startRetest(round.id, {
-        questionIds: selectedTopics,
-        requestId: `retest-${crypto.randomUUID()}`,
-        route
+      const child = await startRetest(mutation.payload.parentRoundId, {
+        questionIds: mutation.payload.questionIds,
+        requestId: mutation.requestId,
+        route: mutation.payload.route
       });
+      pendingRetest.current = null;
       onOpenRound(child.id);
     } catch (error) {
+      if (!isAmbiguousMutationFailure(error)) {
+        pendingRetest.current = null;
+      }
       setActionError(
         error instanceof Error ? error.message : "无法开始重练。"
       );
@@ -373,6 +563,28 @@ export function ReportPanel({
     round.roundKind === "retest"
       ? `第 ${round.formalNumber} 轮重练 · ${round.resumeVersion.versionNumber} 版简历`
       : `第 ${round.formalNumber} 轮 · ${round.resumeVersion.versionNumber} 版简历`;
+  const interviewRoutes = [
+    round.routeHistory[0]?.fromRoute ?? round.route,
+    ...round.routeHistory.map((change) => change.toRoute)
+  ];
+
+  function routeLabel(value: Route): string {
+    const connection = settings?.connections.find(
+      (item) => item.id === value.connectionId
+    );
+    return connection ? `${connection.name} · ${value.model}` : value.model;
+  }
+
+  function activateIntroEvidence(evidence: ReportEvidence): void {
+    setIntroActiveKey(evidenceKey(evidence));
+    window.requestAnimationFrame(() => {
+      const answer = document.getElementById(
+        answerElementId(evidence.answerId)
+      );
+      answer?.scrollIntoView({ behavior: "smooth", block: "center" });
+      answer?.focus({ preventScroll: true });
+    });
+  }
 
   return (
     <section className="report-panel" aria-labelledby="report-title">
@@ -447,6 +659,27 @@ export function ReportPanel({
             </div>
           </dl>
 
+          <section
+            className="report-model-history"
+            aria-labelledby="report-model-history-title"
+          >
+            <h4 id="report-model-history-title">本轮模型使用</h4>
+            <div>
+              <span>面试对话</span>
+              <ol>
+                {interviewRoutes.map((value, index) => (
+                  <li key={`${routeKey(value)}:${index}`}>
+                    {routeLabel(value)}
+                  </li>
+                ))}
+              </ol>
+            </div>
+            <div>
+              <span>评估报告</span>
+              <strong>{routeLabel(report.model.assessmentModel)}</strong>
+            </div>
+          </section>
+
           {report.summary.dimensions.length > 0 ? (
             <section className="report-dimensions">
               <h4>有效维度均分</h4>
@@ -465,17 +698,35 @@ export function ReportPanel({
           {report.introduction.answerText ? (
             <section className="report-intro">
               <h4>自我介绍</h4>
-              <p className="report-answer-text">
+              <p
+                className="report-answer-text"
+                id={
+                  report.introduction.answerId
+                    ? answerElementId(report.introduction.answerId)
+                    : undefined
+                }
+                tabIndex={report.introduction.answerId ? -1 : undefined}
+              >
                 {report.introduction.answerId ? (
                   <EvidenceText
                     answerId={report.introduction.answerId}
+                    activeKey={introActiveKey}
                     evidence={report.introduction.evidence}
+                    onActivate={activateIntroEvidence}
                     text={report.introduction.answerText}
                   />
                 ) : (
                   report.introduction.answerText
                 )}
               </p>
+              {report.introduction.answerId ? (
+                <EvidenceLinks
+                  activeKey={introActiveKey}
+                  evidence={report.introduction.evidence}
+                  label="自我介绍证据"
+                  onActivate={activateIntroEvidence}
+                />
+              ) : null}
               {report.introduction.strengths.length > 0 ? (
                 <ul>
                   {report.introduction.strengths.map((item) => (
@@ -528,90 +779,92 @@ export function ReportPanel({
             </ol>
           </section>
 
-          <section className="report-retest" aria-labelledby="retest-title">
-            <div>
-              <p className="section-kicker">选题重练</p>
-              <h4 id="retest-title">只重练选中的主题</h4>
-              <p>子轮最先使用开轮时最新的简历版本，不增加正式轮编号。</p>
-            </div>
-            <fieldset>
-              <legend>选择要重练的问题</legend>
-              {report.questions.map((question) => (
-                <label className="report-retest-choice" key={question.topicId}>
-                  <input
-                    type="checkbox"
-                    aria-label={`选择重练 ${question.title}`}
-                    checked={selectedTopics.includes(question.topicId)}
-                    onChange={(event) =>
-                      setSelectedTopics((currentTopics) =>
-                        event.target.checked
-                          ? [...new Set([...currentTopics, question.topicId])]
-                          : currentTopics.filter(
-                              (item) => item !== question.topicId
-                            )
-                      )
-                    }
-                  />
-                  <span>
-                    <strong>{question.title}</strong>
-                    <small>{QUESTION_STATUS[question.status]}</small>
-                  </span>
-                </label>
-              ))}
-            </fieldset>
-            {routeOptions.length > 0 ? (
-              <div className="report-retest-actions">
-                <label className="field">
-                  <span>重练模型</span>
-                  <select
-                    value={route ? routeKey(route) : ""}
-                    onChange={(event) => {
-                      const [connectionId, model] =
-                        event.target.value.split("\n");
-                      if (connectionId && model) {
-                        setRoute({ connectionId, model });
+          {round.roundKind === "formal" ? (
+            <section className="report-retest" aria-labelledby="retest-title">
+              <div>
+                <p className="section-kicker">选题重练</p>
+                <h4 id="retest-title">只重练选中的主题</h4>
+                <p>子轮最先使用开轮时最新的简历版本，不增加正式轮编号。</p>
+              </div>
+              <fieldset>
+                <legend>选择要重练的问题</legend>
+                {report.questions.map((question) => (
+                  <label className="report-retest-choice" key={question.topicId}>
+                    <input
+                      type="checkbox"
+                      aria-label={`选择重练 ${question.title}`}
+                      checked={selectedTopics.includes(question.topicId)}
+                      onChange={(event) =>
+                        setSelectedTopics((currentTopics) =>
+                          event.target.checked
+                            ? [...new Set([...currentTopics, question.topicId])]
+                            : currentTopics.filter(
+                                (item) => item !== question.topicId
+                              )
+                        )
                       }
-                    }}
+                    />
+                    <span>
+                      <strong>{question.title}</strong>
+                      <small>{QUESTION_STATUS[question.status]}</small>
+                    </span>
+                  </label>
+                ))}
+              </fieldset>
+              {routeOptions.length > 0 ? (
+                <div className="report-retest-actions">
+                  <label className="field">
+                    <span>重练模型</span>
+                    <select
+                      value={route ? routeKey(route) : ""}
+                      onChange={(event) => {
+                        const [connectionId, model] =
+                          event.target.value.split("\n");
+                        if (connectionId && model) {
+                          setRoute({ connectionId, model });
+                        }
+                      }}
+                    >
+                      {routeOptions.map((option) => (
+                        <option
+                          key={`${option.connection.id}:${option.model}`}
+                          value={routeKey({
+                            connectionId: option.connection.id,
+                            model: option.model
+                          })}
+                        >
+                          {option.connection.name} · {option.model}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    className="button button--primary"
+                    type="button"
+                    disabled={
+                      busy !== "" ||
+                      route === null ||
+                      selectedTopics.length === 0
+                    }
+                    onClick={() => void beginRetest()}
                   >
-                    {routeOptions.map((option) => (
-                      <option
-                        key={`${option.connection.id}:${option.model}`}
-                        value={routeKey({
-                          connectionId: option.connection.id,
-                          model: option.model
-                        })}
-                      >
-                        {option.connection.name} · {option.model}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <button
-                  className="button button--primary"
-                  type="button"
-                  disabled={
-                    busy !== "" ||
-                    route === null ||
-                    selectedTopics.length === 0
-                  }
-                  onClick={() => void beginRetest()}
-                >
-                  {busy === "retest" ? "正在开始重练…" : "开始重练"}
-                </button>
-              </div>
-            ) : (
-              <div className="setup-missing">
-                <p>还没有用于重练的模型。</p>
-                <button
-                  className="button button--primary"
-                  type="button"
-                  onClick={onOpenSettings}
-                >
-                  配置连接
-                </button>
-              </div>
-            )}
-          </section>
+                    {busy === "retest" ? "正在开始重练…" : "开始重练"}
+                  </button>
+                </div>
+              ) : (
+                <div className="setup-missing">
+                  <p>还没有用于重练的模型。</p>
+                  <button
+                    className="button button--primary"
+                    type="button"
+                    onClick={onOpenSettings}
+                  >
+                    配置连接
+                  </button>
+                </div>
+              )}
+            </section>
+          ) : null}
         </>
       ) : null}
     </section>

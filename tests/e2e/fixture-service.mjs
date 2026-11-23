@@ -28,6 +28,9 @@ const modelGateway = {
       throw new Error("Synthetic route failure");
     }
     if (input.purpose === "report") {
+      if (payload.role.includes("E2E_REPORT_POLLING")) {
+        await new Promise((resolve) => setTimeout(resolve, 1_800));
+      }
       if (
         payload.role.includes("E2E_REPORT_FAILURE") &&
         !failedReportRounds.has(payload.roundId)
@@ -44,32 +47,48 @@ const modelGateway = {
           const start = answer.text.indexOf("最近一次变更");
           const end =
             start >= 0 ? start + "最近一次变更".length : answer.text.length;
+          const overlapStart = answer.text.indexOf("一次变更，再核对");
+          const overlapEnd =
+            overlapStart >= 0
+              ? overlapStart + "一次变更，再核对".length
+              : end;
+          const evidence = [
+            {
+              answerId: answer.id,
+              end,
+              quote: answer.text.slice(start >= 0 ? start : 0, end),
+              start: start >= 0 ? start : 0
+            },
+            {
+              answerId: answer.id,
+              end: overlapEnd,
+              quote: answer.text.slice(
+                overlapStart >= 0 ? overlapStart : 0,
+                overlapEnd
+              ),
+              start: overlapStart >= 0 ? overlapStart : 0
+            }
+          ];
           return {
             dimensions: [
               {
-                evidence: [],
+                evidence,
                 id: "technical_accuracy",
                 reason: "回答给出了定位和验证步骤。",
                 score: payload.roundKind === "retest" ? 3 : 4
               },
               {
-                evidence: [],
+                evidence,
                 id: "communication",
                 reason: "表达清楚。",
                 score: 4
               }
             ],
-            evidence: [
-              {
-                answerId: answer.id,
-                end,
-                quote: answer.text.slice(start >= 0 ? start : 0, end),
-                start: start >= 0 ? start : 0
-              }
-            ],
+            evidence,
             gaps: [],
             improvements: ["补上恢复指标和停止条件。"],
-            referenceAnswer: null,
+            referenceAnswer:
+              "我会先确认影响面和最近变更，再说明恢复指标与停止条件。",
             score: payload.roundKind === "retest" ? 3 : 4,
             strengths: ["说明了个人的定位动作。"],
             topicId: topic.id

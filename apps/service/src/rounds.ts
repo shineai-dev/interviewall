@@ -1295,6 +1295,14 @@ export class RoundStore {
 
       database
         .prepare(`
+          UPDATE interviews
+          SET default_version_id = ?, updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(context.latest_version_id, now, parent.interview_id, this.ownerId);
+
+      database
+        .prepare(`
           INSERT INTO round_generation_jobs (
             round_id,
             owner_id,

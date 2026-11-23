@@ -7,9 +7,9 @@ import type {
 } from "../../../../packages/contracts/src/index.js";
 import { listInterviews, listRounds } from "./api.js";
 
-interface InterviewWithRound {
+interface InterviewWithRounds {
   interview: Interview;
-  latestRound: RoundDetail | null;
+  rounds: RoundDetail[];
 }
 
 interface InterviewListProps {
@@ -37,6 +37,30 @@ function formatTime(timestamp: number): string {
   }).format(timestamp);
 }
 
+interface FormalRoundGroup {
+  formal: RoundDetail;
+  retests: RoundDetail[];
+}
+
+function groupRounds(rounds: readonly RoundDetail[]): FormalRoundGroup[] {
+  const formalRounds = rounds.filter(
+    (round) => round.roundKind === "formal" && round.parentRoundId === null
+  );
+  return formalRounds.map((formal) => ({
+    formal,
+    retests: rounds.filter((round) => round.parentRoundId === formal.id)
+  }));
+}
+
+function roundActionLabel(round: RoundDetail): string {
+  if (round.roundKind === "retest") {
+    return round.status === "ended" ? "查看重练" : "继续重练";
+  }
+  return round.status === "ended"
+    ? `查看第 ${round.formalNumber} 轮`
+    : `继续第 ${round.formalNumber} 轮`;
+}
+
 export function InterviewList({
   resumes,
   onOpenRound,
@@ -46,7 +70,7 @@ export function InterviewList({
   const [state, setState] = useState<
     | { status: "loading" }
     | { status: "error"; message: string }
-    | { status: "ready"; interviews: InterviewWithRound[] }
+    | { status: "ready"; interviews: InterviewWithRounds[] }
   >({ status: "loading" });
 
   useEffect(() => {
@@ -57,9 +81,9 @@ export function InterviewList({
           interviews.map(async (interview) => {
             try {
               const { rounds } = await listRounds(interview.id);
-              return { interview, latestRound: rounds[0] ?? null };
+              return { interview, rounds };
             } catch {
-              return { interview, latestRound: null };
+              return { interview, rounds: [] };
             }
           })
         );
@@ -118,10 +142,14 @@ export function InterviewList({
       ) : null}
       {state.status === "ready" && state.interviews.length > 0 ? (
         <ol className="interview-list">
-          {state.interviews.map(({ interview, latestRound }) => {
+          {state.interviews.map(({ interview, rounds }) => {
             const resume = resumeById.get(interview.resumeId);
-            const canContinue =
-              latestRound !== null && latestRound.status !== "ended";
+            const groups = groupRounds(rounds);
+            const activeRound =
+              rounds.find((round) => round.status !== "ended") ?? null;
+            const canStartNextRound =
+              activeRound === null && resume !== undefined;
+            const statusRound = activeRound ?? rounds[0] ?? null;
             return (
               <li className="interview-card" key={interview.id}>
                 <div className="interview-card-main">
@@ -136,25 +164,72 @@ export function InterviewList({
                     </p>
                   </div>
                   <span className="interview-status">
-                    {latestRound
-                      ? STATUS_LABELS[latestRound.status]
+                    {statusRound
+                      ? STATUS_LABELS[statusRound.status]
                       : "未开始"}
                   </span>
                 </div>
                 {interview.jd ? (
                   <p className="interview-jd">{interview.jd}</p>
                 ) : null}
-                <div className="interview-card-actions">
-                  {canContinue ? (
-                    <button
-                      className="button button--primary"
-                      type="button"
-                      onClick={() => onOpenRound(latestRound.id)}
-                    >
-                      继续第 {latestRound.formalNumber} 轮
-                    </button>
-                  ) : null}
-                  {!canContinue && resume ? (
+                {groups.length > 0 ? (
+                  <ol className="interview-round-list">
+                    {groups.map(({ formal, retests }) => (
+                      <li className="interview-round-group" key={formal.id}>
+                        <div className="interview-round-row">
+                          <div>
+                            <strong>第 {formal.formalNumber} 轮</strong>
+                            <span>{formal.resumeVersion.versionNumber} 版简历</span>
+                          </div>
+                          <span className="interview-round-status">
+                            {STATUS_LABELS[formal.status]}
+                          </span>
+                          <button
+                            className={
+                              formal.status === "ended"
+                                ? "button button--quiet"
+                                : "button button--primary"
+                            }
+                            type="button"
+                            onClick={() => onOpenRound(formal.id)}
+                          >
+                            {roundActionLabel(formal)}
+                          </button>
+                        </div>
+                        {retests.length > 0 ? (
+                          <ol className="interview-retest-list">
+                            {retests.map((retest) => (
+                              <li className="interview-round-row" key={retest.id}>
+                                <div>
+                                  <strong>第 {retest.formalNumber} 轮重练</strong>
+                                  <span>
+                                    {retest.resumeVersion.versionNumber} 版简历
+                                  </span>
+                                </div>
+                                <span className="interview-round-status">
+                                  {STATUS_LABELS[retest.status]}
+                                </span>
+                                <button
+                                  className={
+                                    retest.status === "ended"
+                                      ? "button button--quiet"
+                                      : "button button--primary"
+                                  }
+                                  type="button"
+                                  onClick={() => onOpenRound(retest.id)}
+                                >
+                                  {roundActionLabel(retest)}
+                                </button>
+                              </li>
+                            ))}
+                          </ol>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ol>
+                ) : null}
+                {canStartNextRound ? (
+                  <div className="interview-card-actions">
                     <button
                       className="button button--primary"
                       type="button"
@@ -162,17 +237,8 @@ export function InterviewList({
                     >
                       开新一轮
                     </button>
-                  ) : null}
-                  {latestRound ? (
-                    <button
-                      className="button button--quiet"
-                      type="button"
-                      onClick={() => onOpenRound(latestRound.id)}
-                    >
-                      查看最近一轮
-                    </button>
-                  ) : null}
-                </div>
+                  </div>
+                ) : null}
               </li>
             );
           })}

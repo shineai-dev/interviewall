@@ -39,9 +39,13 @@ async function requestJson<T>(
   return payload as T;
 }
 
-export function readReport(roundId: string): Promise<ReportState> {
+export function readReport(
+  roundId: string,
+  signal?: AbortSignal
+): Promise<ReportState> {
   return requestJson<ReportState>(
-    `/api/rounds/${encodeURIComponent(roundId)}/report`
+    `/api/rounds/${encodeURIComponent(roundId)}/report`,
+    { signal }
   );
 }
 

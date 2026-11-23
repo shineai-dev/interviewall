@@ -98,9 +98,37 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
         exact: true
       })
   ).toBeVisible();
+  const evidenceArticle = page.getByRole("article", { name: "容量治理" });
+  const firstEvidenceLink = evidenceArticle
+    .locator(".report-evidence-link")
+    .first();
+  await expect(firstEvidenceLink).toHaveAccessibleName(
+    "查看证据 最近一次变更"
+  );
+  await firstEvidenceLink.focus();
+  await page.keyboard.press("Enter");
   await expect(
-    page.getByRole("article", { name: "容量治理" }).locator("mark").first()
-  ).toContainText("最近一次变更");
+    evidenceArticle.locator('[data-evidence-active="true"]').first()
+  ).toBeVisible();
+  const evidenceLinks = page.locator(".report-evidence-link");
+  await expect(evidenceLinks).toHaveCount(6);
+  await evidenceLinks.nth(1).click();
+  await expect(
+    page
+      .getByRole("article", { name: "容量治理" })
+      .locator('[data-evidence-active="true"]')
+      .first()
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "本轮模型使用" })
+  ).toBeVisible();
+  const modelHistory = page.locator(".report-model-history");
+  await expect(modelHistory.getByText("面试对话")).toBeVisible();
+  await expect(modelHistory.getByText("评估报告")).toBeVisible();
+  await expect(modelHistory.getByText(/e2e-model/)).toHaveCount(2);
+  await expect(
+    page.getByRole("article", { name: "容量治理" }).getByText("参考答法")
+  ).toBeVisible();
 
   const skipped = page.getByRole("article", { name: "故障处置" });
   await expect(skipped.getByText("跳过", { exact: true })).toBeVisible();
@@ -124,10 +152,34 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     }
   );
   expect(savedResume.status()).toBe(200);
+  const interviewsResponse = await request.get(`${baseURL}/api/interviews`);
+  expect(interviewsResponse.status()).toBe(200);
+  const interviews = (await interviewsResponse.json()) as {
+    interviews: Array<{ id: string; role: string }>;
+  };
+  const interview = interviews.interviews.find(
+    (item) => item.role === "复盘 SRE"
+  )!;
   await page.reload();
   await expect(
     page.getByRole("checkbox", { name: "选择重练 故障处置" })
   ).toBeChecked();
+  const retestRequestIds: string[] = [];
+  let loseRetestResponse = true;
+  await page.route(/\/api\/rounds\/[^/]+\/retest$/, async (route) => {
+    const payload = route.request().postDataJSON() as { requestId: string };
+    retestRequestIds.push(payload.requestId);
+    if (loseRetestResponse) {
+      loseRetestResponse = false;
+      const response = await route.fetch();
+      expect(response.ok()).toBe(true);
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+  await page.getByRole("button", { name: "开始重练" }).click();
+  await expect(page.getByRole("alert")).toBeVisible();
   await page.getByRole("button", { name: "开始重练" }).click();
 
   await expect(page.getByText(/第 1 轮重练/)).toBeVisible();
@@ -142,6 +194,29 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     new URL(page.url()).hash.split("/")[2]!
   );
   expect(childRoundId).not.toBe(parentRoundId);
+  await page.unroute(/\/api\/rounds\/[^/]+\/retest$/);
+  expect(retestRequestIds).toHaveLength(2);
+  expect(retestRequestIds[0]).toBe(retestRequestIds[1]);
+  const roundsResponse = await request.get(
+    `${baseURL}/api/interviews/${interview.id}/rounds`
+  );
+  expect(roundsResponse.status()).toBe(200);
+  const rounds = (await roundsResponse.json()) as {
+    rounds: Array<{ id: string; parentRoundId: string | null }>;
+  };
+  expect(
+    rounds.rounds.filter((item) => item.parentRoundId === parentRoundId)
+  ).toHaveLength(1);
+
+  await page.getByRole("tab", { name: "面试" }).click();
+  const interviewCard = page
+    .locator(".interview-card")
+    .filter({ hasText: "复盘 SRE" });
+  await expect(
+    interviewCard.getByRole("button", { name: "继续重练" })
+  ).toBeVisible();
+  await interviewCard.getByRole("button", { name: "继续重练" }).click();
+  await expect(page.getByTestId("interview-question")).toContainText("故障处置");
 
   await page
     .getByLabel("回答")
@@ -157,6 +232,16 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     page.locator(".report-panel").getByText("第 1 轮重练 · 2 版简历")
   ).toBeVisible();
   await expect(page.getByText("覆盖率 1 / 1")).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "只重练选中的主题" })
+  ).toHaveCount(0);
+  await page.getByRole("tab", { name: "面试" }).click();
+  const endedChildCard = page
+    .locator(".interview-card")
+    .filter({ hasText: "复盘 SRE" });
+  await expect(
+    endedChildCard.getByRole("button", { name: "查看重练" })
+  ).toBeVisible();
 });
 
 test("keeps a failed report on the ended round and retries it", async ({
@@ -194,4 +279,51 @@ test("keeps a failed report on the ended round and retries it", async ({
   await page.getByRole("button", { name: "重试报告" }).click();
   await expect(page.getByText("报告已就绪")).toBeVisible();
   await expect(page.getByText("已答主问题均分")).toBeVisible();
+});
+
+test("recovers automatically after one transient report poll failure", async ({
+  page,
+  request
+}) => {
+  await configureRoute(request);
+  const resume = await request.post(`${baseURL}/api/resumes`, {
+    data: {
+      markdown: "# 合成候选人\n\n- 交易系统容量治理",
+      name: "轮询恢复简历",
+      requestId: "e2e-report-poll-resume"
+    }
+  });
+  expect(resume.status()).toBe(201);
+
+  await page.goto(`${baseURL}/#/resumes`);
+  await page.getByRole("button", { name: "开始模拟" }).click();
+  await page
+    .getByLabel("目标岗位")
+    .fill("E2E_REPORT_POLLING 轮询恢复 SRE");
+  await page
+    .getByLabel("职位描述")
+    .fill("负责合成交易系统的稳定性与容量。");
+  await page.getByRole("button", { name: "开始面试" }).click();
+
+  let reportGets = 0;
+  let failedPolls = 0;
+  await page.route("**/api/rounds/*/report", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    reportGets += 1;
+    if (reportGets === 2 && failedPolls === 0) {
+      failedPolls += 1;
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  await finishRound(page);
+  await expect(page.getByText("报告已就绪")).toBeVisible({
+    timeout: 10_000
+  });
+  expect(failedPolls).toBe(1);
 });
