@@ -808,6 +808,71 @@ describe("model transport integration", () => {
     }
   );
 
+  it("replaces a cached Agent transport after another service deletes and recreates it", async () => {
+    const dataDir = await createWorkspace();
+    const vault = new MemoryCredentialVault();
+    const now = () => 1;
+    const writer = await openProviderSettings({ dataDir, now, vault });
+    const registration = {
+      defaultModel: "fixture-codex",
+      kind: "codex",
+      name: "Synthetic Agent"
+    } as const;
+    await writer.saveConnection("cached-agent", registration);
+    const reader = await openProviderSettings({ dataDir, now, vault });
+    let transportCount = 0;
+    const closedTransports: string[] = [];
+    const gateway = new ProviderGateway({
+      commandResolver: async () => ({ executable: process.execPath, args: [] }),
+      connectionFactory: () => {
+        const identity = `transport-${++transportCount}`;
+        return {
+          stateful: true,
+          async close() {
+            closedTransports.push(identity);
+          },
+          async *stream(request) {
+            yield { type: "text-delta", delta: identity };
+            yield {
+              type: "completed",
+              finishReason: "stop",
+              reportedModel: request.model,
+              usage: {
+                inputTokens: null,
+                outputTokens: null,
+                reported: false,
+                totalTokens: null
+              }
+            };
+          }
+        };
+      },
+      dataDir,
+      settings: reader,
+      timeoutMs: 5_000
+    });
+    const complete = (id: string) => gateway.complete(
+      {
+        conversationId: id,
+        messages: [{ content: "Hello", role: "user" }],
+        purpose: "question",
+        requestId: id,
+        route: { connectionId: "cached-agent", model: "fixture-codex" }
+      },
+      new AbortController().signal
+    );
+
+    try {
+      await expect(complete("before")).resolves.toBe("transport-1");
+      await writer.deleteConnection("cached-agent");
+      await writer.saveConnection("cached-agent", registration);
+      await expect(complete("after")).resolves.toBe("transport-2");
+      expect(closedTransports).toEqual(["transport-1"]);
+    } finally {
+      await gateway.close();
+    }
+  });
+
   it("uses a rotated API key written by another service at the same timestamp", async () => {
     const upstream = await startOpenAIUpstream(() => "OK");
     const dataDir = await createWorkspace();

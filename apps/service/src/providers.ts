@@ -47,6 +47,7 @@ const PROVIDER_KINDS = new Set<ProviderKind>([
 
 interface PersistedConnection {
   id: string;
+  incarnation: string;
   kind: ProviderKind;
   name: string;
   endpoint: string | null;
@@ -360,6 +361,8 @@ export class ProviderSettingsService {
       this.#validatePersisted(parsed);
       const destinations = { ...(parsed.destinations ?? {}) };
       for (const connection of parsed.connections!) {
+        // Keep existing registrations stable across reads and settings writes.
+        connection.incarnation ??= "legacy";
         destinations[connection.id] ??= {
           endpoint: connection.endpoint,
           kind: connection.kind
@@ -564,6 +567,7 @@ export class ProviderSettingsService {
         defaultModel,
         endpoint,
         id,
+        incarnation: prior?.incarnation ?? randomUUID(),
         kind,
         models: normalizeModels(input.models, defaultModel),
         name,
@@ -755,6 +759,8 @@ export class ProviderSettingsService {
         typeof connection !== "object" ||
         connection === null ||
         typeof connection.id !== "string" ||
+        (connection.incarnation !== undefined &&
+          typeof connection.incarnation !== "string") ||
         !PROVIDER_KINDS.has(connection.kind) ||
         typeof connection.name !== "string" ||
         typeof connection.defaultModel !== "string" ||
@@ -1092,7 +1098,12 @@ export class ProviderGateway implements ModelGateway {
             connection.updatedAt,
             workspace
           ])
-        : JSON.stringify([connection.kind, connection.endpoint, cwd]);
+        : JSON.stringify([
+            connection.kind,
+            connection.endpoint,
+            connection.incarnation,
+            cwd
+          ]);
     const cached = this.#connections.get(connectionId);
     if (cached?.signature === signature) {
       signal.throwIfAborted();
