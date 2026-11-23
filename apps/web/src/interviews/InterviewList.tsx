@@ -5,6 +5,7 @@ import type {
   ResumeSummary,
   RoundDetail
 } from "../../../../packages/contracts/src/index.js";
+import { Comparison } from "../reports/Comparison.js";
 import { listInterviews, listRounds } from "./api.js";
 
 interface InterviewWithRounds {
@@ -72,6 +73,9 @@ export function InterviewList({
     | { status: "error"; message: string }
     | { status: "ready"; interviews: InterviewWithRounds[] }
   >({ status: "loading" });
+  const [comparisonInterviewId, setComparisonInterviewId] = useState<
+    string | null
+  >(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -235,16 +239,42 @@ export function InterviewList({
                     ))}
                   </ol>
                 ) : null}
-                {canStartNextRound ? (
+                {groups.length > 0 || canStartNextRound ? (
                   <div className="interview-card-actions">
-                    <button
-                      className="button button--primary"
-                      type="button"
-                      onClick={() => onStartNextRound(interview, resume)}
-                    >
-                      开新一轮
-                    </button>
+                    {groups.length > 0 ? (
+                      <button
+                        className="button button--quiet"
+                        type="button"
+                        aria-expanded={
+                          comparisonInterviewId === interview.id
+                        }
+                        onClick={() =>
+                          setComparisonInterviewId((current) =>
+                            current === interview.id ? null : interview.id
+                          )
+                        }
+                      >
+                        {comparisonInterviewId === interview.id
+                          ? "收起多轮对比"
+                          : "多轮对比"}
+                      </button>
+                    ) : null}
+                    {canStartNextRound ? (
+                      <button
+                        className="button button--primary"
+                        type="button"
+                        onClick={() => onStartNextRound(interview, resume)}
+                      >
+                        开新一轮
+                      </button>
+                    ) : null}
                   </div>
+                ) : null}
+                {comparisonInterviewId === interview.id ? (
+                  <Comparison
+                    interviewId={interview.id}
+                    onClose={() => setComparisonInterviewId(null)}
+                  />
                 ) : null}
               </li>
             );

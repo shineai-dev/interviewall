@@ -18,6 +18,7 @@ import {
   type OptimizationDraftListResponse,
   type ResumeListResponse,
   type ReportState,
+  type RoundComparison,
   type RoundControlRequest,
   type RoundListResponse,
   type SkipRequest,
@@ -730,11 +731,21 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
     }
 
     const interviewMatch = requestUrl.pathname.match(
-      /^\/api\/interviews\/([^/]+)(?:\/(rounds))?$/
+      /^\/api\/interviews\/([^/]+)(?:\/(rounds|comparison))?$/
     );
     if (interviewMatch) {
       const interviewId = decodePathSegment(interviewMatch[1]!);
       const startRound = interviewMatch[2] === "rounds";
+      const comparison = interviewMatch[2] === "comparison";
+
+      if (comparison) {
+        assertMethod(request, "GET");
+        const payload: RoundComparison = withServiceErrors(() =>
+          context.reports.getComparison(interviewId)
+        );
+        sendJson(response, 200, payload);
+        return true;
+      }
 
       if (startRound) {
         const method = (request.method ?? "GET").toUpperCase();

@@ -1,6 +1,7 @@
 import type {
   GenerateReportRequest,
   ReportState,
+  RoundComparison,
   RoundDetail,
   StartRetestRequest
 } from "../../../../packages/contracts/src/index.js";
@@ -75,5 +76,15 @@ export function startRetest(
       }),
       method: "POST"
     }
+  );
+}
+
+export function readComparison(
+  interviewId: string,
+  signal?: AbortSignal
+): Promise<RoundComparison> {
+  return requestJson<RoundComparison>(
+    `/api/interviews/${encodeURIComponent(interviewId)}/comparison`,
+    { signal }
   );
 }

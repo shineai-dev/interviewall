@@ -19,6 +19,7 @@ import { OptimizationEditor } from "../resumes/OptimizationEditor.js";
 import { generateReport, readReport, startRetest } from "./api.js";
 
 interface ReportPanelProps {
+  focusTopicId?: string;
   round: RoundDetail;
   onOpenRound: (roundId: string) => void;
   onOpenSettings: () => void;
@@ -327,6 +328,7 @@ function QuestionReport({ question }: { question: ReportQuestion }) {
       className="report-question"
       aria-label={question.title}
       data-topic-id={question.topicId}
+      tabIndex={-1}
     >
       <header className="report-question-heading">
         <div>
@@ -451,6 +453,7 @@ function QuestionReport({ question }: { question: ReportQuestion }) {
 }
 
 export function ReportPanel({
+  focusTopicId,
   round,
   onOpenRound,
   onOpenSettings
@@ -482,6 +485,7 @@ export function ReportPanel({
     PendingMutation<RetestMutationPayload> | null
   >(initialPendingRetest);
   const [optimizationOpen, setOptimizationOpen] = useState(false);
+  const panelRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -606,6 +610,28 @@ export function ReportPanel({
     }
   }, [introActivation]);
 
+  useEffect(() => {
+    if (
+      focusTopicId === undefined ||
+      state.status !== "loaded" ||
+      state.value.report === null ||
+      panelRef.current === null
+    ) {
+      return;
+    }
+    const target = Array.from(
+      panelRef.current.querySelectorAll<HTMLElement>("[data-topic-id]")
+    ).find((element) => element.dataset.topicId === focusTopicId);
+    if (target) {
+      target.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+        inline: "nearest"
+      });
+      target.focus({ preventScroll: true });
+    }
+  }, [focusTopicId, state]);
+
   const routeOptions = useMemo(
     () =>
       settings?.connections.flatMap((connection) =>
@@ -728,7 +754,11 @@ export function ReportPanel({
   }
 
   return (
-    <section className="report-panel" aria-labelledby="report-title">
+    <section
+      className="report-panel"
+      aria-labelledby="report-title"
+      ref={panelRef}
+    >
       <header className="report-heading">
         <div>
           <p className="section-kicker">{heading}</p>

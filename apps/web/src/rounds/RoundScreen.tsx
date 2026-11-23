@@ -19,6 +19,7 @@ import {
 
 interface RoundScreenProps {
   roundId: string;
+  focusTopicId?: string;
   onOpenRound: (roundId: string) => void;
   onBack: () => void;
   onOpenSettings: () => void;
@@ -37,6 +38,7 @@ function nextId(prefix: string): string {
 
 export function RoundScreen({
   roundId,
+  focusTopicId,
   onOpenRound,
   onBack,
   onOpenSettings
@@ -308,6 +310,7 @@ export function RoundScreen({
 
       {round.status === "ended" ? (
         <ReportPanel
+          focusTopicId={focusTopicId}
           round={round}
           onOpenRound={onOpenRound}
           onOpenSettings={onOpenSettings}

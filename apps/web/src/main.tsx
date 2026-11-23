@@ -25,11 +25,11 @@ type AppRoute =
   | { page: "interviews" }
   | { page: "settings" }
   | { page: "create"; resumeId: string; interviewId?: string }
-  | { page: "round"; roundId: string };
+  | { page: "round"; roundId: string; focusTopicId?: string };
 
 function readRoute(): AppRoute {
   const hash = window.location.hash.replace(/^#\/?/, "");
-  const [page, id, secondaryId] = hash.split("/");
+  const [page, id, secondaryId, tertiaryId] = hash.split("/");
   if (page === "interviews" && id) {
     return { page: "interviews" };
   }
@@ -43,7 +43,13 @@ function readRoute(): AppRoute {
     };
   }
   if (page === "rounds" && id) {
-    return { page: "round", roundId: decodeURIComponent(id) };
+    return {
+      page: "round",
+      roundId: decodeURIComponent(id),
+      ...(secondaryId === "topic" && tertiaryId
+        ? { focusTopicId: decodeURIComponent(tertiaryId) }
+        : {})
+    };
   }
   if (page === "interviews") {
     return { page: "interviews" };
@@ -274,6 +280,7 @@ function App() {
       ) : connection.status === "connected" && route.page === "round" ? (
         <RoundScreen
           roundId={route.roundId}
+          focusTopicId={route.focusTopicId}
           onOpenRound={(roundId) =>
             navigate(`/rounds/${encodeURIComponent(roundId)}`)
           }

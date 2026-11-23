@@ -3,6 +3,13 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   REPORT_DIMENSIONS,
   REPORT_RUBRIC_VERSION,
+  type ComparisonChildRound,
+  type ComparisonChildTopic,
+  type ComparisonFormalRound,
+  type ComparisonInputMode,
+  type ComparisonInputTiming,
+  type ComparisonRecurringGap,
+  type ComparisonTopicSnapshot,
   type InterviewReport,
   type ModelCompletionRequest,
   type ModelGateway,
@@ -16,6 +23,7 @@ import {
   type ReportQuestion,
   type ReportState,
   type ReportStatus,
+  type RoundComparison,
   type Route,
   type RoundDetail,
   type RoundPrompt,
@@ -173,6 +181,47 @@ function interviewRoutes(detail: RoundDetail): Route[] {
   }
   routes.push(detail.route);
   return uniqueRoutes(routes);
+}
+
+function inputTimings(
+  answers: readonly {
+    inputMode: ComparisonInputMode;
+    elapsedMs: number;
+  }[]
+): ComparisonInputTiming[] {
+  const grouped = new Map<
+    ComparisonInputMode,
+    { answerCount: number; elapsedMs: number }
+  >();
+  for (const answer of answers) {
+    const current = grouped.get(answer.inputMode) ?? {
+      answerCount: 0,
+      elapsedMs: 0
+    };
+    current.answerCount += 1;
+    current.elapsedMs += answer.elapsedMs;
+    grouped.set(answer.inputMode, current);
+  }
+  return (["text", "voice"] as const).flatMap((inputMode) => {
+    const value = grouped.get(inputMode);
+    return value ? [{ inputMode, ...value }] : [];
+  });
+}
+
+function topicSnapshots(
+  report: InterviewReport | null
+): ComparisonTopicSnapshot[] {
+  return (
+    report?.questions.map((question) => ({
+      topicId: question.topicId,
+      title: question.title,
+      objective: question.objective,
+      status: question.status,
+      score: question.score,
+      gaps: [...question.gaps],
+      evidence: question.evidence.map((evidence) => ({ ...evidence }))
+    })) ?? []
+  );
 }
 
 function reportPrompt(
@@ -832,6 +881,192 @@ export class ReportStore {
       questionIds
     });
     return this.rounds.advance(child.id);
+  }
+
+  getComparison(interviewId: string): RoundComparison {
+    const rounds = this.rounds.listRounds(interviewId).rounds;
+    const formalDetails = rounds
+      .filter(
+        (round) =>
+          round.roundKind === "formal" && round.parentRoundId === null
+      )
+      .sort((left, right) => left.formalNumber - right.formalNumber);
+    const childDetails = rounds
+      .filter((round) => round.roundKind === "retest")
+      .sort((left, right) => left.createdAt - right.createdAt);
+    const stateByRound = new Map<string, ReportState>();
+    for (const round of rounds) {
+      if (round.status === "ended") {
+        stateByRound.set(round.id, this.readReport(round.id));
+      }
+    }
+
+    const formalRounds: ComparisonFormalRound[] = formalDetails.map(
+      (round) => {
+        const state = stateByRound.get(round.id);
+        const report = state?.report ?? null;
+        return {
+          roundId: round.id,
+          formalNumber: round.formalNumber,
+          roundKind: "formal",
+          reportStatus: state?.status ?? null,
+          endedAt: round.endedAt,
+          resumeVersion: {
+            id: round.resumeVersion.id,
+            versionNumber: round.resumeVersion.versionNumber
+          },
+          models: {
+            interviewModels: interviewRoutes(round),
+            assessmentModel: report?.model.assessmentModel ?? null
+          },
+          averageScore: report?.summary.averageScore ?? null,
+          coverage: report?.summary.coverage ?? null,
+          dimensions: report?.summary.dimensions.map((item) => ({ ...item })) ?? [],
+          inputTimings: inputTimings(round.answers),
+          topics: topicSnapshots(report),
+          children: childDetails
+            .filter((child) => child.parentRoundId === round.id)
+            .map((child) => {
+              const childState = stateByRound.get(child.id);
+              const childReport = childState?.report ?? null;
+              const parentQuestionById = new Map(
+                (report?.questions ?? []).map((question) => [
+                  question.topicId,
+                  question
+                ])
+              );
+              const childQuestionById = new Map(
+                (childReport?.questions ?? []).map((question) => [
+                  question.topicId,
+                  question
+                ])
+              );
+              const selectedTopics =
+                child.plan?.topics ??
+                childReport?.questions.map((question) => ({
+                  id: question.topicId,
+                  title: question.title,
+                  objective: question.objective
+                })) ??
+                [];
+              const topics: ComparisonChildTopic[] = selectedTopics.map(
+                (topic) => {
+                  const parentQuestion = parentQuestionById.get(topic.id);
+                  const childQuestion = childQuestionById.get(topic.id);
+                  return {
+                    topicId: topic.id,
+                    title:
+                      childQuestion?.title ??
+                      parentQuestion?.title ??
+                      topic.title,
+                    objective:
+                      childQuestion?.objective ??
+                      parentQuestion?.objective ??
+                      topic.objective,
+                    parentStatus: parentQuestion?.status ?? null,
+                    parentScore: parentQuestion?.score ?? null,
+                    childStatus: childQuestion?.status ?? null,
+                    childScore: childQuestion?.score ?? null,
+                    parentGaps: [...(parentQuestion?.gaps ?? [])],
+                    childGaps: [...(childQuestion?.gaps ?? [])],
+                    parentEvidence:
+                      parentQuestion?.evidence.map((evidence) => ({
+                        ...evidence
+                      })) ?? [],
+                    childEvidence:
+                      childQuestion?.evidence.map((evidence) => ({
+                        ...evidence
+                      })) ?? []
+                  };
+                }
+              );
+              return {
+                roundId: child.id,
+                formalNumber: child.formalNumber,
+                parentRoundId: round.id,
+                roundKind: "retest",
+                reportStatus: childState?.status ?? null,
+                endedAt: child.endedAt,
+                resumeVersion: {
+                  id: child.resumeVersion.id,
+                  versionNumber: child.resumeVersion.versionNumber
+                },
+                models: {
+                  interviewModels: interviewRoutes(child),
+                  assessmentModel:
+                    childReport?.model.assessmentModel ?? null
+                },
+                averageScore: childReport?.summary.averageScore ?? null,
+                coverage: childReport?.summary.coverage ?? null,
+                dimensions:
+                  childReport?.summary.dimensions.map((item) => ({
+                    ...item
+                  })) ?? [],
+                inputTimings: inputTimings(child.answers),
+                topics
+              };
+            })
+        };
+      }
+    );
+
+    const allFormalReportsReady =
+      formalRounds.length > 0 &&
+      formalRounds.every((round) => round.reportStatus === "ready");
+    const commonDimensions = allFormalReportsReady
+      ? formalRounds[0]!.dimensions
+            .filter((dimension) =>
+              formalRounds.every((round) =>
+                round.dimensions.some((item) => item.id === dimension.id)
+              )
+            )
+            .map((dimension) => ({
+              id: dimension.id,
+              label: dimension.label
+            }))
+      : [];
+
+    const gapOccurrences = new Map<
+      string,
+      {
+        text: string;
+        occurrences: ComparisonRecurringGap["occurrences"];
+      }
+    >();
+    for (const formal of formalRounds) {
+      for (const topic of formal.topics) {
+        for (const gap of topic.gaps) {
+          const text = gap.trim().replace(/\s+/g, " ");
+          if (text.length === 0) {
+            continue;
+          }
+          const key = text.toLocaleLowerCase();
+          const current = gapOccurrences.get(key) ?? {
+            text,
+            occurrences: []
+          };
+          current.occurrences.push({
+            roundId: formal.roundId,
+            formalNumber: formal.formalNumber,
+            topicId: topic.topicId,
+            topicTitle: topic.title,
+            evidence: topic.evidence.map((evidence) => ({ ...evidence }))
+          });
+          gapOccurrences.set(key, current);
+        }
+      }
+    }
+    const recurringGaps = [...gapOccurrences.values()].filter(
+      (gap) =>
+        new Set(gap.occurrences.map((item) => item.roundId)).size > 1
+    );
+
+    return {
+      interviewId,
+      formalRounds,
+      commonDimensions,
+      recurringGaps
+    };
   }
 
   async recoverPendingReports(): Promise<void> {
