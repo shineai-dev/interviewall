@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 
+import type { ModelGateway } from "../../../packages/contracts/src/index.js";
 import {
   LOCAL_OWNER_ID,
   openLocalDatabase,
@@ -14,7 +15,10 @@ import {
   sendApiError,
   serveStaticFile
 } from "./http.js";
+import { createInterviewStore } from "./interviews.js";
 import { createResumeStore } from "./resumes.js";
+import { createRoundStore } from "./rounds.js";
+import type { Clock } from "./timing.js";
 import { resolveWorkspaceIdentity } from "./workspace.js";
 
 export const DEFAULT_PORT = 4185;
@@ -22,6 +26,9 @@ export const DEFAULT_PORT = 4185;
 export interface StartServerOptions {
   dataDir: string;
   port: number;
+  modelGateway?: ModelGateway;
+  now?: Clock;
+  newId?: () => string;
 }
 
 export interface LocalServer {
@@ -60,7 +67,8 @@ function listenOnLoopback(
 
 async function closeServer(
   server: ReturnType<typeof createServer>,
-  database: LocalDatabase
+  database: LocalDatabase,
+  beforeClose: () => Promise<void>
 ): Promise<void> {
   try {
     await new Promise<void>((resolveClose, rejectClose) => {
@@ -73,6 +81,7 @@ async function closeServer(
       });
       server.closeIdleConnections();
     });
+    await beforeClose();
   } finally {
     database.close();
   }
@@ -81,13 +90,32 @@ async function closeServer(
 export async function startServer(options: StartServerOptions): Promise<LocalServer> {
   const workspace = await resolveWorkspaceIdentity(options.dataDir);
   const database = await openLocalDatabase({
-    workspace
+    workspace,
+    now: options.now?.()
   });
   const staticDir = resolve(process.cwd(), "dist", "web");
+  const resumes = createResumeStore(database, {
+    ownerId: LOCAL_OWNER_ID,
+    now: options.now,
+    newId: options.newId
+  });
+  const interviews = createInterviewStore(database, {
+    ownerId: LOCAL_OWNER_ID,
+    now: options.now,
+    newId: options.newId
+  });
+  const rounds = createRoundStore(database, {
+    ownerId: LOCAL_OWNER_ID,
+    modelGateway: options.modelGateway,
+    now: options.now,
+    newId: options.newId
+  });
   const apiHandler = createApiHandler({
     workspaceId: workspace.id,
     database,
-    resumes: createResumeStore(database, { ownerId: LOCAL_OWNER_ID })
+    resumes,
+    interviews,
+    rounds
   });
   let localPort = 0;
 
@@ -139,6 +167,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
 
   const origin = `http://127.0.0.1:${localPort}`;
   let closePromise: Promise<void> | undefined;
+  const recovery = rounds.recoverPendingActions().catch(() => undefined);
 
   return {
     origin,
@@ -147,7 +176,10 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       port: localPort
     },
     close() {
-      closePromise ??= closeServer(server, database);
+      closePromise ??= closeServer(server, database, async () => {
+        await rounds.waitForIdle();
+        await recovery;
+      });
       return closePromise;
     }
   };

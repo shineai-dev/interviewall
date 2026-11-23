@@ -1,0 +1,2398 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import type {
+  AnswerRequest,
+  InterviewQuestionModelOutput,
+  InterviewPlanModelOutput,
+  ModelCompletionRequest,
+  ModelGateway,
+  ModelMessage,
+  ResumeVersion,
+  RoundAnswer,
+  RoundControlRequest,
+  RoundDetail,
+  RoundGenerationState,
+  RoundPlan,
+  RoundPrompt,
+  RoundPromptKind,
+  RoundPromptStatus,
+  RoundStatus,
+  RoundTiming,
+  RoundTopic,
+  Route,
+  SkipRequest,
+  StartRoundRequest
+} from "../../../packages/contracts/src/index.js";
+import type { LocalDatabase } from "./db.js";
+import {
+  isRoundReminderDue,
+  promptElapsedMs,
+  readClock,
+  ROUND_REMINDER_MS,
+  roundElapsedMs,
+  type Clock
+} from "./timing.js";
+
+const FIXED_INTRO =
+  "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";
+
+interface ReceiptRow {
+  request_hash: string;
+  result_json: string;
+}
+
+interface RoundRow {
+  id: string;
+  interview_id: string;
+  formal_number: number;
+  snapshot_version_id: string;
+  history_base_version_id: string;
+  previous_formal_round_id: string | null;
+  route_connection_id: string;
+  route_model: string;
+  conversation_id: string;
+  ignore_history: number;
+  status: RoundStatus;
+  paused_from_status:
+    | "awaiting_intro"
+    | "awaiting_answer"
+    | "generating"
+    | "needs_retry"
+    | null;
+  current_prompt_id: string | null;
+  plan_generated_at: number | null;
+  started_at: number;
+  ended_at: number | null;
+  paused_at: number | null;
+  paused_total_ms: number;
+  state_version: number;
+  created_at: number;
+  updated_at: number;
+}
+
+interface PromptRow {
+  id: string;
+  round_id: string;
+  topic_id: string | null;
+  ordinal: number;
+  kind: RoundPromptKind;
+  source: "fixed" | "model";
+  text: string;
+  status: RoundPromptStatus;
+  shown_at: number | null;
+  submitted_at: number | null;
+  prompt_paused_at: number | null;
+  prompt_paused_total_ms: number;
+  elapsed_ms: number | null;
+  created_at: number;
+}
+
+interface AnswerRow {
+  id: string;
+  prompt_id: string;
+  topic_id: string | null;
+  text: string;
+  input_mode: "text";
+  shown_at: number;
+  submitted_at: number;
+  elapsed_ms: number;
+}
+
+interface TopicRow {
+  id: string;
+  ordinal: number;
+  title: string;
+  objective: string;
+}
+
+interface JobRow {
+  round_id: string;
+  stage: "plan" | "question";
+  status: "pending" | "in_flight" | "failed" | "cancelled" | "idle";
+  topic_id: string | null;
+  after_prompt_id: string | null;
+  request_id: string;
+  token: string | null;
+  attempt: number;
+  last_error: string | null;
+  updated_at: number;
+}
+
+interface InterviewContextRow {
+  id: string;
+  resume_id: string;
+  role: string;
+  company: string | null;
+  jd: string | null;
+  compensation: string | null;
+  initial_version_id: string;
+  latest_version_id: string;
+}
+
+interface VersionRow {
+  id: string;
+  resume_id: string;
+  version_number: number;
+  base_version_id: string | null;
+  markdown: string;
+  source: "manual";
+  created_at: number;
+}
+
+export interface RoundStoreOptions {
+  ownerId: string;
+  modelGateway?: ModelGateway;
+  now?: Clock;
+  newId?: () => string;
+}
+
+export type RoundServiceErrorCode =
+  | "INVALID_ROUND_INPUT"
+  | "ROUND_NOT_FOUND"
+  | "PROMPT_NOT_FOUND"
+  | "PROMPT_NOT_CURRENT"
+  | "PROMPT_ALREADY_ANSWERED"
+  | "ROUND_STATE_CONFLICT"
+  | "ROUND_ENDED"
+  | "INTERVIEW_NOT_FOUND"
+  | "REQUEST_ID_REUSED";
+
+export class RoundServiceError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: RoundServiceErrorCode,
+    message: string,
+    readonly details?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = "RoundServiceError";
+  }
+}
+
+class ModelOutputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModelOutputError";
+  }
+}
+
+class UnconfiguredModelGateway implements ModelGateway {
+  async complete(): Promise<string> {
+    throw new Error("MODEL_GATEWAY_NOT_CONFIGURED");
+  }
+}
+
+function assertNonEmpty(
+  value: unknown,
+  field: string
+): asserts value is string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new RoundServiceError(
+      400,
+      "INVALID_ROUND_INPUT",
+      `${field} must be a non-empty string`
+    );
+  }
+}
+
+function assertRequestId(value: unknown): asserts value is string {
+  assertNonEmpty(value, "requestId");
+  if (value.length > 200) {
+    throw new RoundServiceError(
+      400,
+      "INVALID_ROUND_INPUT",
+      "requestId must not exceed 200 characters"
+    );
+  }
+}
+
+function normalizeRoute(route: Route): Route {
+  if (typeof route !== "object" || route === null) {
+    throw new RoundServiceError(
+      400,
+      "INVALID_ROUND_INPUT",
+      "route must be an object"
+    );
+  }
+  assertNonEmpty(route.connectionId, "route.connectionId");
+  assertNonEmpty(route.model, "route.model");
+  return {
+    connectionId: route.connectionId.trim(),
+    model: route.model.trim()
+  };
+}
+
+function hashRequest(value: unknown): string {
+  return createHash("sha256")
+    .update(JSON.stringify(value), "utf8")
+    .digest("hex");
+}
+
+function mapVersion(row: VersionRow): ResumeVersion {
+  return {
+    id: row.id,
+    resumeId: row.resume_id,
+    versionNumber: row.version_number,
+    baseVersionId: row.base_version_id,
+    markdown: row.markdown,
+    source: row.source,
+    createdAt: row.created_at
+  };
+}
+
+function parseObjectJson(raw: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ModelOutputError("Model output must be valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new ModelOutputError("Model output must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function parsePlan(raw: string): InterviewPlanModelOutput {
+  const parsed = parseObjectJson(raw);
+  if (parsed.version !== 1 || !Array.isArray(parsed.topics)) {
+    throw new ModelOutputError("Plan output does not match version 1");
+  }
+  if (parsed.topics.length < 1 || parsed.topics.length > 6) {
+    throw new ModelOutputError("Plan must contain between 1 and 6 topics");
+  }
+
+  const ids = new Set<string>();
+  const topics = parsed.topics.map((entry) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new ModelOutputError("Plan topic must be an object");
+    }
+    const topic = entry as Record<string, unknown>;
+    const id = topic.id;
+    const title = topic.title;
+    const objective = topic.objective;
+    if (
+      typeof id !== "string" ||
+      id.trim().length === 0 ||
+      id.length > 80
+    ) {
+      throw new ModelOutputError("Plan topic id is invalid");
+    }
+    if (ids.has(id)) {
+      throw new ModelOutputError("Plan topic ids must be unique");
+    }
+    if (
+      typeof title !== "string" ||
+      title.trim().length === 0 ||
+      typeof objective !== "string" ||
+      objective.trim().length === 0
+    ) {
+      throw new ModelOutputError("Plan topic text is invalid");
+    }
+    ids.add(id);
+    return {
+      id,
+      title: title.trim(),
+      objective: objective.trim()
+    };
+  });
+
+  return { version: 1, topics };
+}
+
+function parseQuestion(raw: string): InterviewQuestionModelOutput {
+  const parsed = parseObjectJson(raw);
+  if (parsed.version !== 1) {
+    throw new ModelOutputError("Question output does not match version 1");
+  }
+  if (parsed.action === "complete") {
+    return { version: 1, action: "complete" };
+  }
+  if (parsed.action !== "ask") {
+    throw new ModelOutputError("Question action must be ask or complete");
+  }
+  if (
+    typeof parsed.topicId !== "string" ||
+    parsed.topicId.trim().length === 0
+  ) {
+    throw new ModelOutputError("Question topicId is required");
+  }
+  if (parsed.kind !== "question" && parsed.kind !== "follow_up") {
+    throw new ModelOutputError("Question kind is invalid");
+  }
+  if (
+    typeof parsed.text !== "string" ||
+    parsed.text.trim().length === 0
+  ) {
+    throw new ModelOutputError("Question text is required");
+  }
+  if (
+    typeof parsed.followUpNumber !== "number" ||
+    !Number.isInteger(parsed.followUpNumber) ||
+    parsed.followUpNumber < 0 ||
+    parsed.followUpNumber > 3
+  ) {
+    throw new ModelOutputError("followUpNumber must be an integer from 0 to 3");
+  }
+  if (
+    (parsed.kind === "question" && parsed.followUpNumber !== 0) ||
+    (parsed.kind === "follow_up" && parsed.followUpNumber === 0)
+  ) {
+    throw new ModelOutputError("Question kind and followUpNumber disagree");
+  }
+
+  return {
+    version: 1,
+    action: "ask",
+    topicId: parsed.topicId,
+    kind: parsed.kind,
+    followUpNumber: parsed.followUpNumber,
+    text: parsed.text.trim()
+  };
+}
+
+function mapPrompt(
+  row: PromptRow,
+  answer: RoundAnswer | null
+): RoundPrompt {
+  return {
+    id: row.id,
+    ordinal: row.ordinal,
+    kind: row.kind,
+    source: row.source,
+    topicId: row.topic_id,
+    text: row.text,
+    status: row.status,
+    shownAt: row.shown_at,
+    submittedAt: row.submitted_at,
+    answer
+  };
+}
+
+function mapGeneration(job: JobRow | undefined): RoundGenerationState {
+  if (!job || job.status === "idle" || job.status === "cancelled") {
+    return {
+      stage: null,
+      status: "idle",
+      attempt: job?.attempt ?? 0,
+      lastError: job?.last_error ?? null
+    };
+  }
+  return {
+    stage: job.stage,
+    status: job.status,
+    attempt: job.attempt,
+    lastError: job.last_error
+  };
+}
+
+function topicStatus(
+  ended: boolean,
+  prompts: RoundPrompt[],
+  answers: RoundAnswer[]
+): RoundTopic["status"] {
+  if (prompts.some((prompt) => prompt.status === "skipped")) {
+    return "skipped";
+  }
+  if (ended) {
+    if (answers.length > 0) {
+      return "answered";
+    }
+    if (prompts.length > 0) {
+      return "unanswered";
+    }
+    return "unasked";
+  }
+  return prompts.length > 0 ? "asked" : "planned";
+}
+
+export class RoundStore {
+  private readonly now: Clock;
+  private readonly newId: () => string;
+  private readonly activeGenerations = new Map<string, Promise<void>>();
+
+  constructor(
+    private readonly database: LocalDatabase,
+    private readonly ownerId: string,
+    private readonly modelGateway: ModelGateway,
+    options: Omit<RoundStoreOptions, "ownerId" | "modelGateway"> = {}
+  ) {
+    this.now = options.now ?? Date.now;
+    this.newId = options.newId ?? randomUUID;
+  }
+
+  private readReceipt(
+    database: LocalDatabase["connection"],
+    operation: string,
+    requestId: string
+  ): ReceiptRow | undefined {
+    return database
+      .prepare(`
+        SELECT request_hash, result_json
+        FROM request_receipts
+        WHERE owner_id = ? AND operation = ? AND request_id = ?
+      `)
+      .get(this.ownerId, operation, requestId) as ReceiptRow | undefined;
+  }
+
+  private assertReceiptMatches(
+    receipt: ReceiptRow,
+    hash: string
+  ): void {
+    if (receipt.request_hash !== hash) {
+      throw new RoundServiceError(
+        409,
+        "REQUEST_ID_REUSED",
+        "requestId was already used for a different round action"
+      );
+    }
+  }
+
+  private writeReceipt(
+    database: LocalDatabase["connection"],
+    operation: string,
+    requestId: string,
+    hash: string,
+    result: RoundDetail,
+    now: number
+  ): void {
+    database
+      .prepare(`
+        INSERT INTO request_receipts (
+          owner_id,
+          operation,
+          request_id,
+          request_hash,
+          result_json,
+          created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        this.ownerId,
+        operation,
+        requestId,
+        hash,
+        JSON.stringify(result),
+        now
+      );
+  }
+
+  private updateReceiptResult(
+    database: LocalDatabase["connection"],
+    operation: string,
+    requestId: string,
+    result: RoundDetail
+  ): void {
+    database
+      .prepare(`
+        UPDATE request_receipts
+        SET result_json = ?
+        WHERE owner_id = ? AND operation = ? AND request_id = ?
+      `)
+      .run(JSON.stringify(result), this.ownerId, operation, requestId);
+  }
+
+  private readRoundRow(
+    database: LocalDatabase["connection"],
+    roundId: string
+  ): RoundRow | undefined {
+    return database
+      .prepare(`
+        SELECT
+          id,
+          interview_id,
+          formal_number,
+          snapshot_version_id,
+          history_base_version_id,
+          previous_formal_round_id,
+          route_connection_id,
+          route_model,
+          conversation_id,
+          ignore_history,
+          status,
+          paused_from_status,
+          current_prompt_id,
+          plan_generated_at,
+          started_at,
+          ended_at,
+          paused_at,
+          paused_total_ms,
+          state_version,
+          created_at,
+          updated_at
+        FROM interview_rounds
+        WHERE id = ? AND owner_id = ?
+      `)
+      .get(roundId, this.ownerId) as RoundRow | undefined;
+  }
+
+  private requireRound(
+    database: LocalDatabase["connection"],
+    roundId: string
+  ): RoundRow {
+    const round = this.readRoundRow(database, roundId);
+    if (!round) {
+      throw new RoundServiceError(
+        404,
+        "ROUND_NOT_FOUND",
+        "Round not found in this local workspace"
+      );
+    }
+    return round;
+  }
+
+  private readVersion(
+    database: LocalDatabase["connection"],
+    versionId: string
+  ): ResumeVersion {
+    const row = database
+      .prepare(`
+        SELECT
+          id,
+          resume_id,
+          version_number,
+          base_version_id,
+          markdown,
+          source,
+          created_at
+        FROM resume_versions
+        WHERE id = ? AND owner_id = ?
+      `)
+      .get(versionId, this.ownerId) as VersionRow | undefined;
+    if (!row) {
+      throw new RoundServiceError(
+        404,
+        "ROUND_NOT_FOUND",
+        "Round resume snapshot is unavailable"
+      );
+    }
+    return mapVersion(row);
+  }
+
+  private readTopics(
+    database: LocalDatabase["connection"],
+    roundId: string
+  ): TopicRow[] {
+    return database
+      .prepare(`
+        SELECT id, ordinal, title, objective
+        FROM round_topics
+        WHERE round_id = ? AND owner_id = ?
+        ORDER BY ordinal ASC
+      `)
+      .all(roundId, this.ownerId) as unknown as TopicRow[];
+  }
+
+  private readPrompts(
+    database: LocalDatabase["connection"],
+    roundId: string
+  ): PromptRow[] {
+    return database
+      .prepare(`
+        SELECT
+          id,
+          round_id,
+          topic_id,
+          ordinal,
+          kind,
+          source,
+          text,
+          status,
+          shown_at,
+          submitted_at,
+          prompt_paused_at,
+          prompt_paused_total_ms,
+          elapsed_ms,
+          created_at
+        FROM round_prompts
+        WHERE round_id = ? AND owner_id = ?
+        ORDER BY ordinal ASC
+      `)
+      .all(roundId, this.ownerId) as unknown as PromptRow[];
+  }
+
+  private readAnswers(
+    database: LocalDatabase["connection"],
+    roundId: string
+  ): AnswerRow[] {
+    return database
+      .prepare(`
+        SELECT
+          id,
+          prompt_id,
+          topic_id,
+          text,
+          input_mode,
+          shown_at,
+          submitted_at,
+          elapsed_ms
+        FROM round_answers
+        WHERE round_id = ? AND owner_id = ?
+        ORDER BY submitted_at ASC, id ASC
+      `)
+      .all(roundId, this.ownerId) as unknown as AnswerRow[];
+  }
+
+  private readJob(
+    database: LocalDatabase["connection"],
+    roundId: string
+  ): JobRow | undefined {
+    return database
+      .prepare(`
+        SELECT
+          round_id,
+          stage,
+          status,
+          topic_id,
+          after_prompt_id,
+          request_id,
+          token,
+          attempt,
+          last_error,
+          updated_at
+        FROM round_generation_jobs
+        WHERE round_id = ? AND owner_id = ?
+      `)
+      .get(roundId, this.ownerId) as JobRow | undefined;
+  }
+
+  private mapDetail(
+    database: LocalDatabase["connection"],
+    round: RoundRow,
+    now: number
+  ): RoundDetail {
+    const snapshot = this.readVersion(database, round.snapshot_version_id);
+    const previous = this.readVersion(
+      database,
+      round.history_base_version_id
+    );
+    const topicRows = this.readTopics(database, round.id);
+    const promptRows = this.readPrompts(database, round.id);
+    const answerRows = this.readAnswers(database, round.id);
+
+    const answers: RoundAnswer[] = answerRows.map((answer) => ({
+      id: answer.id,
+      promptId: answer.prompt_id,
+      topicId: answer.topic_id,
+      text: answer.text,
+      inputMode: answer.input_mode,
+      shownAt: answer.shown_at,
+      submittedAt: answer.submitted_at,
+      elapsedMs: answer.elapsed_ms
+    }));
+    const answerByPrompt = new Map(
+      answers.map((answer) => [answer.promptId, answer])
+    );
+    const prompts = promptRows.map((prompt) =>
+      mapPrompt(prompt, answerByPrompt.get(prompt.id) ?? null)
+    );
+    const promptsByTopic = new Map<string, RoundPrompt[]>();
+    const answersByTopic = new Map<string, RoundAnswer[]>();
+    for (const prompt of prompts) {
+      if (prompt.topicId !== null) {
+        const existing = promptsByTopic.get(prompt.topicId) ?? [];
+        existing.push(prompt);
+        promptsByTopic.set(prompt.topicId, existing);
+      }
+    }
+    for (const answer of answers) {
+      if (answer.topicId !== null) {
+        const existing = answersByTopic.get(answer.topicId) ?? [];
+        existing.push(answer);
+        answersByTopic.set(answer.topicId, existing);
+      }
+    }
+
+    const topics: RoundTopic[] = topicRows.map((topic) => ({
+      id: topic.id,
+      ordinal: topic.ordinal,
+      title: topic.title,
+      objective: topic.objective,
+      status: topicStatus(
+        round.ended_at !== null,
+        promptsByTopic.get(topic.id) ?? [],
+        answersByTopic.get(topic.id) ?? []
+      )
+    }));
+    const planGeneratedAt = round.plan_generated_at;
+    const plan: RoundPlan | null =
+      planGeneratedAt === null
+        ? null
+        : {
+            version: 1,
+            topics,
+            generatedAt: planGeneratedAt
+          };
+
+    const currentPromptRow = promptRows.find(
+      (prompt) => prompt.id === round.current_prompt_id
+    );
+    const timing: RoundTiming = {
+      startedAt: round.started_at,
+      endedAt: round.ended_at,
+      pausedAt: round.paused_at,
+      pausedMs:
+        round.paused_total_ms +
+        (round.paused_at === null ? 0 : now - round.paused_at),
+      roundElapsedMs: roundElapsedMs(
+        round.started_at,
+        round.ended_at,
+        round.paused_total_ms,
+        round.paused_at,
+        now
+      ),
+      promptElapsedMs: currentPromptRow
+        ? promptElapsedMs(
+            currentPromptRow.shown_at,
+            currentPromptRow.submitted_at,
+            currentPromptRow.prompt_paused_total_ms,
+            currentPromptRow.prompt_paused_at,
+            now
+          )
+        : null,
+      reminderAt:
+        round.started_at +
+        round.paused_total_ms +
+        (round.paused_at === null ? 0 : now - round.paused_at) +
+        ROUND_REMINDER_MS,
+      reminderDue: isRoundReminderDue(
+        round.started_at,
+        round.ended_at,
+        round.paused_total_ms,
+        round.paused_at,
+        now
+      )
+    };
+
+    return {
+      id: round.id,
+      interviewId: round.interview_id,
+      status: round.status,
+      formalNumber: round.formal_number,
+      route: {
+        connectionId: round.route_connection_id,
+        model: round.route_model
+      },
+      conversationId: round.conversation_id,
+      ignoreHistory: round.ignore_history === 1,
+      resumeVersion: snapshot,
+      versionNotice: {
+        previousVersionId: previous.id,
+        previousVersionNumber: previous.versionNumber,
+        currentVersionId: snapshot.id,
+        currentVersionNumber: snapshot.versionNumber,
+        updated: previous.id !== snapshot.id
+      },
+      plan,
+      currentPrompt: currentPromptRow
+        ? mapPrompt(
+            currentPromptRow,
+            answerByPrompt.get(currentPromptRow.id) ?? null
+          )
+        : null,
+      prompts,
+      answers,
+      timing,
+      generation: mapGeneration(this.readJob(database, round.id)),
+      createdAt: round.created_at,
+      updatedAt: round.updated_at,
+      endedAt: round.ended_at
+    };
+  }
+
+  private readDetail(
+    database: LocalDatabase["connection"],
+    roundId: string
+  ): RoundDetail {
+    return this.mapDetail(
+      database,
+      this.requireRound(database, roundId),
+      readClock(this.now)
+    );
+  }
+
+  startRound(
+    interviewId: string,
+    input: StartRoundRequest
+  ): RoundDetail {
+    assertNonEmpty(interviewId, "interviewId");
+    const route = normalizeRoute(input.route);
+    if (typeof input.ignoreHistory !== "boolean") {
+      throw new RoundServiceError(
+        400,
+        "INVALID_ROUND_INPUT",
+        "ignoreHistory must be a boolean"
+      );
+    }
+    assertRequestId(input.requestId);
+    const normalized = {
+      interviewId,
+      route,
+      ignoreHistory: input.ignoreHistory
+    };
+    const hash = hashRequest(normalized);
+
+    return this.database.transaction((database) => {
+      const receipt = this.readReceipt(
+        database,
+        "start_round",
+        input.requestId
+      );
+      if (receipt) {
+        this.assertReceiptMatches(receipt, hash);
+        return JSON.parse(receipt.result_json) as RoundDetail;
+      }
+
+      const interview = database
+        .prepare(`
+          SELECT
+            interview.id,
+            interview.resume_id,
+            interview.role,
+            interview.company,
+            interview.jd,
+            interview.compensation,
+            interview.initial_version_id,
+            resume.latest_version_id
+          FROM interviews AS interview
+          JOIN resumes AS resume
+            ON resume.id = interview.resume_id
+           AND resume.owner_id = interview.owner_id
+          WHERE interview.id = ? AND interview.owner_id = ?
+        `)
+        .get(interviewId, this.ownerId) as
+        | InterviewContextRow
+        | undefined;
+      if (!interview) {
+        throw new RoundServiceError(
+          404,
+          "INTERVIEW_NOT_FOUND",
+          "Interview not found in this local workspace"
+        );
+      }
+
+      const previous = database
+        .prepare(`
+          SELECT id, snapshot_version_id, formal_number
+          FROM interview_rounds
+          WHERE interview_id = ? AND owner_id = ?
+          ORDER BY formal_number DESC
+          LIMIT 1
+        `)
+        .get(interviewId, this.ownerId) as
+        | {
+            id: string;
+            snapshot_version_id: string;
+            formal_number: number;
+          }
+        | undefined;
+      const formalNumber = (previous?.formal_number ?? 0) + 1;
+      const historyBaseVersionId =
+        previous?.snapshot_version_id ?? interview.initial_version_id;
+      const now = readClock(this.now);
+      const roundId = `round_${this.newId()}`;
+      const promptId = `prompt_${this.newId()}`;
+
+      database
+        .prepare(`
+          INSERT INTO interview_rounds (
+            id,
+            owner_id,
+            interview_id,
+            round_type,
+            formal_number,
+            parent_round_id,
+            snapshot_version_id,
+            history_base_version_id,
+            previous_formal_round_id,
+            route_connection_id,
+            route_model,
+            conversation_id,
+            ignore_history,
+            status,
+            paused_from_status,
+            current_prompt_id,
+            plan_generated_at,
+            started_at,
+            ended_at,
+            paused_at,
+            paused_total_ms,
+            state_version,
+            created_at,
+            updated_at
+          )
+          VALUES (
+            ?, ?, ?, 'formal', ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'awaiting_intro',
+            NULL, NULL, NULL, ?, NULL, NULL, 0, 1, ?, ?
+          )
+        `)
+        .run(
+          roundId,
+          this.ownerId,
+          interviewId,
+          formalNumber,
+          interview.latest_version_id,
+          historyBaseVersionId,
+          previous?.id ?? null,
+          route.connectionId,
+          route.model,
+          `conversation_${this.newId()}`,
+          input.ignoreHistory ? 1 : 0,
+          now,
+          now,
+          now
+        );
+
+      database
+        .prepare(`
+          INSERT INTO round_prompts (
+            id,
+            owner_id,
+            round_id,
+            topic_id,
+            ordinal,
+            kind,
+            source,
+            text,
+            status,
+            shown_at,
+            submitted_at,
+            prompt_paused_at,
+            prompt_paused_total_ms,
+            elapsed_ms,
+            created_at
+          )
+          VALUES (?, ?, ?, NULL, 1, 'intro', 'fixed', ?, 'awaiting', ?, NULL, NULL, 0, NULL, ?)
+        `)
+        .run(promptId, this.ownerId, roundId, FIXED_INTRO, now, now);
+
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET current_prompt_id = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(promptId, roundId, this.ownerId);
+
+      database
+        .prepare(`
+          UPDATE interviews
+          SET default_version_id = ?, updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(
+          interview.latest_version_id,
+          now,
+          interviewId,
+          this.ownerId
+        );
+
+      const detail = this.readDetail(database, roundId);
+      this.writeReceipt(
+        database,
+        "start_round",
+        input.requestId,
+        hash,
+        detail,
+        now
+      );
+      return detail;
+    });
+  }
+
+  readRound(roundId: string): RoundDetail {
+    assertNonEmpty(roundId, "roundId");
+    return this.database.transaction((database) =>
+      this.readDetail(database, roundId)
+    );
+  }
+
+  showPrompt(input: {
+    roundId: string;
+    promptId: string;
+  }): RoundDetail {
+    assertNonEmpty(input.roundId, "roundId");
+    assertNonEmpty(input.promptId, "promptId");
+
+    return this.database.transaction((database) => {
+      const round = this.requireRound(database, input.roundId);
+      if (
+        round.status === "ended" ||
+        round.current_prompt_id !== input.promptId
+      ) {
+        throw new RoundServiceError(
+          409,
+          "PROMPT_NOT_CURRENT",
+          "Only the current prompt can be shown"
+        );
+      }
+      const prompt = database
+        .prepare(`
+          SELECT shown_at
+          FROM round_prompts
+          WHERE id = ? AND round_id = ? AND owner_id = ?
+        `)
+        .get(input.promptId, input.roundId, this.ownerId) as
+        | { shown_at: number | null }
+        | undefined;
+      if (!prompt) {
+        throw new RoundServiceError(
+          404,
+          "PROMPT_NOT_FOUND",
+          "Prompt not found in this round"
+        );
+      }
+      if (prompt.shown_at === null) {
+        const now = readClock(this.now);
+        database
+          .prepare(`
+            UPDATE round_prompts
+            SET shown_at = ?
+            WHERE id = ? AND round_id = ? AND owner_id = ?
+          `)
+          .run(now, input.promptId, input.roundId, this.ownerId);
+        database
+          .prepare(`
+            UPDATE interview_rounds
+            SET state_version = state_version + 1, updated_at = ?
+            WHERE id = ? AND owner_id = ?
+          `)
+          .run(now, input.roundId, this.ownerId);
+      }
+      return this.readDetail(database, input.roundId);
+    });
+  }
+
+  async answer(
+    roundId: string,
+    promptId: string,
+    input: AnswerRequest
+  ): Promise<RoundDetail> {
+    assertNonEmpty(roundId, "roundId");
+    assertNonEmpty(promptId, "promptId");
+    assertNonEmpty(input.text, "text");
+    assertRequestId(input.requestId);
+    if (
+      typeof input.input !== "object" ||
+      input.input === null ||
+      input.input.mode !== "text"
+    ) {
+      throw new RoundServiceError(
+        400,
+        "INVALID_ROUND_INPUT",
+        "Only text input is available in this milestone"
+      );
+    }
+    const normalized = {
+      roundId,
+      promptId,
+      text: input.text,
+      input: { mode: "text" as const }
+    };
+    const hash = hashRequest(normalized);
+
+    const initial = this.database.transaction((database) => {
+      const receipt = this.readReceipt(
+        database,
+        "answer_prompt",
+        input.requestId
+      );
+      if (receipt) {
+        this.assertReceiptMatches(receipt, hash);
+        return {
+          detail: JSON.parse(receipt.result_json) as RoundDetail,
+          replay: true
+        };
+      }
+
+      const round = this.requireRound(database, roundId);
+      if (round.status === "ended") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_ENDED",
+          "The round has already ended"
+        );
+      }
+      if (round.status === "paused") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "Resume the round before answering"
+        );
+      }
+      const prompt = database
+        .prepare(`
+          SELECT
+            id,
+            round_id,
+            topic_id,
+            ordinal,
+            kind,
+            source,
+            text,
+            status,
+            shown_at,
+            submitted_at,
+            prompt_paused_at,
+            prompt_paused_total_ms,
+            elapsed_ms,
+            created_at
+          FROM round_prompts
+          WHERE id = ? AND round_id = ? AND owner_id = ?
+        `)
+        .get(promptId, roundId, this.ownerId) as PromptRow | undefined;
+      if (!prompt) {
+        throw new RoundServiceError(
+          404,
+          "PROMPT_NOT_FOUND",
+          "Prompt not found in this round"
+        );
+      }
+      const existingAnswer = database
+        .prepare(`
+          SELECT 1 AS found
+          FROM round_answers
+          WHERE prompt_id = ? AND owner_id = ?
+        `)
+        .get(promptId, this.ownerId);
+      if (prompt.status === "answered" || existingAnswer) {
+        throw new RoundServiceError(
+          409,
+          "PROMPT_ALREADY_ANSWERED",
+          "This prompt already has a committed answer",
+          { round: this.readDetail(database, roundId) }
+        );
+      }
+      if (round.current_prompt_id !== promptId) {
+        throw new RoundServiceError(
+          409,
+          "PROMPT_NOT_CURRENT",
+          "The prompt is no longer the current prompt"
+        );
+      }
+      if (prompt.status !== "awaiting") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "Only an awaiting prompt can be answered"
+        );
+      }
+
+      const now = readClock(this.now);
+      const shownAt = prompt.shown_at ?? now;
+      const elapsed = promptElapsedMs(
+        shownAt,
+        now,
+        prompt.prompt_paused_total_ms,
+        prompt.prompt_paused_at,
+        now
+      );
+      if (elapsed === null) {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "Prompt timing could not be established"
+        );
+      }
+
+      database
+        .prepare(`
+          INSERT INTO round_answers (
+            id,
+            owner_id,
+            round_id,
+            prompt_id,
+            topic_id,
+            text,
+            input_mode,
+            shown_at,
+            submitted_at,
+            elapsed_ms,
+            created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, 'text', ?, ?, ?, ?)
+        `)
+        .run(
+          `answer_${this.newId()}`,
+          this.ownerId,
+          roundId,
+          promptId,
+          prompt.topic_id,
+          input.text,
+          shownAt,
+          now,
+          elapsed,
+          now
+        );
+
+      database
+        .prepare(`
+          UPDATE round_prompts
+          SET
+            status = 'answered',
+            shown_at = ?,
+            submitted_at = ?,
+            prompt_paused_at = NULL,
+            elapsed_ms = ?
+          WHERE id = ? AND round_id = ? AND owner_id = ?
+        `)
+        .run(shownAt, now, elapsed, promptId, roundId, this.ownerId);
+
+      const stage = prompt.kind === "intro" ? "plan" : "question";
+      const topicId = prompt.kind === "intro" ? null : prompt.topic_id;
+      database
+        .prepare(`
+          INSERT INTO round_generation_jobs (
+            round_id,
+            owner_id,
+            stage,
+            status,
+            topic_id,
+            after_prompt_id,
+            request_id,
+            token,
+            attempt,
+            last_error,
+            updated_at
+          )
+          VALUES (?, ?, ?, 'pending', ?, ?, ?, NULL, 0, NULL, ?)
+          ON CONFLICT(round_id) DO UPDATE SET
+            stage = excluded.stage,
+            status = 'pending',
+            topic_id = excluded.topic_id,
+            after_prompt_id = excluded.after_prompt_id,
+            request_id = excluded.request_id,
+            token = NULL,
+            attempt = 0,
+            last_error = NULL,
+            updated_at = excluded.updated_at
+        `)
+        .run(
+          roundId,
+          this.ownerId,
+          stage,
+          topicId,
+          promptId,
+          `generation_${this.newId()}`,
+          now
+        );
+
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET
+            status = 'generating',
+            paused_from_status = NULL,
+            current_prompt_id = NULL,
+            state_version = state_version + 1,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
+
+      const detail = this.readDetail(database, roundId);
+      this.writeReceipt(
+        database,
+        "answer_prompt",
+        input.requestId,
+        hash,
+        detail,
+        now
+      );
+      return { detail, replay: false };
+    });
+
+    if (
+      !initial.replay ||
+      initial.detail.generation.status === "pending" ||
+      initial.detail.generation.status === "failed"
+    ) {
+      await this.driveRound(roundId);
+    }
+    const final = this.readRound(roundId);
+    this.database.transaction((database) =>
+      this.updateReceiptResult(
+        database,
+        "answer_prompt",
+        input.requestId,
+        final
+      )
+    );
+    return final;
+  }
+
+  async skip(roundId: string, promptId: string, input: SkipRequest) {
+    assertNonEmpty(roundId, "roundId");
+    assertNonEmpty(promptId, "promptId");
+    assertRequestId(input.requestId);
+    const hash = hashRequest({ roundId, promptId });
+
+    const initial = this.database.transaction((database) => {
+      const receipt = this.readReceipt(
+        database,
+        "skip_prompt",
+        input.requestId
+      );
+      if (receipt) {
+        this.assertReceiptMatches(receipt, hash);
+        return {
+          detail: JSON.parse(receipt.result_json) as RoundDetail,
+          replay: true
+        };
+      }
+
+      const round = this.requireRound(database, roundId);
+      if (round.status === "ended") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_ENDED",
+          "The round has already ended"
+        );
+      }
+      if (round.status === "paused") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "Resume the round before skipping"
+        );
+      }
+      if (round.current_prompt_id !== promptId) {
+        throw new RoundServiceError(
+          409,
+          "PROMPT_NOT_CURRENT",
+          "Only the current prompt can be skipped"
+        );
+      }
+
+      const prompt = database
+        .prepare(`
+          SELECT
+            id,
+            round_id,
+            topic_id,
+            ordinal,
+            kind,
+            source,
+            text,
+            status,
+            shown_at,
+            submitted_at,
+            prompt_paused_at,
+            prompt_paused_total_ms,
+            elapsed_ms,
+            created_at
+          FROM round_prompts
+          WHERE id = ? AND round_id = ? AND owner_id = ?
+        `)
+        .get(promptId, roundId, this.ownerId) as PromptRow | undefined;
+      if (!prompt) {
+        throw new RoundServiceError(
+          404,
+          "PROMPT_NOT_FOUND",
+          "Prompt not found in this round"
+        );
+      }
+      if (prompt.kind === "intro") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "The introduction is required before the topic plan"
+        );
+      }
+      if (prompt.status !== "awaiting") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "Only an awaiting prompt can be skipped"
+        );
+      }
+
+      const now = readClock(this.now);
+      database
+        .prepare(`
+          UPDATE round_prompts
+          SET
+            status = 'skipped',
+            prompt_paused_at = NULL,
+            submitted_at = NULL,
+            elapsed_ms = NULL
+          WHERE id = ? AND round_id = ? AND owner_id = ?
+        `)
+        .run(promptId, roundId, this.ownerId);
+
+      const nextTopic = database
+        .prepare(`
+          SELECT next.id, next.ordinal
+          FROM round_topics AS current
+          JOIN round_topics AS next
+            ON next.round_id = current.round_id
+           AND next.ordinal > current.ordinal
+          WHERE current.id = ? AND current.round_id = ? AND current.owner_id = ?
+          ORDER BY next.ordinal ASC
+          LIMIT 1
+        `)
+        .get(prompt.topic_id, roundId, this.ownerId) as
+        | { id: string; ordinal: number }
+        | undefined;
+
+      if (nextTopic) {
+        database
+          .prepare(`
+            INSERT INTO round_generation_jobs (
+              round_id,
+              owner_id,
+              stage,
+              status,
+              topic_id,
+              after_prompt_id,
+              request_id,
+              token,
+              attempt,
+              last_error,
+              updated_at
+            )
+            VALUES (?, ?, 'question', 'pending', ?, NULL, ?, NULL, 0, NULL, ?)
+            ON CONFLICT(round_id) DO UPDATE SET
+              stage = 'question',
+              status = 'pending',
+              topic_id = excluded.topic_id,
+              after_prompt_id = NULL,
+              request_id = excluded.request_id,
+              token = NULL,
+              attempt = 0,
+              last_error = NULL,
+              updated_at = excluded.updated_at
+          `)
+          .run(
+            roundId,
+            this.ownerId,
+            nextTopic.id,
+            `generation_${this.newId()}`,
+            now
+          );
+
+        database
+          .prepare(`
+            UPDATE interview_rounds
+            SET
+              status = 'generating',
+              paused_from_status = NULL,
+              current_prompt_id = NULL,
+              state_version = state_version + 1,
+              updated_at = ?
+            WHERE id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+      } else {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'idle', token = NULL, last_error = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        database
+          .prepare(`
+            UPDATE interview_rounds
+            SET
+              status = 'ended',
+              paused_from_status = NULL,
+              current_prompt_id = NULL,
+              ended_at = ?,
+              paused_at = NULL,
+              state_version = state_version + 1,
+              updated_at = ?
+            WHERE id = ? AND owner_id = ?
+          `)
+          .run(now, now, roundId, this.ownerId);
+      }
+
+      const detail = this.readDetail(database, roundId);
+      this.writeReceipt(
+        database,
+        "skip_prompt",
+        input.requestId,
+        hash,
+        detail,
+        now
+      );
+      return { detail, replay: false };
+    });
+
+    if (
+      !initial.replay ||
+      initial.detail.generation.status === "pending" ||
+      initial.detail.generation.status === "failed"
+    ) {
+      await this.driveRound(roundId);
+    }
+    const final = this.readRound(roundId);
+    this.database.transaction((database) =>
+      this.updateReceiptResult(
+        database,
+        "skip_prompt",
+        input.requestId,
+        final
+      )
+    );
+    return final;
+  }
+
+  pause(roundId: string, input: RoundControlRequest): RoundDetail {
+    assertNonEmpty(roundId, "roundId");
+    assertRequestId(input.requestId);
+    const hash = hashRequest({ roundId });
+
+    return this.database.transaction((database) => {
+      const receipt = this.readReceipt(
+        database,
+        "pause_round",
+        input.requestId
+      );
+      if (receipt) {
+        this.assertReceiptMatches(receipt, hash);
+        return JSON.parse(receipt.result_json) as RoundDetail;
+      }
+      const round = this.requireRound(database, roundId);
+      if (round.status === "ended") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_ENDED",
+          "The round has already ended"
+        );
+      }
+
+      const now = readClock(this.now);
+      if (round.status !== "paused") {
+        database
+          .prepare(`
+            UPDATE interview_rounds
+            SET
+              paused_from_status = status,
+              status = 'paused',
+              paused_at = ?,
+              state_version = state_version + 1,
+              updated_at = ?
+            WHERE id = ? AND owner_id = ?
+          `)
+          .run(now, now, roundId, this.ownerId);
+        database
+          .prepare(`
+            UPDATE round_prompts
+            SET prompt_paused_at = ?
+            WHERE id = ? AND round_id = ? AND owner_id = ?
+              AND status = 'awaiting' AND prompt_paused_at IS NULL
+          `)
+          .run(
+            now,
+            round.current_prompt_id,
+            roundId,
+            this.ownerId
+          );
+      }
+
+      const detail = this.readDetail(database, roundId);
+      this.writeReceipt(
+        database,
+        "pause_round",
+        input.requestId,
+        hash,
+        detail,
+        now
+      );
+      return detail;
+    });
+  }
+
+  async resume(
+    roundId: string,
+    input: RoundControlRequest
+  ): Promise<RoundDetail> {
+    assertNonEmpty(roundId, "roundId");
+    assertRequestId(input.requestId);
+    const hash = hashRequest({ roundId });
+
+    const initial = this.database.transaction((database) => {
+      const receipt = this.readReceipt(
+        database,
+        "resume_round",
+        input.requestId
+      );
+      if (receipt) {
+        this.assertReceiptMatches(receipt, hash);
+        return {
+          detail: JSON.parse(receipt.result_json) as RoundDetail,
+          replay: true
+        };
+      }
+      const round = this.requireRound(database, roundId);
+      if (round.status !== "paused" || round.paused_at === null) {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "The round is not paused"
+        );
+      }
+
+      const now = readClock(this.now);
+      const pausedFor = Math.max(0, now - round.paused_at);
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET
+            status = paused_from_status,
+            paused_from_status = NULL,
+            paused_at = NULL,
+            paused_total_ms = paused_total_ms + ?,
+            state_version = state_version + 1,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(pausedFor, now, roundId, this.ownerId);
+      database
+        .prepare(`
+          UPDATE round_prompts
+          SET
+            prompt_paused_total_ms = prompt_paused_total_ms +
+              CASE
+                WHEN prompt_paused_at IS NULL THEN 0
+                ELSE MAX(0, ? - prompt_paused_at)
+              END,
+            prompt_paused_at = NULL
+          WHERE id = ? AND round_id = ? AND owner_id = ?
+        `)
+        .run(
+          now,
+          round.current_prompt_id,
+          roundId,
+          this.ownerId
+        );
+
+      const detail = this.readDetail(database, roundId);
+      this.writeReceipt(
+        database,
+        "resume_round",
+        input.requestId,
+        hash,
+        detail,
+        now
+      );
+      return { detail, replay: false };
+    });
+
+    if (
+      initial.detail.generation.status === "pending" ||
+      initial.detail.generation.status === "failed"
+    ) {
+      await this.driveRound(roundId);
+    }
+    const final = this.readRound(roundId);
+    this.database.transaction((database) =>
+      this.updateReceiptResult(
+        database,
+        "resume_round",
+        input.requestId,
+        final
+      )
+    );
+    return final;
+  }
+
+  finish(roundId: string, input: RoundControlRequest): RoundDetail {
+    assertNonEmpty(roundId, "roundId");
+    assertRequestId(input.requestId);
+    const hash = hashRequest({ roundId });
+
+    return this.database.transaction((database) => {
+      const receipt = this.readReceipt(
+        database,
+        "finish_round",
+        input.requestId
+      );
+      if (receipt) {
+        this.assertReceiptMatches(receipt, hash);
+        return JSON.parse(receipt.result_json) as RoundDetail;
+      }
+
+      const round = this.requireRound(database, roundId);
+      const now = readClock(this.now);
+      if (round.status !== "ended") {
+        const pausedFor =
+          round.paused_at === null ? 0 : Math.max(0, now - round.paused_at);
+        database
+          .prepare(`
+            UPDATE round_prompts
+            SET
+              status = CASE WHEN status = 'awaiting' THEN 'unanswered' ELSE status END,
+              prompt_paused_at = NULL
+            WHERE id = ? AND round_id = ? AND owner_id = ?
+          `)
+          .run(
+            round.current_prompt_id,
+            roundId,
+            this.ownerId
+          );
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'cancelled', token = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+              AND status IN ('pending', 'in_flight', 'failed')
+          `)
+          .run(now, roundId, this.ownerId);
+        database
+          .prepare(`
+            UPDATE interview_rounds
+            SET
+              status = 'ended',
+              paused_from_status = NULL,
+              current_prompt_id = NULL,
+              ended_at = ?,
+              paused_at = NULL,
+              paused_total_ms = paused_total_ms + ?,
+              state_version = state_version + 1,
+              updated_at = ?
+            WHERE id = ? AND owner_id = ?
+          `)
+          .run(pausedFor, now, now, roundId, this.ownerId);
+      }
+
+      const detail = this.readDetail(database, roundId);
+      this.writeReceipt(
+        database,
+        "finish_round",
+        input.requestId,
+        hash,
+        detail,
+        now
+      );
+      return detail;
+    });
+  }
+
+  async advance(roundId: string): Promise<RoundDetail> {
+    assertNonEmpty(roundId, "roundId");
+    const initial = this.readRound(roundId);
+    if (initial.status !== "paused" && initial.status !== "ended") {
+      await this.driveRound(roundId);
+    }
+    return this.readRound(roundId);
+  }
+
+  async recoverPendingActions(): Promise<void> {
+    const roundIds = this.database.transaction((database) => {
+      const now = readClock(this.now);
+      database
+        .prepare(`
+          UPDATE round_generation_jobs
+          SET status = 'pending', token = NULL, updated_at = ?
+          WHERE owner_id = ? AND status IN ('in_flight', 'failed')
+        `)
+        .run(now, this.ownerId);
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET status = 'needs_retry', updated_at = ?
+          WHERE owner_id = ? AND status = 'generating'
+            AND id IN (
+              SELECT round_id
+              FROM round_generation_jobs
+              WHERE owner_id = ? AND status = 'pending'
+            )
+        `)
+        .run(now, this.ownerId, this.ownerId);
+
+      const rows = database
+        .prepare(`
+          SELECT round_id
+          FROM round_generation_jobs
+          WHERE owner_id = ? AND status = 'pending'
+          ORDER BY updated_at ASC, round_id ASC
+        `)
+        .all(this.ownerId) as Array<{ round_id: string }>;
+      return rows.map((row) => row.round_id);
+    });
+
+    for (const roundId of roundIds) {
+      await this.driveRound(roundId);
+    }
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.activeGenerations.size > 0) {
+      await Promise.allSettled([...this.activeGenerations.values()]);
+    }
+  }
+
+  private driveRound(roundId: string): Promise<void> {
+    const existing = this.activeGenerations.get(roundId);
+    if (existing) {
+      return existing;
+    }
+
+    const operation = this.drainPending(roundId).finally(() => {
+      this.activeGenerations.delete(roundId);
+    });
+    this.activeGenerations.set(roundId, operation);
+    return operation;
+  }
+
+  private async drainPending(roundId: string): Promise<void> {
+    while (true) {
+      const claim = this.claimPendingJob(roundId);
+      if (!claim) {
+        return;
+      }
+
+      let raw: string;
+      try {
+        raw = await this.callModel(claim.job, claim.round);
+      } catch {
+        this.recordGenerationFailure(roundId, claim.token);
+        return;
+      }
+
+      let shouldContinue: boolean;
+      try {
+        shouldContinue =
+          claim.job.stage === "plan"
+            ? this.commitPlan(roundId, claim.token, raw)
+            : this.commitQuestion(roundId, claim.token, raw);
+      } catch {
+        this.recordGenerationFailure(roundId, claim.token);
+        return;
+      }
+      if (!shouldContinue) {
+        return;
+      }
+    }
+  }
+
+  private claimPendingJob(
+    roundId: string
+  ): { job: JobRow; round: RoundRow; token: string } | undefined {
+    return this.database.transaction((database) => {
+      const round = this.readRoundRow(database, roundId);
+      const job = this.readJob(database, roundId);
+      if (
+        !round ||
+        !job ||
+        round.status === "ended" ||
+        round.status === "paused" ||
+        (job.status !== "pending" && job.status !== "failed")
+      ) {
+        return undefined;
+      }
+
+      const token = `attempt_${this.newId()}`;
+      const now = readClock(this.now);
+      const result = database
+        .prepare(`
+          UPDATE round_generation_jobs
+          SET
+            status = 'in_flight',
+            token = ?,
+            attempt = attempt + 1,
+            last_error = NULL,
+            updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+            AND status IN ('pending', 'failed')
+        `)
+        .run(token, now, roundId, this.ownerId);
+      if (Number(result.changes) !== 1) {
+        return undefined;
+      }
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET
+            status = 'generating',
+            paused_from_status = NULL,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
+
+      return {
+        round: {
+          ...round,
+          status: "generating"
+        },
+        job: {
+          ...job,
+          status: "in_flight",
+          token,
+          attempt: job.attempt + 1
+        },
+        token
+      };
+    });
+  }
+
+  private async callModel(job: JobRow, round: RoundRow): Promise<string> {
+    const messages = this.buildModelMessages(job, round);
+    const request: ModelCompletionRequest = {
+      route: {
+        connectionId: round.route_connection_id,
+        model: round.route_model
+      },
+      conversationId: round.conversation_id,
+      requestId: job.request_id,
+      purpose: job.stage,
+      messages
+    };
+    const controller = new AbortController();
+    return this.modelGateway.complete(request, controller.signal);
+  }
+
+  private buildModelMessages(
+    job: JobRow,
+    round: RoundRow
+  ): ModelMessage[] {
+    const detail = this.database.transaction((database) =>
+      this.mapDetail(
+        database,
+        this.requireRound(database, round.id),
+        readClock(this.now)
+      )
+    );
+
+    if (job.stage === "plan") {
+      const interview = this.database.transaction((database) =>
+        database
+          .prepare(`
+            SELECT role, company, jd, compensation
+            FROM interviews
+            WHERE id = ? AND owner_id = ?
+          `)
+          .get(round.interview_id, this.ownerId)
+      ) as {
+        role: string;
+        company: string | null;
+        jd: string | null;
+        compensation: string | null;
+      };
+      const history =
+        round.ignore_history === 1
+          ? []
+          : this.database.transaction((database) =>
+              database
+                .prepare(`
+                  SELECT
+                    prompt.text AS prompt_text,
+                    answer.text AS answer_text
+                  FROM round_prompts AS prompt
+                  JOIN round_answers AS answer
+                    ON answer.prompt_id = prompt.id
+                   AND answer.owner_id = prompt.owner_id
+                  JOIN interview_rounds AS previous
+                    ON previous.id = prompt.round_id
+                   AND previous.owner_id = prompt.owner_id
+                  WHERE previous.interview_id = ?
+                    AND previous.id <> ?
+                    AND previous.owner_id = ?
+                  ORDER BY previous.formal_number DESC, prompt.ordinal ASC
+                  LIMIT 40
+                `)
+                .all(
+                  round.interview_id,
+                  round.id,
+                  this.ownerId
+                )
+            );
+
+      return [
+        {
+          role: "system",
+          content:
+            "Plan a Chinese mock interview. Return only JSON: " +
+            '{"version":1,"topics":[{"id":string,"title":string,"objective":string}]}. ' +
+            "Use between one and six non-overlapping topics. Do not generate full questions."
+        },
+        {
+          role: "user",
+          content: JSON.stringify({
+            task: "interview_plan",
+            role: interview.role,
+            company: interview.company,
+            jd: interview.jd,
+            compensation: interview.compensation,
+            resumeVersion: detail.resumeVersion.versionNumber,
+            resume: detail.resumeVersion.markdown,
+            introAnswer: detail.answers.find(
+              (answer) => answer.topicId === null
+            )?.text,
+            history
+          })
+        }
+      ];
+    }
+
+    return [
+      {
+        role: "system",
+        content:
+          "Ask at most one Chinese interview prompt. Return only JSON. " +
+          'To ask use {"version":1,"action":"ask","topicId":string,' +
+          '"kind":"question"|"follow_up","followUpNumber":0..3,"text":string}. ' +
+          'If the current topic is finished use {"version":1,"action":"complete"}. ' +
+          "Use kind question with followUpNumber 0 only for a topic's first prompt. " +
+          "Use follow_up with increasing numbers 1 through 3."
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          task: "interview_question",
+          currentTopicId: job.topic_id,
+          resume: detail.resumeVersion.markdown,
+          plan: detail.plan?.topics.map((topic) => ({
+            id: topic.id,
+            title: topic.title,
+            objective: topic.objective
+          })),
+          prompts: detail.prompts,
+          answers: detail.answers
+        })
+      }
+    ];
+  }
+
+  private commitPlan(
+    roundId: string,
+    token: string,
+    raw: string
+  ): boolean {
+    const plan = parsePlan(raw);
+    return this.database.transaction((database) => {
+      const now = readClock(this.now);
+      const round = this.requireRound(database, roundId);
+      const job = this.readJob(database, roundId);
+      if (
+        !job ||
+        job.status !== "in_flight" ||
+        job.token !== token
+      ) {
+        return false;
+      }
+      if (round.status === "ended") {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'cancelled', token = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        return false;
+      }
+      if (round.status === "paused") {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'pending', token = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        return false;
+      }
+      if (this.readTopics(database, roundId).length > 0) {
+        throw new ModelOutputError("Round already has a plan");
+      }
+
+      const insertTopic = database.prepare(`
+        INSERT INTO round_topics (
+          id,
+          owner_id,
+          round_id,
+          ordinal,
+          title,
+          objective,
+          created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      plan.topics.forEach((topic, index) => {
+        insertTopic.run(
+          topic.id,
+          this.ownerId,
+          roundId,
+          index + 1,
+          topic.title,
+          topic.objective,
+          now
+        );
+      });
+
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET
+            plan_generated_at = ?,
+            status = 'generating',
+            paused_from_status = NULL,
+            state_version = state_version + 1,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(now, now, roundId, this.ownerId);
+      database
+        .prepare(`
+          UPDATE round_generation_jobs
+          SET
+            stage = 'question',
+            status = 'pending',
+            topic_id = ?,
+            after_prompt_id = NULL,
+            request_id = ?,
+            token = NULL,
+            attempt = 0,
+            last_error = NULL,
+            updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+        `)
+        .run(
+          plan.topics[0]!.id,
+          `generation_${this.newId()}`,
+          now,
+          roundId,
+          this.ownerId
+        );
+      return true;
+    });
+  }
+
+  private commitQuestion(
+    roundId: string,
+    token: string,
+    raw: string
+  ): boolean {
+    const output = parseQuestion(raw);
+    return this.database.transaction((database) => {
+      const now = readClock(this.now);
+      const round = this.requireRound(database, roundId);
+      const job = this.readJob(database, roundId);
+      if (
+        !job ||
+        job.status !== "in_flight" ||
+        job.token !== token ||
+        job.topic_id === null
+      ) {
+        return false;
+      }
+      if (round.status === "ended") {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'cancelled', token = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        return false;
+      }
+      if (round.status === "paused") {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'pending', token = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        return false;
+      }
+
+      if (output.action === "complete") {
+        const topics = this.readTopics(database, roundId);
+        const currentIndex = topics.findIndex(
+          (topic) => topic.id === job.topic_id
+        );
+        const nextTopic =
+          currentIndex >= 0 ? topics[currentIndex + 1] : undefined;
+        if (nextTopic) {
+          database
+            .prepare(`
+              UPDATE round_generation_jobs
+              SET
+                status = 'pending',
+                topic_id = ?,
+                after_prompt_id = NULL,
+                request_id = ?,
+                token = NULL,
+                attempt = 0,
+                last_error = NULL,
+                updated_at = ?
+              WHERE round_id = ? AND owner_id = ?
+            `)
+            .run(
+              nextTopic.id,
+              `generation_${this.newId()}`,
+              now,
+              roundId,
+              this.ownerId
+            );
+          return true;
+        }
+
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'idle', token = NULL, last_error = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        database
+          .prepare(`
+            UPDATE interview_rounds
+            SET
+              status = 'ended',
+              paused_from_status = NULL,
+              current_prompt_id = NULL,
+              ended_at = ?,
+              paused_at = NULL,
+              state_version = state_version + 1,
+              updated_at = ?
+            WHERE id = ? AND owner_id = ?
+          `)
+          .run(now, now, roundId, this.ownerId);
+        return false;
+      }
+
+      if (output.topicId !== job.topic_id) {
+        throw new ModelOutputError("Question referenced another topic");
+      }
+      const topicPrompts = this.readPrompts(database, roundId).filter(
+        (prompt) => prompt.topic_id === job.topic_id
+      );
+      const nonSkipped = topicPrompts.filter(
+        (prompt) => prompt.status !== "skipped"
+      );
+      const expectedKind = nonSkipped.length === 0 ? "question" : "follow_up";
+      if (output.kind !== expectedKind) {
+        throw new ModelOutputError("Question kind does not match topic state");
+      }
+      const previousFollowUps = topicPrompts.filter(
+        (prompt) => prompt.kind === "follow_up"
+      ).length;
+      if (
+        output.kind === "follow_up" &&
+        output.followUpNumber !== previousFollowUps + 1
+      ) {
+        throw new ModelOutputError("Follow-up number is out of sequence");
+      }
+
+      const ordinalRow = database
+        .prepare(`
+          SELECT COALESCE(MAX(ordinal), 0) AS value
+          FROM round_prompts
+          WHERE round_id = ? AND owner_id = ?
+        `)
+        .get(roundId, this.ownerId) as { value: number };
+      const promptId = `prompt_${this.newId()}`;
+      database
+        .prepare(`
+          INSERT INTO round_prompts (
+            id,
+            owner_id,
+            round_id,
+            topic_id,
+            ordinal,
+            kind,
+            source,
+            text,
+            status,
+            shown_at,
+            submitted_at,
+            prompt_paused_at,
+            prompt_paused_total_ms,
+            elapsed_ms,
+            created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, 'model', ?, 'awaiting', ?, NULL, NULL, 0, NULL, ?)
+        `)
+        .run(
+          promptId,
+          this.ownerId,
+          roundId,
+          job.topic_id,
+          ordinalRow.value + 1,
+          output.kind,
+          output.text,
+          now,
+          now
+        );
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET
+            status = 'awaiting_answer',
+            paused_from_status = NULL,
+            current_prompt_id = ?,
+            state_version = state_version + 1,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(promptId, now, roundId, this.ownerId);
+      database
+        .prepare(`
+          UPDATE round_generation_jobs
+          SET status = 'idle', token = NULL, last_error = NULL, updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
+      return false;
+    });
+  }
+
+  private recordGenerationFailure(roundId: string, token: string): void {
+    this.database.transaction((database) => {
+      const now = readClock(this.now);
+      const job = this.readJob(database, roundId);
+      if (
+        !job ||
+        job.status !== "in_flight" ||
+        job.token !== token
+      ) {
+        return;
+      }
+      database
+        .prepare(`
+          UPDATE round_generation_jobs
+          SET
+            status = 'failed',
+            token = NULL,
+            last_error = 'MODEL_GENERATION_FAILED',
+            updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET
+            status = CASE
+              WHEN status = 'paused' THEN 'paused'
+              WHEN status = 'ended' THEN 'ended'
+              ELSE 'needs_retry'
+            END,
+            state_version = state_version + 1,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
+    });
+  }
+}
+
+export function createRoundStore(
+  database: LocalDatabase,
+  options: RoundStoreOptions
+): RoundStore {
+  return new RoundStore(
+    database,
+    options.ownerId,
+    options.modelGateway ?? new UnconfiguredModelGateway(),
+    {
+      now: options.now,
+      newId: options.newId
+    }
+  );
+}

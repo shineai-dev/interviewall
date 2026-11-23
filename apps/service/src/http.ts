@@ -7,16 +7,30 @@ import {
   PROTOCOL_VERSION,
   type ApiErrorResponse,
   type ArchiveResumeRequest,
+  type AnswerRequest,
   type CreateResumeRequest,
+  type CreateInterviewRequest,
   type HealthResponse,
+  type InterviewListResponse,
   type ResumeListResponse,
+  type RoundControlRequest,
+  type SkipRequest,
+  type StartRoundRequest,
   type SaveResumeVersionInput
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
 import {
+  InterviewServiceError,
+  type InterviewStore
+} from "./interviews.js";
+import {
   ResumeServiceError,
   type ResumeStore
 } from "./resumes.js";
+import {
+  RoundServiceError,
+  type RoundStore
+} from "./rounds.js";
 
 export const MAX_REQUEST_BYTES = 64 * 1024;
 
@@ -53,6 +67,8 @@ export interface ApiHandlerContext {
   workspaceId: string;
   database: LocalDatabase;
   resumes: ResumeStore;
+  interviews: InterviewStore;
+  rounds: RoundStore;
 }
 
 export type ApiHandler = (
@@ -250,11 +266,61 @@ function decodePathSegment(segment: string): string {
   }
 }
 
-function withResumeErrors<T>(operation: () => T): T {
+function withServiceErrors<T>(operation: () => T): T {
   try {
     return operation();
   } catch (error) {
     if (error instanceof ResumeServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    if (error instanceof InterviewServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    if (error instanceof RoundServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    throw error;
+  }
+}
+
+async function withServiceErrorsAsync<T>(
+  operation: () => Promise<T>
+): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof ResumeServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    if (error instanceof InterviewServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    if (error instanceof RoundServiceError) {
       throw new ApiRequestError(
         error.status,
         error.code,
@@ -297,7 +363,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
 
     if (requestUrl.pathname === "/api/resumes") {
       if ((request.method ?? "GET").toUpperCase() === "GET") {
-        const payload: ResumeListResponse = withResumeErrors(() =>
+        const payload: ResumeListResponse = withServiceErrors(() =>
           context.resumes.listResumes()
         );
         sendJson(response, 200, payload);
@@ -306,7 +372,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
 
       assertMethod(request, "POST");
       const requestBody = readJsonObject(body) as unknown as CreateResumeRequest;
-      const resume = withResumeErrors(() =>
+      const resume = withServiceErrors(() =>
         context.resumes.createResume(requestBody)
       );
       sendJson(response, 201, resume);
@@ -325,7 +391,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
       if (versionCollection && versionId === undefined) {
         assertMethod(request, "POST");
         const requestBody = readJsonObject(body);
-        const version = withResumeErrors(() =>
+        const version = withServiceErrors(() =>
           context.resumes.saveResumeVersion({
             resumeId,
             baseVersionId: requestBody.baseVersionId as string,
@@ -339,7 +405,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
 
       if (versionCollection && versionId !== undefined) {
         assertMethod(request, "GET");
-        const version = withResumeErrors(() =>
+        const version = withServiceErrors(() =>
           context.resumes.readVersion(resumeId, versionId)
         );
         sendJson(response, 200, version);
@@ -349,7 +415,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
       if (archive) {
         assertMethod(request, "POST");
         const requestBody = readJsonObject(body) as unknown as ArchiveResumeRequest;
-        const resume = withResumeErrors(() =>
+        const resume = withServiceErrors(() =>
           context.resumes.archiveResume({
             resumeId,
             requestId: requestBody.requestId
@@ -360,8 +426,147 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
       }
 
       assertMethod(request, "GET");
-      const resume = withResumeErrors(() => context.resumes.readResume(resumeId));
+      const resume = withServiceErrors(() =>
+        context.resumes.readResume(resumeId)
+      );
       sendJson(response, 200, resume);
+      return true;
+    }
+
+    if (requestUrl.pathname === "/api/interviews") {
+      if ((request.method ?? "GET").toUpperCase() === "GET") {
+        const payload: InterviewListResponse = withServiceErrors(() =>
+          context.interviews.listInterviews()
+        );
+        sendJson(response, 200, payload);
+        return true;
+      }
+
+      assertMethod(request, "POST");
+      const requestBody = readJsonObject(
+        body
+      ) as unknown as CreateInterviewRequest;
+      const interview = withServiceErrors(() =>
+        context.interviews.createInterview(requestBody)
+      );
+      sendJson(response, 201, interview);
+      return true;
+    }
+
+    const interviewMatch = requestUrl.pathname.match(
+      /^\/api\/interviews\/([^/]+)(?:\/(rounds))?$/
+    );
+    if (interviewMatch) {
+      const interviewId = decodePathSegment(interviewMatch[1]!);
+      const startRound = interviewMatch[2] === "rounds";
+
+      if (startRound) {
+        assertMethod(request, "POST");
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as StartRoundRequest;
+        const round = withServiceErrors(() =>
+          context.rounds.startRound(interviewId, requestBody)
+        );
+        sendJson(response, 201, round);
+        return true;
+      }
+
+      assertMethod(request, "GET");
+      const interview = withServiceErrors(() =>
+        context.interviews.readInterview(interviewId)
+      );
+      sendJson(response, 200, interview);
+      return true;
+    }
+
+    const roundMatch = requestUrl.pathname.match(
+      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish))?$/
+    );
+    if (roundMatch) {
+      const roundId = decodePathSegment(roundMatch[1]!);
+      const promptCollection = roundMatch[2] === "prompts";
+      const promptId = roundMatch[3]
+        ? decodePathSegment(roundMatch[3])
+        : undefined;
+      const promptAction = roundMatch[4];
+      const controlAction = roundMatch[5];
+
+      if (promptCollection && promptId !== undefined && promptAction) {
+        assertMethod(request, "POST");
+        if (promptAction === "show") {
+          const detail = withServiceErrors(() =>
+            context.rounds.showPrompt({ roundId, promptId })
+          );
+          sendJson(response, 200, detail);
+          return true;
+        }
+        if (promptAction === "answer") {
+          const requestBody = readJsonObject(body);
+          const detail = await withServiceErrorsAsync(() =>
+            context.rounds.answer(
+              roundId,
+              promptId,
+              requestBody as unknown as AnswerRequest
+            )
+          );
+          sendJson(response, 200, detail);
+          return true;
+        }
+        if (promptAction === "skip") {
+          const requestBody = readJsonObject(body);
+          const detail = await withServiceErrorsAsync(() =>
+            context.rounds.skip(
+              roundId,
+              promptId,
+              requestBody as unknown as SkipRequest
+            )
+          );
+          sendJson(response, 200, detail);
+          return true;
+        }
+      }
+
+      if (controlAction) {
+        assertMethod(request, "POST");
+        if (controlAction === "/advance") {
+          const detail = await withServiceErrorsAsync(() =>
+            context.rounds.advance(roundId)
+          );
+          sendJson(response, 200, detail);
+          return true;
+        }
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as RoundControlRequest;
+        if (controlAction === "/pause") {
+          const detail = withServiceErrors(() =>
+            context.rounds.pause(roundId, requestBody)
+          );
+          sendJson(response, 200, detail);
+          return true;
+        }
+        if (controlAction === "/resume") {
+          const detail = await withServiceErrorsAsync(() =>
+            context.rounds.resume(roundId, requestBody)
+          );
+          sendJson(response, 200, detail);
+          return true;
+        }
+        if (controlAction === "/finish") {
+          const detail = withServiceErrors(() =>
+            context.rounds.finish(roundId, requestBody)
+          );
+          sendJson(response, 200, detail);
+          return true;
+        }
+      }
+
+      assertMethod(request, "GET");
+      const detail = withServiceErrors(() =>
+        context.rounds.readRound(roundId)
+      );
+      sendJson(response, 200, detail);
       return true;
     }
 

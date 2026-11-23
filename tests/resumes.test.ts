@@ -327,11 +327,15 @@ describe("resume versions", () => {
       .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
       .all() as Array<{ version: number; name: string }>;
     expect(migrationVersions.map((migration) => migration.version)).toEqual([
-      1, 2, 3
+      1, 2, 3, 4
     ]);
     expect(migrationVersions[2]).toMatchObject({
       version: 3,
       name: "resume_library"
+    });
+    expect(migrationVersions[3]).toMatchObject({
+      version: 4,
+      name: "interviews_and_rounds"
     });
 
     expect(() =>

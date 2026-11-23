@@ -181,6 +181,251 @@ const migrations: Migration[] = [
           ON resume_versions(resume_id, version_number DESC);
       `);
     }
+  },
+  {
+    version: 4,
+    name: "interviews_and_rounds",
+    apply(database) {
+      database.exec(`
+        CREATE UNIQUE INDEX resume_versions_id_owner_idx
+          ON resume_versions(id, owner_id);
+
+        CREATE TABLE interviews (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          resume_id TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (length(trim(role)) > 0),
+          company TEXT,
+          jd TEXT,
+          compensation TEXT,
+          initial_version_id TEXT NOT NULL,
+          default_version_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE (id, owner_id),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (resume_id, owner_id)
+            REFERENCES resumes(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (initial_version_id, resume_id, owner_id)
+            REFERENCES resume_versions(id, resume_id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (default_version_id, resume_id, owner_id)
+            REFERENCES resume_versions(id, resume_id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE TABLE interview_rounds (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          interview_id TEXT NOT NULL,
+          round_type TEXT NOT NULL CHECK (round_type = 'formal'),
+          formal_number INTEGER NOT NULL CHECK (formal_number > 0),
+          parent_round_id TEXT,
+          snapshot_version_id TEXT NOT NULL,
+          history_base_version_id TEXT NOT NULL,
+          previous_formal_round_id TEXT,
+          route_connection_id TEXT NOT NULL CHECK (length(route_connection_id) > 0),
+          route_model TEXT NOT NULL CHECK (length(route_model) > 0),
+          conversation_id TEXT NOT NULL UNIQUE CHECK (length(conversation_id) > 0),
+          ignore_history INTEGER NOT NULL CHECK (ignore_history IN (0, 1)),
+          status TEXT NOT NULL CHECK (
+            status IN (
+              'awaiting_intro',
+              'awaiting_answer',
+              'paused',
+              'generating',
+              'needs_retry',
+              'ended'
+            )
+          ),
+          paused_from_status TEXT CHECK (
+            paused_from_status IS NULL OR paused_from_status IN (
+              'awaiting_intro',
+              'awaiting_answer',
+              'generating',
+              'needs_retry'
+            )
+          ),
+          current_prompt_id TEXT,
+          plan_generated_at INTEGER,
+          started_at INTEGER NOT NULL,
+          ended_at INTEGER,
+          paused_at INTEGER,
+          paused_total_ms INTEGER NOT NULL DEFAULT 0 CHECK (paused_total_ms >= 0),
+          state_version INTEGER NOT NULL DEFAULT 0 CHECK (state_version >= 0),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE (id, owner_id),
+          UNIQUE (interview_id, formal_number),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (interview_id, owner_id)
+            REFERENCES interviews(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (snapshot_version_id, owner_id)
+            REFERENCES resume_versions(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (history_base_version_id, owner_id)
+            REFERENCES resume_versions(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (previous_formal_round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (parent_round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE TABLE round_topics (
+          id TEXT NOT NULL CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          round_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+          title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+          objective TEXT NOT NULL CHECK (length(trim(objective)) > 0),
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (id, round_id),
+          UNIQUE (round_id, ordinal),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE TABLE round_prompts (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          round_id TEXT NOT NULL,
+          topic_id TEXT,
+          ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+          kind TEXT NOT NULL CHECK (kind IN ('intro', 'question', 'follow_up')),
+          source TEXT NOT NULL CHECK (source IN ('fixed', 'model')),
+          text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+          status TEXT NOT NULL CHECK (
+            status IN ('awaiting', 'answered', 'skipped', 'unanswered')
+          ),
+          shown_at INTEGER,
+          submitted_at INTEGER,
+          prompt_paused_at INTEGER,
+          prompt_paused_total_ms INTEGER NOT NULL DEFAULT 0
+            CHECK (prompt_paused_total_ms >= 0),
+          elapsed_ms INTEGER,
+          created_at INTEGER NOT NULL,
+          UNIQUE (round_id, ordinal),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (topic_id, round_id)
+            REFERENCES round_topics(id, round_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE UNIQUE INDEX round_prompts_id_round_idx
+          ON round_prompts(id, round_id);
+
+        CREATE TABLE round_answers (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          round_id TEXT NOT NULL,
+          prompt_id TEXT NOT NULL UNIQUE,
+          topic_id TEXT,
+          text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+          input_mode TEXT NOT NULL CHECK (input_mode = 'text'),
+          shown_at INTEGER NOT NULL,
+          submitted_at INTEGER NOT NULL,
+          elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0),
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (prompt_id, round_id)
+            REFERENCES round_prompts(id, round_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (topic_id, round_id)
+            REFERENCES round_topics(id, round_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE TRIGGER round_answers_append_only_update
+        BEFORE UPDATE ON round_answers
+        BEGIN
+          SELECT RAISE(ABORT, 'round answers are append-only');
+        END;
+
+        CREATE TRIGGER round_answers_append_only_delete
+        BEFORE DELETE ON round_answers
+        BEGIN
+          SELECT RAISE(ABORT, 'round answers are append-only');
+        END;
+
+        CREATE TABLE round_generation_jobs (
+          round_id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL,
+          stage TEXT NOT NULL CHECK (stage IN ('plan', 'question')),
+          status TEXT NOT NULL CHECK (
+            status IN ('pending', 'in_flight', 'failed', 'cancelled', 'idle')
+          ),
+          topic_id TEXT,
+          after_prompt_id TEXT,
+          request_id TEXT NOT NULL CHECK (length(request_id) > 0),
+          token TEXT,
+          attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+          last_error TEXT,
+          updated_at INTEGER NOT NULL,
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE UNIQUE INDEX interviews_owner_created_idx
+          ON interviews(owner_id, created_at DESC, id);
+
+        CREATE UNIQUE INDEX interview_rounds_formal_number_idx
+          ON interview_rounds(interview_id, formal_number);
+
+        CREATE INDEX interview_rounds_interview_created_idx
+          ON interview_rounds(interview_id, created_at DESC, id);
+
+        CREATE INDEX round_topics_round_ordinal_idx
+          ON round_topics(round_id, ordinal);
+
+        CREATE INDEX round_prompts_round_ordinal_idx
+          ON round_prompts(round_id, ordinal);
+
+        CREATE INDEX round_generation_jobs_status_idx
+          ON round_generation_jobs(owner_id, status, updated_at);
+      `);
+    }
   }
 ];
 
