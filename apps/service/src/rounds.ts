@@ -245,7 +245,7 @@ function normalizeRoute(route: Route): Route {
   };
 }
 
-function normalizeQuestionIds(value: unknown): string[] {
+export function normalizeQuestionIds(value: unknown): string[] {
   if (!Array.isArray(value)) {
     throw new RoundServiceError(
       400,

@@ -910,6 +910,20 @@ describe("retests and bounded planning context", () => {
       "ready"
     );
     expect(parentState.report?.questions[1].status).toBe("skipped");
+    const invalidRetest = await callJson<Record<string, unknown>>(
+      workspace,
+      "POST",
+      `/api/rounds/${parentRound.id}/retest`,
+      {
+        questionIds: "topic_2",
+        requestId: nextRequestId("invalid-retest"),
+        route: {
+          connectionId: "retest-route",
+          model: "retest-model"
+        }
+      }
+    );
+    expect(invalidRetest.status).toBe(400);
 
     const savedResume = await callJson<ResumeDetail>(
       workspace,

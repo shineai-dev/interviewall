@@ -27,7 +27,10 @@ import {
   buildInterviewReportMessages,
   type InterviewReportContext
 } from "./interviewer.js";
-import { type RoundStore } from "./rounds.js";
+import {
+  normalizeQuestionIds,
+  type RoundStore
+} from "./rounds.js";
 import { readClock, type Clock } from "./timing.js";
 
 const REPORT_LEASE_MS = 120_000;
@@ -768,6 +771,7 @@ export class ReportStore {
   }
 
   async startRetest(input: StartRetestRequest): Promise<RoundDetail> {
+    const questionIds = normalizeQuestionIds(input.questionIds);
     const parent = this.rounds.readRound(input.parentRoundId);
     if (parent.status !== "ended") {
       throw new ReportServiceError(
@@ -788,7 +792,7 @@ export class ReportStore {
     const available = new Set(
       state.report.questions.map((question) => question.topicId)
     );
-    for (const questionId of input.questionIds) {
+    for (const questionId of questionIds) {
       if (!available.has(questionId)) {
         throw new ReportServiceError(
           400,
@@ -798,7 +802,10 @@ export class ReportStore {
       }
     }
 
-    const child = this.rounds.createRetest(input);
+    const child = this.rounds.createRetest({
+      ...input,
+      questionIds
+    });
     return this.rounds.advance(child.id);
   }
 
