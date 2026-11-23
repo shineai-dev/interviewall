@@ -1,0 +1,271 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { extname, resolve, sep } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+
+import {
+  APP_ID,
+  PROTOCOL_VERSION,
+  type ApiErrorResponse,
+  type HealthResponse
+} from "../../../packages/contracts/src/index.js";
+import type { LocalDatabase } from "./db.js";
+
+export const MAX_REQUEST_BYTES = 64 * 1024;
+
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+const CONTENT_TYPES: Record<string, string> = {
+  ".css": "text/css; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".ico": "image/x-icon",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".webp": "image/webp",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2"
+};
+
+export class ApiRequestError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string
+  ) {
+    super(message);
+    this.name = "ApiRequestError";
+  }
+}
+
+export interface ApiHandlerContext {
+  workspaceId: string;
+  database: LocalDatabase;
+}
+
+export type ApiHandler = (
+  request: IncomingMessage,
+  response: ServerResponse,
+  body: Buffer
+) => Promise<boolean>;
+
+function requestHost(request: IncomingMessage): URL {
+  const host = request.headers.host;
+  if (!host || host.includes("@")) {
+    throw new ApiRequestError(403, "HOST_NOT_ALLOWED", "Local Host header required");
+  }
+
+  try {
+    return new URL(`http://${host}`);
+  } catch {
+    throw new ApiRequestError(403, "HOST_NOT_ALLOWED", "Local Host header required");
+  }
+}
+
+function isAllowedLocalHost(host: URL, port: number): boolean {
+  return (
+    host.protocol === "http:" &&
+    host.port === String(port) &&
+    LOOPBACK_HOSTS.has(host.hostname)
+  );
+}
+
+export function assertLocalRequest(
+  request: IncomingMessage,
+  localPort: number
+): void {
+  const host = requestHost(request);
+  if (!isAllowedLocalHost(host, localPort)) {
+    throw new ApiRequestError(
+      403,
+      "HOST_NOT_ALLOWED",
+      "Requests must target the InterviewAll loopback service"
+    );
+  }
+
+  const method = request.method?.toUpperCase() ?? "GET";
+  if (!WRITE_METHODS.has(method)) {
+    return;
+  }
+
+  const origin = request.headers.origin;
+  if (origin === undefined) {
+    return;
+  }
+
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    throw new ApiRequestError(403, "ORIGIN_NOT_ALLOWED", "Browser origin is not allowed");
+  }
+
+  if (
+    parsedOrigin.protocol !== "http:" ||
+    parsedOrigin.host !== host.host ||
+    !LOOPBACK_HOSTS.has(parsedOrigin.hostname)
+  ) {
+    throw new ApiRequestError(403, "ORIGIN_NOT_ALLOWED", "Browser origin is not allowed");
+  }
+}
+
+export async function readRequestBody(request: IncomingMessage): Promise<Buffer> {
+  const declaredLength = Number(request.headers["content-length"]);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES) {
+    request.resume();
+    throw new ApiRequestError(
+      413,
+      "REQUEST_TOO_LARGE",
+      `Request body must not exceed ${MAX_REQUEST_BYTES} bytes`
+    );
+  }
+
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+
+    request.on("data", (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes <= MAX_REQUEST_BYTES) {
+        chunks.push(chunk);
+      }
+    });
+    request.on("end", () => {
+      if (totalBytes > MAX_REQUEST_BYTES) {
+        rejectBody(
+          new ApiRequestError(
+            413,
+            "REQUEST_TOO_LARGE",
+            `Request body must not exceed ${MAX_REQUEST_BYTES} bytes`
+          )
+        );
+        return;
+      }
+
+      resolveBody(Buffer.concat(chunks));
+    });
+    request.on("error", rejectBody);
+  });
+}
+
+export function sendJson(
+  response: ServerResponse,
+  status: number,
+  payload: unknown
+): void {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  response.writeHead(status, {
+    "Cache-Control": "no-store",
+    "Content-Length": String(body.length),
+    "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff"
+  });
+  response.end(body);
+}
+
+export function sendApiError(
+  response: ServerResponse,
+  status: number,
+  code: string,
+  message: string
+): void {
+  const payload: ApiErrorResponse = {
+    error: { code, message }
+  };
+  sendJson(response, status, payload);
+}
+
+export function createApiHandler(context: ApiHandlerContext): ApiHandler {
+  return async (request, response) => {
+    const requestUrl = new URL(
+      request.url ?? "/",
+      `http://${request.headers.host ?? "127.0.0.1"}`
+    );
+
+    if (!requestUrl.pathname.startsWith("/api/")) {
+      return false;
+    }
+
+    if (requestUrl.pathname === "/api/health") {
+      if ((request.method ?? "GET").toUpperCase() !== "GET") {
+        throw new ApiRequestError(
+          405,
+          "METHOD_NOT_ALLOWED",
+          "Only GET is supported for this endpoint"
+        );
+      }
+
+      const payload: HealthResponse = {
+        app: APP_ID,
+        protocolVersion: PROTOCOL_VERSION,
+        workspaceId: context.workspaceId
+      };
+      sendJson(response, 200, payload);
+      return true;
+    }
+
+    throw new ApiRequestError(404, "NOT_FOUND", "API endpoint not found");
+  };
+}
+
+function resolveStaticPath(staticDir: string, pathname: string): string {
+  const relativePath =
+    pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const filePath = resolve(staticDir, relativePath);
+  const staticRoot = `${resolve(staticDir)}${sep}`;
+
+  if (filePath !== resolve(staticDir, "index.html") && !filePath.startsWith(staticRoot)) {
+    throw new ApiRequestError(404, "NOT_FOUND", "File not found");
+  }
+
+  return filePath;
+}
+
+export async function serveStaticFile(
+  request: IncomingMessage,
+  response: ServerResponse,
+  staticDir: string
+): Promise<boolean> {
+  const method = (request.method ?? "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    throw new ApiRequestError(405, "METHOD_NOT_ALLOWED", "Method not allowed");
+  }
+
+  const requestUrl = new URL(
+    request.url ?? "/",
+    `http://${request.headers.host ?? "127.0.0.1"}`
+  );
+  const filePath = resolveStaticPath(staticDir, decodeURIComponent(requestUrl.pathname));
+
+  try {
+    const fileStats = await stat(filePath);
+    if (!fileStats.isFile()) {
+      return false;
+    }
+
+    const body = await readFile(filePath);
+    response.writeHead(200, {
+      "Cache-Control": filePath.endsWith("index.html")
+        ? "no-cache"
+        : "public, max-age=3600",
+      "Content-Length": String(body.length),
+      "Content-Type":
+        CONTENT_TYPES[extname(filePath).toLowerCase()] ??
+        "application/octet-stream",
+      "X-Content-Type-Options": "nosniff"
+    });
+    response.end(method === "HEAD" ? undefined : body);
+    return true;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" || error.code === "ENOTDIR")
+    ) {
+      return false;
+    }
+    throw error;
+  }
+}

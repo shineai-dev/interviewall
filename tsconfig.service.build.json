@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noEmit": false,
+    "rootDir": ".",
+    "outDir": "dist/service",
+    "noEmitOnError": true,
+    "sourceMap": false
+  },
+  "include": [
+    "apps/service/src/**/*.ts",
+    "packages/contracts/src/**/*.ts"
+  ]
+}

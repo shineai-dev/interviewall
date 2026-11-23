@@ -1,0 +1,139 @@
+import { createServer } from "node:http";
+import { resolve } from "node:path";
+
+import { openLocalDatabase, type LocalDatabase } from "./db.js";
+import {
+  ApiRequestError,
+  assertLocalRequest,
+  createApiHandler,
+  readRequestBody,
+  sendApiError,
+  serveStaticFile
+} from "./http.js";
+import { createWorkspaceIdentity } from "./workspace.js";
+
+export const DEFAULT_PORT = 4185;
+
+export interface StartServerOptions {
+  dataDir: string;
+  port: number;
+}
+
+export interface LocalServer {
+  origin: string;
+  address: {
+    host: "127.0.0.1";
+    port: number;
+  };
+  close(): Promise<void>;
+}
+
+function listenOnLoopback(
+  server: ReturnType<typeof createServer>,
+  port: number
+): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const handleError = (error: Error) => {
+      server.off("listening", handleListening);
+      rejectPort(error);
+    };
+    const handleListening = () => {
+      server.off("error", handleError);
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        rejectPort(new Error("Server did not expose a TCP address"));
+        return;
+      }
+      resolvePort(address.port);
+    };
+
+    server.once("error", handleError);
+    server.once("listening", handleListening);
+    server.listen({ host: "127.0.0.1", port, exclusive: true });
+  });
+}
+
+async function closeServer(
+  server: ReturnType<typeof createServer>,
+  database: LocalDatabase
+): Promise<void> {
+  try {
+    await new Promise<void>((resolveClose, rejectClose) => {
+      server.close((error) => {
+        if (error) {
+          rejectClose(error);
+          return;
+        }
+        resolveClose();
+      });
+      server.closeIdleConnections();
+    });
+  } finally {
+    database.close();
+  }
+}
+
+export async function startServer(options: StartServerOptions): Promise<LocalServer> {
+  const workspace = createWorkspaceIdentity(options.dataDir);
+  const database = await openLocalDatabase({
+    dataDir: options.dataDir,
+    workspace
+  });
+  const staticDir = resolve(process.cwd(), "dist", "web");
+  const apiHandler = createApiHandler({
+    workspaceId: workspace.id,
+    database
+  });
+  let localPort = 0;
+
+  const server = createServer(async (request, response) => {
+    try {
+      assertLocalRequest(request, localPort);
+      const body = await readRequestBody(request);
+
+      const handledByApi = await apiHandler(request, response, body);
+      if (handledByApi) {
+        return;
+      }
+
+      const served = await serveStaticFile(request, response, staticDir);
+      if (!served) {
+        throw new ApiRequestError(404, "NOT_FOUND", "File not found");
+      }
+    } catch (error) {
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+
+      if (error instanceof ApiRequestError) {
+        sendApiError(response, error.status, error.code, error.message);
+        return;
+      }
+
+      sendApiError(response, 500, "INTERNAL_ERROR", "The local service failed");
+    }
+  });
+
+  try {
+    localPort = await listenOnLoopback(server, options.port);
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+
+  const origin = `http://127.0.0.1:${localPort}`;
+  let closePromise: Promise<void> | undefined;
+
+  return {
+    origin,
+    address: {
+      host: "127.0.0.1",
+      port: localPort
+    },
+    close() {
+      closePromise ??= closeServer(server, database);
+      return closePromise;
+    }
+  };
+}
