@@ -114,7 +114,7 @@ export function assertLocalRequest(
 export async function readRequestBody(request: IncomingMessage): Promise<Buffer> {
   const declaredLength = Number(request.headers["content-length"]);
   if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES) {
-    request.resume();
+    request.pause();
     throw new ApiRequestError(
       413,
       "REQUEST_TOO_LARGE",
@@ -125,28 +125,51 @@ export async function readRequestBody(request: IncomingMessage): Promise<Buffer>
   return new Promise((resolveBody, rejectBody) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
+    let settled = false;
+
+    const rejectTooLarge = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      request.pause();
+      rejectBody(
+        new ApiRequestError(
+          413,
+          "REQUEST_TOO_LARGE",
+          `Request body must not exceed ${MAX_REQUEST_BYTES} bytes`
+        )
+      );
+    };
 
     request.on("data", (chunk: Buffer) => {
-      totalBytes += chunk.length;
-      if (totalBytes <= MAX_REQUEST_BYTES) {
-        chunks.push(chunk);
-      }
-    });
-    request.on("end", () => {
-      if (totalBytes > MAX_REQUEST_BYTES) {
-        rejectBody(
-          new ApiRequestError(
-            413,
-            "REQUEST_TOO_LARGE",
-            `Request body must not exceed ${MAX_REQUEST_BYTES} bytes`
-          )
-        );
+      if (settled) {
         return;
       }
 
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_REQUEST_BYTES) {
+        chunks.length = 0;
+        rejectTooLarge();
+        return;
+      }
+
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
       resolveBody(Buffer.concat(chunks));
     });
-    request.on("error", rejectBody);
+    request.on("error", (error) => {
+      if (!settled) {
+        settled = true;
+        rejectBody(error);
+      }
+    });
   });
 }
 

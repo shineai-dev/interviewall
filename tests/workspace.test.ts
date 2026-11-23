@@ -1,11 +1,13 @@
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { openLocalDatabase, runInTransaction } from "../apps/service/src/db.js";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
+import { resolveWorkspaceIdentity } from "../apps/service/src/workspace.js";
 
 interface HttpResponse {
   status: number;
@@ -43,6 +45,7 @@ function call(
   } = {}
 ): Promise<HttpResponse> {
   return new Promise((resolve, reject) => {
+    let responseStarted = false;
     const request = httpRequest(
       {
         host: "127.0.0.1",
@@ -52,6 +55,7 @@ function call(
         headers: options.headers
       },
       (response) => {
+        responseStarted = true;
         const chunks: Buffer[] = [];
         response.on("data", (chunk: Buffer) => chunks.push(chunk));
         response.on("end", () => {
@@ -64,9 +68,46 @@ function call(
       }
     );
 
-    request.on("error", reject);
+    request.on("error", (error) => {
+      if (!responseStarted) {
+        reject(error);
+      }
+    });
     request.end(options.body);
   });
+}
+
+function withTimeout<T>(promise: Promise<T>, milliseconds: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${milliseconds}ms`));
+    }, milliseconds);
+
+    promise.then(
+      (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      }
+    );
+  });
+}
+
+async function waitFor(
+  condition: () => boolean,
+  milliseconds: number,
+  label: string
+): Promise<void> {
+  const deadline = Date.now() + milliseconds;
+  while (!condition()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`${label} timed out after ${milliseconds}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 afterEach(async () => {
@@ -142,7 +183,7 @@ describe("local workspace service", () => {
     const foreignHostResponse = await call(port, {
       method: "GET",
       path: "/api/health",
-      headers: { Host: "example.invalid" }
+      headers: { Host: `example.invalid:${port}` }
     });
     expect(foreignHostResponse.status).toBe(403);
     expect(JSON.parse(foreignHostResponse.body)).toMatchObject({
@@ -162,6 +203,204 @@ describe("local workspace service", () => {
     expect(JSON.parse(sameOriginWriteResponse.body)).toMatchObject({
       error: { code: "METHOD_NOT_ALLOWED" }
     });
+  });
+
+  it("resolves a junction and its target to one workspace binding", async () => {
+    const root = await createWorkspace();
+    const target = join(root, "target");
+    const junction = join(root, "junction");
+    await mkdir(target);
+    await symlink(target, junction, "junction");
+
+    const targetServer = await startWorkspace(target);
+    const targetPort = Number(new URL(targetServer.origin).port);
+    const targetHealth = JSON.parse(
+      (await call(targetPort, { path: "/api/health" })).body
+    ) as { workspaceId: string };
+    await stopWorkspace(targetServer);
+
+    const junctionServer = await startWorkspace(junction);
+    const junctionPort = Number(new URL(junctionServer.origin).port);
+    const junctionHealth = JSON.parse(
+      (await call(junctionPort, { path: "/api/health" })).body
+    ) as { workspaceId: string };
+
+    expect(junctionHealth.workspaceId).toBe(targetHealth.workspaceId);
+
+    const database = new DatabaseSync(join(target, "interviewall.sqlite"));
+    try {
+      const bindingRows = database
+        .prepare("SELECT workspace_id FROM workspace_owners")
+        .all() as Array<{ workspace_id: string }>;
+      expect(bindingRows).toEqual([{ workspace_id: targetHealth.workspaceId }]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("rejects a database already bound to another workspace", async () => {
+    const dataDir = await createWorkspace();
+    const first = await startWorkspace(dataDir);
+    await stopWorkspace(first);
+
+    const database = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    try {
+      database
+        .prepare(
+          "UPDATE workspace_owners SET workspace_id = ?, normalized_path = ?"
+        )
+        .run("ws_different_workspace", "C:\\different-workspace");
+    } finally {
+      database.close();
+    }
+
+    let unexpectedServer: LocalServer | undefined;
+    let rejection: unknown;
+    try {
+      unexpectedServer = await startServer({ dataDir, port: 0 });
+      servers.add(unexpectedServer);
+    } catch (error) {
+      rejection = error;
+    }
+
+    if (unexpectedServer) {
+      await stopWorkspace(unexpectedServer);
+    }
+
+    expect(rejection).toMatchObject({
+      name: "WorkspaceBindingError",
+      code: "WORKSPACE_BINDING_MISMATCH"
+    });
+  });
+
+  it("rejects a streamed body as soon as it crosses the request limit", async () => {
+    const server = await startWorkspace(await createWorkspace());
+    const port = Number(new URL(server.origin).port);
+    let socketClosed = false;
+    const upload = httpRequest({
+      host: "127.0.0.1",
+      port,
+      method: "POST",
+      path: "/api/health",
+      headers: {
+        Origin: server.origin,
+        "Content-Type": "application/json"
+      }
+    });
+    upload.on("error", () => undefined);
+    upload.once("close", () => {
+      socketClosed = true;
+    });
+
+    const responsePromise = new Promise<HttpResponse>((resolve, reject) => {
+      upload.once("response", (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () => {
+          resolve({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: Buffer.concat(chunks).toString("utf8")
+          });
+        });
+      });
+      upload.once("error", reject);
+    });
+
+    upload.write(Buffer.alloc(64 * 1024 + 1, "x"));
+
+    let response: HttpResponse | undefined;
+    try {
+      response = await withTimeout(responsePromise, 1_000, "oversize response");
+      await waitFor(() => socketClosed, 1_000, "oversize upload close");
+    } finally {
+      upload.destroy();
+    }
+
+    expect(response.status).toBe(413);
+    expect(JSON.parse(response.body)).toMatchObject({
+      error: { code: "REQUEST_TOO_LARGE" }
+    });
+  });
+
+  it("rejects promise transactions and rolls back failed callbacks", () => {
+    const database = new DatabaseSync(":memory:");
+    try {
+      database.exec("CREATE TABLE transaction_probe (value TEXT NOT NULL)");
+
+      expect(() =>
+        runInTransaction(database, (connection) => {
+          connection.prepare("INSERT INTO transaction_probe (value) VALUES (?)").run("first");
+          connection.prepare("INSERT INTO transaction_probe (value) VALUES (?)").run("second");
+          throw new Error("forced rollback");
+        })
+      ).toThrow("forced rollback");
+      expect(
+        database.prepare("SELECT COUNT(*) AS count FROM transaction_probe").get()
+      ).toEqual({ count: 0 });
+
+      const asyncOperation = (() => Promise.resolve("late")) as unknown as (
+        connection: DatabaseSync
+      ) => string;
+      expect(() => runInTransaction(database, asyncOperation)).toThrow(
+        /callbacks? must be synchronous/i
+      );
+
+      if (false) {
+        // @ts-expect-error Promise callbacks are outside the transaction contract
+        runInTransaction(database, async () => "late");
+      }
+    } finally {
+      database.close();
+    }
+  });
+
+  it("enforces foreign keys through the service database helper", async () => {
+    const workspaceA = await createWorkspace();
+    const workspaceB = await createWorkspace();
+    const databaseA = await openLocalDatabase({
+      workspace: await resolveWorkspaceIdentity(workspaceA)
+    });
+
+    try {
+      databaseA.transaction((connection) => {
+        connection.exec(`
+          CREATE TABLE workspace_probe (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL REFERENCES owners(id)
+          );
+        `);
+      });
+      expect(() =>
+        databaseA.transaction((connection) => {
+          connection
+            .prepare("INSERT INTO workspace_probe (id, owner_id) VALUES (?, ?)")
+            .run("invalid", "missing-owner");
+        })
+      ).toThrow(/FOREIGN KEY constraint failed/i);
+
+      databaseA.transaction((connection) => {
+        connection
+          .prepare("INSERT INTO workspace_probe (id, owner_id) VALUES (?, ?)")
+          .run("synthetic-a", "local-owner");
+      });
+    } finally {
+      databaseA.close();
+    }
+
+    const databaseB = await openLocalDatabase({
+      workspace: await resolveWorkspaceIdentity(workspaceB)
+    });
+    try {
+      const probeTable = databaseB.connection
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_probe'"
+        )
+        .get();
+      expect(probeTable).toBeUndefined();
+    } finally {
+      databaseB.close();
+    }
   });
 
   it("creates owner-scoped SQLite migrations with foreign keys enabled", async () => {
@@ -195,13 +434,9 @@ describe("local workspace service", () => {
       });
 
       expect(database.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
-      expect(() =>
-        database
-          .prepare(
-            "INSERT INTO workspace_owners (workspace_id, owner_id, normalized_path, created_at) VALUES (?, ?, ?, ?)"
-          )
-          .run("ws_foreign_key_probe", "missing-owner", dataDir, Date.now())
-      ).toThrow(/FOREIGN KEY constraint failed/i);
+      expect(database.prepare("SELECT COUNT(*) AS count FROM workspace_owners").get()).toEqual({
+        count: 1
+      });
     } finally {
       database.close();
     }

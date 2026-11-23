@@ -10,7 +10,7 @@ import {
   sendApiError,
   serveStaticFile
 } from "./http.js";
-import { createWorkspaceIdentity } from "./workspace.js";
+import { resolveWorkspaceIdentity } from "./workspace.js";
 
 export const DEFAULT_PORT = 4185;
 
@@ -74,9 +74,8 @@ async function closeServer(
 }
 
 export async function startServer(options: StartServerOptions): Promise<LocalServer> {
-  const workspace = createWorkspaceIdentity(options.dataDir);
+  const workspace = await resolveWorkspaceIdentity(options.dataDir);
   const database = await openLocalDatabase({
-    dataDir: options.dataDir,
     workspace
   });
   const staticDir = resolve(process.cwd(), "dist", "web");
@@ -107,6 +106,10 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       }
 
       if (error instanceof ApiRequestError) {
+        if (error.status === 413) {
+          request.pause();
+          response.shouldKeepAlive = false;
+        }
         sendApiError(response, error.status, error.code, error.message);
         return;
       }
