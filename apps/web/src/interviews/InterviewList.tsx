@@ -145,10 +145,17 @@ export function InterviewList({
           {state.interviews.map(({ interview, rounds }) => {
             const resume = resumeById.get(interview.resumeId);
             const groups = groupRounds(rounds);
+            const latestFormal = groups[0]?.formal ?? null;
+            const hasActiveFormal = rounds.some(
+              (round) =>
+                round.roundKind === "formal" && round.status !== "ended"
+            );
             const activeRound =
               rounds.find((round) => round.status !== "ended") ?? null;
             const canStartNextRound =
-              activeRound === null && resume !== undefined;
+              resume !== undefined &&
+              !hasActiveFormal &&
+              (latestFormal === null || latestFormal.status === "ended");
             const statusRound = activeRound ?? rounds[0] ?? null;
             return (
               <li className="interview-card" key={interview.id}>

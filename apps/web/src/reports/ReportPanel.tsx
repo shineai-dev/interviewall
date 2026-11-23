@@ -23,6 +23,12 @@ interface ReportPanelProps {
   onOpenSettings: () => void;
 }
 
+interface RetestMutationPayload {
+  parentRoundId: string;
+  questionIds: string[];
+  route: Route;
+}
+
 const QUESTION_STATUS: Record<ReportQuestion["status"], string> = {
   answered: "已答",
   asked: "进行中",
@@ -59,12 +65,95 @@ function readStoredSelection(roundId: string): string[] {
   }
 }
 
+function pendingRetestStorageKey(roundId: string): string {
+  return `interviewall:retest-pending:${roundId}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function readPendingRetest(
+  roundId: string
+): PendingMutation<RetestMutationPayload> | null {
+  try {
+    const raw = window.sessionStorage.getItem(pendingRetestStorageKey(roundId));
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.requestId !== "string" ||
+      parsed.requestId === "" ||
+      !isRecord(parsed.payload) ||
+      parsed.payload.parentRoundId !== roundId ||
+      !Array.isArray(parsed.payload.questionIds) ||
+      !parsed.payload.questionIds.every((item) => typeof item === "string") ||
+      !isRecord(parsed.payload.route) ||
+      typeof parsed.payload.route.connectionId !== "string" ||
+      typeof parsed.payload.route.model !== "string"
+    ) {
+      window.sessionStorage.removeItem(pendingRetestStorageKey(roundId));
+      return null;
+    }
+    const payload: RetestMutationPayload = {
+      parentRoundId: roundId,
+      questionIds: parsed.payload.questionIds,
+      route: {
+        connectionId: parsed.payload.route.connectionId,
+        model: parsed.payload.route.model
+      }
+    };
+    return ensurePendingMutation(null, payload, () => parsed.requestId as string);
+  } catch {
+    return null;
+  }
+}
+
+function writePendingRetest(
+  mutation: PendingMutation<RetestMutationPayload>
+): void {
+  try {
+    window.sessionStorage.setItem(
+      pendingRetestStorageKey(mutation.payload.parentRoundId),
+      JSON.stringify({
+        payload: mutation.payload,
+        requestId: mutation.requestId
+      })
+    );
+  } catch {
+    // Session recovery is best-effort.
+  }
+}
+
+function clearPendingRetest(roundId: string): void {
+  try {
+    window.sessionStorage.removeItem(pendingRetestStorageKey(roundId));
+  } catch {
+    // Session cleanup is best-effort.
+  }
+}
+
 function evidenceKey(evidence: ReportEvidence): string {
   return `${evidence.answerId}:${evidence.start}:${evidence.end}`;
 }
 
 function answerElementId(answerId: string): string {
   return `report-answer-${answerId}`;
+}
+
+function focusActiveEvidence(answerId: string): void {
+  const answer = document.getElementById(answerElementId(answerId));
+  const target =
+    answer?.querySelector<HTMLElement>(".report-evidence-mark--active") ??
+    answer;
+  target?.scrollIntoView({
+    behavior: "smooth",
+    block: "center",
+    inline: "nearest"
+  });
+  target?.focus({ preventScroll: true });
 }
 
 function uniqueEvidence(evidence: readonly ReportEvidence[]): ReportEvidence[] {
@@ -207,19 +296,28 @@ function EvidenceText({
 
 function QuestionReport({ question }: { question: ReportQuestion }) {
   const [activeKey, setActiveKey] = useState("");
+  const [evidenceActivation, setEvidenceActivation] = useState<{
+    answerId: string;
+    sequence: number;
+  } | null>(null);
+  const activationSequence = useRef(0);
   const transcriptEvidence = [
     ...question.evidence,
     ...question.dimensions.flatMap((dimension) => dimension.evidence)
   ];
 
+  useEffect(() => {
+    if (evidenceActivation) {
+      focusActiveEvidence(evidenceActivation.answerId);
+    }
+  }, [evidenceActivation]);
+
   function activateEvidence(evidence: ReportEvidence): void {
-    setActiveKey(evidenceKey(evidence));
-    window.requestAnimationFrame(() => {
-      const answer = document.getElementById(
-        answerElementId(evidence.answerId)
-      );
-      answer?.scrollIntoView({ behavior: "smooth", block: "center" });
-      answer?.focus({ preventScroll: true });
+    const key = evidenceKey(evidence);
+    setActiveKey(key);
+    setEvidenceActivation({
+      answerId: evidence.answerId,
+      sequence: ++activationSequence.current
     });
   }
 
@@ -369,13 +467,14 @@ export function ReportPanel({
   const [busy, setBusy] = useState("");
   const [actionError, setActionError] = useState("");
   const [introActiveKey, setIntroActiveKey] = useState("");
-  const pendingRetest = useRef<
-    PendingMutation<{
-      parentRoundId: string;
-      questionIds: string[];
-      route: Route;
-    }> | null
-  >(null);
+  const [introActivation, setIntroActivation] = useState<{
+    answerId: string;
+    sequence: number;
+  } | null>(null);
+  const introActivationSequence = useRef(0);
+  const [pendingRetest, setPendingRetest] = useState<
+    PendingMutation<RetestMutationPayload> | null
+  >(() => readPendingRetest(round.id));
 
   useEffect(() => {
     const controller = new AbortController();
@@ -476,6 +575,16 @@ export function ReportPanel({
     }
   }, [round.id, selectedTopics]);
 
+  useEffect(() => {
+    setPendingRetest(readPendingRetest(round.id));
+  }, [round.id]);
+
+  useEffect(() => {
+    if (introActivation) {
+      focusActiveEvidence(introActivation.answerId);
+    }
+  }, [introActivation]);
+
   const routeOptions = useMemo(
     () =>
       settings?.connections.flatMap((connection) =>
@@ -516,22 +625,25 @@ export function ReportPanel({
       route
     };
     const mutation = ensurePendingMutation(
-      pendingRetest.current,
+      pendingRetest,
       payload,
       () => `retest-${crypto.randomUUID()}`
     );
-    pendingRetest.current = mutation;
+    setPendingRetest(mutation);
+    writePendingRetest(mutation);
     try {
       const child = await startRetest(mutation.payload.parentRoundId, {
         questionIds: mutation.payload.questionIds,
         requestId: mutation.requestId,
         route: mutation.payload.route
       });
-      pendingRetest.current = null;
+      clearPendingRetest(round.id);
+      setPendingRetest(null);
       onOpenRound(child.id);
     } catch (error) {
       if (!isAmbiguousMutationFailure(error)) {
-        pendingRetest.current = null;
+        clearPendingRetest(round.id);
+        setPendingRetest(null);
       }
       setActionError(
         error instanceof Error ? error.message : "无法开始重练。"
@@ -539,6 +651,12 @@ export function ReportPanel({
     } finally {
       setBusy("");
     }
+  }
+
+  function abandonPendingRetest(): void {
+    clearPendingRetest(round.id);
+    setPendingRetest(null);
+    setActionError("");
   }
 
   if (state.status === "loading") {
@@ -576,13 +694,11 @@ export function ReportPanel({
   }
 
   function activateIntroEvidence(evidence: ReportEvidence): void {
-    setIntroActiveKey(evidenceKey(evidence));
-    window.requestAnimationFrame(() => {
-      const answer = document.getElementById(
-        answerElementId(evidence.answerId)
-      );
-      answer?.scrollIntoView({ behavior: "smooth", block: "center" });
-      answer?.focus({ preventScroll: true });
+    const key = evidenceKey(evidence);
+    setIntroActiveKey(key);
+    setIntroActivation({
+      answerId: evidence.answerId,
+      sequence: ++introActivationSequence.current
     });
   }
 
@@ -631,6 +747,18 @@ export function ReportPanel({
       {actionError ? (
         <p className="notice notice--error" role="alert">{actionError}</p>
       ) : null}
+      {pendingRetest ? (
+        <div className="report-pending-retest" role="status">
+          <p>上次重练请求可能已提交，再次开始会复用同一请求。</p>
+          <button
+            className="button button--quiet"
+            type="button"
+            onClick={abandonPendingRetest}
+          >
+            放弃待确认重练
+          </button>
+        </div>
+      ) : null}
 
       {report ? (
         <>
@@ -663,9 +791,12 @@ export function ReportPanel({
             className="report-model-history"
             aria-labelledby="report-model-history-title"
           >
-            <h4 id="report-model-history-title">本轮模型使用</h4>
+            <h4 id="report-model-history-title">本轮模型配置</h4>
+            <p>
+              对话项记录本轮配置和切换历史，评估项记录实际生成报告时使用的模型。
+            </p>
             <div>
-              <span>面试对话</span>
+              <span>对话路由配置</span>
               <ol>
                 {interviewRoutes.map((value, index) => (
                   <li key={`${routeKey(value)}:${index}`}>
@@ -675,7 +806,7 @@ export function ReportPanel({
               </ol>
             </div>
             <div>
-              <span>评估报告</span>
+              <span>评估实际模型</span>
               <strong>{routeLabel(report.model.assessmentModel)}</strong>
             </div>
           </section>

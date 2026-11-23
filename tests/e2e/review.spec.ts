@@ -1,6 +1,14 @@
 import { expect, test } from "@playwright/test";
 
 const baseURL = "http://127.0.0.1:4199";
+const LONG_ANSWER_PREFIX = Array.from(
+  { length: 80 },
+  (_, index) =>
+    `合成背景 ${index + 1}: 这里记录与当前证据无关的上下文，用于验证长回答中的精确滚动。`
+).join("\n");
+const FIRST_TOPIC_ANSWER =
+  `${LONG_ANSWER_PREFIX}\n` +
+  "定位时我先看最近一次变更，再核对错误率和延迟。";
 
 async function configureRoute(
   request: import("@playwright/test").APIRequestContext
@@ -24,9 +32,7 @@ async function configureRoute(
 async function completeFirstTopic(
   page: import("@playwright/test").Page
 ): Promise<void> {
-  await page
-    .getByLabel("回答")
-    .fill("😀我先定位最近一次变更，再核对错误率和延迟。");
+  await page.getByLabel("回答").fill(FIRST_TOPIC_ANSWER);
   await page.getByRole("button", { name: "提交回答" }).click();
   await expect(page.getByTestId("interview-question")).toContainText("验证结果");
   await page
@@ -92,13 +98,15 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     page.locator(".report-dimensions").getByText("技术准确性")
   ).toBeVisible();
   await expect(
-    page
-      .getByRole("article", { name: "容量治理" })
-      .getByText("😀我先定位最近一次变更，再核对错误率和延迟。", {
-        exact: true
-      })
-  ).toBeVisible();
+    page.getByRole("article", { name: "容量治理" })
+  ).toContainText(FIRST_TOPIC_ANSWER);
   const evidenceArticle = page.getByRole("article", { name: "容量治理" });
+  const firstAnswer = evidenceArticle.locator(".report-answer-text").first();
+  expect(
+    await firstAnswer.evaluate((element) =>
+      element.getBoundingClientRect().height
+    )
+  ).toBeGreaterThan(720);
   const firstEvidenceLink = evidenceArticle
     .locator(".report-evidence-link")
     .first();
@@ -109,7 +117,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await page.keyboard.press("Enter");
   await expect(
     evidenceArticle.locator('[data-evidence-active="true"]').first()
-  ).toBeVisible();
+  ).toBeInViewport();
   const evidenceLinks = page.locator(".report-evidence-link");
   await expect(evidenceLinks).toHaveCount(6);
   await evidenceLinks.nth(1).click();
@@ -118,13 +126,13 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
       .getByRole("article", { name: "容量治理" })
       .locator('[data-evidence-active="true"]')
       .first()
-  ).toBeVisible();
+  ).toBeInViewport();
   await expect(
-    page.getByRole("heading", { name: "本轮模型使用" })
+    page.getByRole("heading", { name: "本轮模型配置" })
   ).toBeVisible();
   const modelHistory = page.locator(".report-model-history");
-  await expect(modelHistory.getByText("面试对话")).toBeVisible();
-  await expect(modelHistory.getByText("评估报告")).toBeVisible();
+  await expect(modelHistory.getByText("对话路由配置")).toBeVisible();
+  await expect(modelHistory.getByText("评估实际模型")).toBeVisible();
   await expect(modelHistory.getByText(/e2e-model/)).toHaveCount(2);
   await expect(
     page.getByRole("article", { name: "容量治理" }).getByText("参考答法")
@@ -180,6 +188,35 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   });
   await page.getByRole("button", { name: "开始重练" }).click();
   await expect(page.getByRole("alert")).toBeVisible();
+  const pendingStorageKey = `interviewall:retest-pending:${parentRoundId}`;
+  const pendingStorage = await page.evaluate(
+    (key) => window.sessionStorage.getItem(key),
+    pendingStorageKey
+  );
+  expect(pendingStorage).not.toBeNull();
+  const pending = JSON.parse(pendingStorage!) as {
+    payload: Record<string, unknown>;
+    requestId: string;
+  };
+  expect(pending.requestId).toBe(retestRequestIds[0]);
+  expect(Object.keys(pending.payload).sort()).toEqual([
+    "parentRoundId",
+    "questionIds",
+    "route"
+  ]);
+  expect(pendingStorage).not.toContain("最近一次变更");
+  expect(pendingStorage).not.toContain("复盘合成简历");
+
+  await page.reload();
+  const reloadedSelection = page.getByRole("checkbox", {
+    name: "选择重练 故障处置"
+  });
+  await expect(reloadedSelection).toBeChecked();
+  await reloadedSelection.uncheck();
+  await reloadedSelection.check();
+  await expect(
+    page.getByText("上次重练请求可能已提交，再次开始会复用同一请求。")
+  ).toBeVisible();
   await page.getByRole("button", { name: "开始重练" }).click();
 
   await expect(page.getByText(/第 1 轮重练/)).toBeVisible();
@@ -197,6 +234,14 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await page.unroute(/\/api\/rounds\/[^/]+\/retest$/);
   expect(retestRequestIds).toHaveLength(2);
   expect(retestRequestIds[0]).toBe(retestRequestIds[1]);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        (key) => window.sessionStorage.getItem(key),
+        pendingStorageKey
+      )
+    )
+    .toBeNull();
   const roundsResponse = await request.get(
     `${baseURL}/api/interviews/${interview.id}/rounds`
   );
@@ -214,6 +259,9 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     .filter({ hasText: "复盘 SRE" });
   await expect(
     interviewCard.getByRole("button", { name: "继续重练" })
+  ).toBeVisible();
+  await expect(
+    interviewCard.getByRole("button", { name: "开新一轮" })
   ).toBeVisible();
   await interviewCard.getByRole("button", { name: "继续重练" }).click();
   await expect(page.getByTestId("interview-question")).toContainText("故障处置");

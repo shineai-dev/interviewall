@@ -1453,6 +1453,24 @@ select {
   font-size: 0.82rem;
 }
 
+.report-pending-retest {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid #ead6a9;
+  border-radius: 0.7rem;
+  color: #705a2e;
+  background: var(--amber-soft);
+}
+
+.report-pending-retest p {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
 .report-stats {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1557,6 +1575,14 @@ select {
 .report-model-history h4 {
   grid-column: 1 / -1;
   margin-bottom: 0;
+}
+
+.report-model-history > p {
+  grid-column: 1 / -1;
+  margin: -0.35rem 0 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.55;
 }
 
 .report-model-history > div {
@@ -2129,6 +2155,7 @@ select {
   .report-heading,
   .report-question-heading,
   .report-failed,
+  .report-pending-retest,
   .report-retest,
   .report-retest-actions {
     align-items: stretch;
