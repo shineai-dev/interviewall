@@ -2,11 +2,14 @@ import { useEffect, useState, type ReactNode } from "react";
 
 import type {
   ComparisonFormalRound,
-  ComparisonInputTiming,
   ReportStatus,
   RoundComparison
 } from "../../../../packages/contracts/src/index.js";
 import { readComparison } from "./api.js";
+import {
+  ComparisonInputTimings,
+  ComparisonModelDetails
+} from "./ComparisonDetails.js";
 import { RetestSummary } from "./RetestSummary.js";
 
 interface ComparisonProps {
@@ -21,26 +24,11 @@ const REPORT_STATUS_LABELS: Record<ReportStatus, string> = {
   ready: "报告已就绪"
 };
 
-const INPUT_MODE_LABELS = {
-  text: "文字",
-  voice: "语音"
-} as const;
-
 function roundHref(roundId: string, topicId?: string): string {
   const base = `#/rounds/${encodeURIComponent(roundId)}`;
   return topicId
     ? `${base}/topic/${encodeURIComponent(topicId)}`
     : base;
-}
-
-function formatDuration(milliseconds: number): string {
-  const totalSeconds = Math.max(0, Math.floor(milliseconds / 1_000));
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(
-    2,
-    "0"
-  )}`;
 }
 
 function EmptyValue({ label = "无数据" }: { label?: string }) {
@@ -81,29 +69,6 @@ function reportStatus(
   );
 }
 
-function TimingValues({
-  timings
-}: {
-  timings: readonly ComparisonInputTiming[];
-}) {
-  if (timings.length === 0) {
-    return <EmptyValue label="暂无计时" />;
-  }
-  return (
-    <div className="comparison-input-timings">
-      {timings.map((timing) => (
-        <div key={timing.inputMode}>
-          <span>{INPUT_MODE_LABELS[timing.inputMode]}</span>
-          <span>{timing.answerCount} 题</span>
-          <time dateTime={`PT${Math.floor(timing.elapsedMs / 1_000)}S`}>
-            {formatDuration(timing.elapsedMs)}
-          </time>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function CoverageValue({
   coverage
 }: {
@@ -118,28 +83,6 @@ function CoverageValue({
       {coverage.ratio === null
         ? null
         : ` · ${Math.round(coverage.ratio * 100)}%`}
-    </span>
-  );
-}
-
-function ModelValue({ round }: { round: ComparisonFormalRound }) {
-  const assessment = round.models.assessmentModel;
-  const interviewModels = round.models.interviewModels
-    .map((model) => model.model)
-    .join(" → ");
-  if (assessment === null) {
-    return interviewModels ? (
-      <span title={`对话模型：${interviewModels}`}>{interviewModels}</span>
-    ) : (
-      <EmptyValue label="暂无模型" />
-    );
-  }
-  return (
-    <span title={`对话模型：${interviewModels}`}>
-      {assessment.model}
-      {interviewModels && interviewModels !== assessment.model ? (
-        <small>评估</small>
-      ) : null}
     </span>
   );
 }
@@ -319,10 +262,10 @@ function FormalTable({
             ))}
           </tr>
           <tr>
-            <th scope="row">模型</th>
+            <th scope="row">模型使用</th>
             {rounds.map((round) => (
               <td key={round.roundId}>
-                <ModelValue round={round} />
+                <ComparisonModelDetails models={round.models} />
               </td>
             ))}
           </tr>
@@ -330,7 +273,7 @@ function FormalTable({
             <th scope="row">输入用时</th>
             {rounds.map((round) => (
               <td key={round.roundId}>
-                <TimingValues timings={round.inputTimings} />
+                <ComparisonInputTimings timings={round.inputTimings} />
               </td>
             ))}
           </tr>
@@ -370,7 +313,9 @@ function TopicLinks({
       </h4>
       {round.topics.length === 0 ? (
         <p className="empty-note">
-          报告未就绪，暂不展示题目、分数或证据。
+          {round.reportStatus === "ready"
+            ? "报告已就绪，但本轮没有生成题目计划，暂无可对比的题目。"
+            : "报告未就绪，暂不展示题目、分数或证据。"}
         </p>
       ) : (
         <ul>

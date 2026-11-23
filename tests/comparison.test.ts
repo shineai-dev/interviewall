@@ -17,6 +17,7 @@ import type {
   StartRetestRequest,
   StartRoundRequest
 } from "../packages/contracts/src/index.js";
+import { summarizeInputTimings } from "../apps/service/src/reports.js";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
 
 interface ComparisonResponse {
@@ -571,6 +572,31 @@ afterEach(async () => {
 });
 
 describe("interview comparisons", () => {
+  it("aggregates exact count, total, and average for text and voice timings", () => {
+    expect(
+      summarizeInputTimings([
+        { elapsedMs: 1_000, inputMode: "text" },
+        { elapsedMs: 3_000, inputMode: "text" },
+        { elapsedMs: 2_000, inputMode: "voice" },
+        { elapsedMs: 5_000, inputMode: "voice" },
+        { elapsedMs: 8_000, inputMode: "voice" }
+      ])
+    ).toEqual([
+      {
+        answerCount: 2,
+        averageMs: 2_000,
+        elapsedMs: 4_000,
+        inputMode: "text"
+      },
+      {
+        answerCount: 3,
+        averageMs: 5_000,
+        elapsedMs: 15_000,
+        inputMode: "voice"
+      }
+    ]);
+  });
+
   it("keeps formal rounds in sequence and nests child topic comparisons", async () => {
     const model = new ComparisonModel();
     const server = await startWorkspace(await createWorkspace(), model);

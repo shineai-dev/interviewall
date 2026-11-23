@@ -183,7 +183,7 @@ function interviewRoutes(detail: RoundDetail): Route[] {
   return uniqueRoutes(routes);
 }
 
-function inputTimings(
+export function summarizeInputTimings(
   answers: readonly {
     inputMode: ComparisonInputMode;
     elapsedMs: number;
@@ -204,7 +204,15 @@ function inputTimings(
   }
   return (["text", "voice"] as const).flatMap((inputMode) => {
     const value = grouped.get(inputMode);
-    return value ? [{ inputMode, ...value }] : [];
+    return value
+      ? [
+          {
+            inputMode,
+            ...value,
+            averageMs: value.elapsedMs / value.answerCount
+          }
+        ]
+      : [];
   });
 }
 
@@ -922,7 +930,7 @@ export class ReportStore {
           averageScore: report?.summary.averageScore ?? null,
           coverage: report?.summary.coverage ?? null,
           dimensions: report?.summary.dimensions.map((item) => ({ ...item })) ?? [],
-          inputTimings: inputTimings(round.answers),
+          inputTimings: summarizeInputTimings(round.answers),
           topics: topicSnapshots(report),
           children: childDetails
             .filter((child) => child.parentRoundId === round.id)
@@ -1002,7 +1010,7 @@ export class ReportStore {
                   childReport?.summary.dimensions.map((item) => ({
                     ...item
                   })) ?? [],
-                inputTimings: inputTimings(child.answers),
+                inputTimings: summarizeInputTimings(child.answers),
                 topics
               };
             })

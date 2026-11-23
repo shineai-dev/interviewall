@@ -558,6 +558,7 @@ export interface ComparisonInputTiming {
   inputMode: ComparisonInputMode;
   answerCount: number;
   elapsedMs: number;
+  averageMs: number;
 }
 
 export interface ComparisonResumeVersion {

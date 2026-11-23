@@ -1,8 +1,12 @@
 import type {
   ComparisonChildRound,
-  ComparisonInputTiming,
+  ReportEvidence,
   ReportStatus
 } from "../../../../packages/contracts/src/index.js";
+import {
+  ComparisonInputTimings,
+  ComparisonModelDetails
+} from "./ComparisonDetails.js";
 
 const REPORT_STATUS_LABELS: Record<ReportStatus, string> = {
   failed: "报告失败",
@@ -16,13 +20,6 @@ function roundHref(roundId: string, topicId?: string): string {
   return topicId
     ? `${base}/topic/${encodeURIComponent(topicId)}`
     : base;
-}
-
-function formatDuration(milliseconds: number): string {
-  const totalSeconds = Math.max(0, Math.floor(milliseconds / 1_000));
-  return `${String(Math.floor(totalSeconds / 60)).padStart(2, "0")}:${String(
-    totalSeconds % 60
-  ).padStart(2, "0")}`;
 }
 
 function EmptyValue({ label }: { label: string }) {
@@ -59,29 +56,6 @@ function CoverageValue({
   );
 }
 
-function TimingValues({
-  timings
-}: {
-  timings: readonly ComparisonInputTiming[];
-}) {
-  if (timings.length === 0) {
-    return <EmptyValue label="暂无计时" />;
-  }
-  return (
-    <div className="comparison-input-timings">
-      {timings.map((timing) => (
-        <div key={timing.inputMode}>
-          <span>{timing.inputMode === "text" ? "文字" : "语音"}</span>
-          <span>{timing.answerCount} 题</span>
-          <time dateTime={`PT${Math.floor(timing.elapsedMs / 1_000)}S`}>
-            {formatDuration(timing.elapsedMs)}
-          </time>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 function Status({
   roundId,
   status
@@ -90,7 +64,12 @@ function Status({
   status: ReportStatus | null;
 }) {
   if (status === null) {
-    return <span className="comparison-status">本轮未结束</span>;
+    return (
+      <div className="comparison-status-actions">
+        <span className="comparison-status">本轮未结束</span>
+        <a href={roundHref(roundId)}>继续重练</a>
+      </div>
+    );
   }
   if (status === "ready") {
     return (
@@ -100,9 +79,46 @@ function Status({
     );
   }
   return (
-    <span className={`comparison-status comparison-status--${status}`}>
-      {REPORT_STATUS_LABELS[status]}
-    </span>
+    <div className="comparison-status-actions">
+      <span className={`comparison-status comparison-status--${status}`}>
+        {REPORT_STATUS_LABELS[status]}
+      </span>
+      <a href={roundHref(roundId)}>查看重练详情</a>
+    </div>
+  );
+}
+
+function FeedbackCell({
+  emptyLabel,
+  evidence,
+  evidenceLabel,
+  gaps,
+  roundId,
+  topicId
+}: {
+  emptyLabel: string;
+  evidence: readonly ReportEvidence[];
+  evidenceLabel: string;
+  gaps: readonly string[];
+  roundId: string;
+  topicId: string;
+}) {
+  return (
+    <>
+      {gaps.length === 0 ? (
+        <EmptyValue label={emptyLabel} />
+      ) : (
+        <span>{gaps.join("；")}</span>
+      )}
+      {evidence.length > 0 ? (
+        <a
+          className="comparison-evidence-link"
+          href={roundHref(roundId, topicId)}
+        >
+          {evidenceLabel}
+        </a>
+      ) : null}
+    </>
   );
 }
 
@@ -111,11 +127,6 @@ export function RetestSummary({
 }: {
   child: ComparisonChildRound;
 }) {
-  const interviewModels = child.models.interviewModels
-    .map((model) => model.model)
-    .join(" → ");
-  const assessmentModel = child.models.assessmentModel?.model ?? null;
-
   return (
     <article
       className="comparison-child"
@@ -157,19 +168,13 @@ export function RetestSummary({
         <div>
           <dt>模型</dt>
           <dd>
-            {assessmentModel || interviewModels ? (
-              <span title={`对话模型：${interviewModels}`}>
-                {assessmentModel ?? interviewModels}
-              </span>
-            ) : (
-              <EmptyValue label="暂无模型" />
-            )}
+            <ComparisonModelDetails models={child.models} />
           </dd>
         </div>
         <div>
           <dt>输入用时</dt>
           <dd>
-            <TimingValues timings={child.inputTimings} />
+            <ComparisonInputTimings timings={child.inputTimings} />
           </dd>
         </div>
       </dl>
@@ -180,55 +185,50 @@ export function RetestSummary({
           <thead>
             <tr>
               <th scope="col">源题</th>
-              <th scope="col">父轮</th>
-              <th scope="col">子轮</th>
-              <th scope="col">弱项与证据</th>
+              <th scope="col">父轮评分</th>
+              <th scope="col">重练评分</th>
+              <th scope="col">父轮反馈</th>
+              <th scope="col">重练反馈</th>
             </tr>
           </thead>
           <tbody>
-            {child.topics.map((topic) => {
-              const gaps = [...topic.parentGaps, ...topic.childGaps];
-              return (
-                <tr key={topic.topicId}>
-                  <th scope="row">{topic.title}</th>
-                  <td>
-                    <a href={roundHref(child.parentRoundId, topic.topicId)}>
-                      父轮
-                    </a>
-                    <ScoreValue score={topic.parentScore} />
-                  </td>
-                  <td>
-                    <a href={roundHref(child.roundId, topic.topicId)}>子轮</a>
-                    <ScoreValue score={topic.childScore} />
-                  </td>
-                  <td>
-                    {gaps.length === 0 ? (
-                      <EmptyValue label="暂无弱项" />
-                    ) : (
-                      <span>{gaps.join("；")}</span>
-                    )}
-                    <div className="comparison-evidence-links">
-                      {topic.parentEvidence.length > 0 ? (
-                        <a
-                          className="comparison-evidence-link"
-                          href={roundHref(child.parentRoundId, topic.topicId)}
-                        >
-                          查看父轮证据
-                        </a>
-                      ) : null}
-                      {topic.childEvidence.length > 0 ? (
-                        <a
-                          className="comparison-evidence-link"
-                          href={roundHref(child.roundId, topic.topicId)}
-                        >
-                          查看子轮证据
-                        </a>
-                      ) : null}
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
+            {child.topics.map((topic) => (
+              <tr key={topic.topicId}>
+                <th scope="row">{topic.title}</th>
+                <td>
+                  <a href={roundHref(child.parentRoundId, topic.topicId)}>
+                    父轮来源
+                  </a>
+                  <ScoreValue score={topic.parentScore} />
+                </td>
+                <td>
+                  <a href={roundHref(child.roundId, topic.topicId)}>
+                    重练来源
+                  </a>
+                  <ScoreValue score={topic.childScore} />
+                </td>
+                <td className="comparison-feedback-cell">
+                  <FeedbackCell
+                    emptyLabel="父轮暂无反馈"
+                    evidence={topic.parentEvidence}
+                    evidenceLabel="查看父轮证据"
+                    gaps={topic.parentGaps}
+                    roundId={child.parentRoundId}
+                    topicId={topic.topicId}
+                  />
+                </td>
+                <td className="comparison-feedback-cell">
+                  <FeedbackCell
+                    emptyLabel="重练暂无反馈"
+                    evidence={topic.childEvidence}
+                    evidenceLabel="查看重练证据"
+                    gaps={topic.childGaps}
+                    roundId={child.roundId}
+                    topicId={topic.topicId}
+                  />
+                </td>
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>

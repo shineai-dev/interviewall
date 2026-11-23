@@ -88,7 +88,7 @@ async function answerCurrent(
       }
     }
   );
-  expect(response.status()).toBe(200);
+  expect(response.status(), await response.text()).toBe(200);
 }
 
 async function skipCurrent(
@@ -127,7 +127,9 @@ async function completeTopic(
   let current = await waitForRound(
     request,
     round.id,
-    (item) => item.currentPrompt?.topicId === topicId
+    (item) =>
+      item.status === "awaiting_answer" &&
+      item.currentPrompt?.topicId === topicId
   );
   await answerCurrent(
     request,
@@ -138,6 +140,7 @@ async function completeTopic(
     request,
     round.id,
     (item) =>
+      item.status === "awaiting_answer" &&
       item.currentPrompt?.topicId === topicId &&
       item.currentPrompt.kind === "follow_up"
   );
@@ -170,14 +173,18 @@ async function completeFormal(
   round = await waitForRound(
     request,
     round.id,
-    (item) => item.currentPrompt?.kind === "intro"
+    (item) =>
+      item.status === "awaiting_intro" &&
+      item.currentPrompt?.kind === "intro"
   );
   await answerCurrent(request, round, "八年合成交易系统 SRE 经验。");
   await completeTopic(request, round, "topic_1");
   round = await waitForRound(
     request,
     round.id,
-    (item) => item.currentPrompt?.topicId === "topic_2"
+    (item) =>
+      item.status === "awaiting_answer" &&
+      item.currentPrompt?.topicId === "topic_2"
   );
   await skipCurrent(request, round);
   await finishRound(request, round.id);
@@ -308,12 +315,40 @@ test("compares formal rounds with nested retests and evidence links", async ({
   await expect(
     comparison.getByText("缺少共同目标和结果验证").first()
   ).toBeVisible();
+  await expect(
+    comparison.getByText("对话配置历史").first()
+  ).toBeVisible();
+  await expect(
+    comparison.getByText("评估实际模型").first()
+  ).toBeVisible();
   await expect(comparison.locator(".comparison-child")).toHaveCount(2);
+  const childOneSummary = comparison
+    .locator(".comparison-child")
+    .filter({ hasText: "1 版简历" });
+  await expect(
+    childOneSummary.getByRole("columnheader", { name: "父轮反馈" })
+  ).toBeVisible();
+  await expect(
+    childOneSummary.getByRole("columnheader", { name: "重练反馈" })
+  ).toBeVisible();
+  await expect(
+    childOneSummary.getByRole("columnheader", { name: "弱项与证据" })
+  ).toHaveCount(0);
+  await expect(
+    childOneSummary.getByText("缺少共同目标和结果验证")
+  ).toBeVisible();
+  await expect(childOneSummary.getByLabel("重练暂无反馈")).toBeVisible();
+  await expect(
+    childOneSummary.getByRole("link", { name: "父轮来源" })
+  ).toBeVisible();
+  await expect(
+    childOneSummary.getByRole("link", { name: "重练来源" })
+  ).toBeVisible();
   await expect(
     comparison.getByRole("link", { name: "查看父轮证据" }).first()
   ).toBeVisible();
   await expect(
-    comparison.getByRole("link", { name: "查看子轮证据" }).first()
+    comparison.getByRole("link", { name: "查看重练证据" }).first()
   ).toBeVisible();
   await expect(
     comparison.getByRole("link", {
@@ -347,4 +382,144 @@ test("compares formal rounds with nested retests and evidence links", async ({
   ).toContainText("第 2 轮");
   expect(formalTwo.id).not.toBe(formalOne.id);
   expect(childOne.id).not.toBe(childTwo.id);
+});
+
+test("distinguishes a ready empty plan and an unfinished child retest", async ({
+  page,
+  request
+}) => {
+  const settings = await request.put(
+    `${baseURL}/api/settings/connections/e2e-api`,
+    {
+      data: {
+        apiKey: "sk-e2e-never-display",
+        defaultModel: "e2e-model",
+        endpoint: "http://127.0.0.1:9/v1",
+        kind: "api",
+        models: ["e2e-model"],
+        name: "验收模型"
+      }
+    }
+  );
+  expect(settings.status()).toBe(200);
+
+  const resumeResponse = await request.post(`${baseURL}/api/resumes`, {
+    data: {
+      markdown: "# 合成候选人\n\n- 空计划与未完成重练",
+      name: "对比状态合成简历",
+      requestId: requestId("comparison-state-resume")
+    }
+  });
+  expect(resumeResponse.status()).toBe(201);
+  const resume = await readJson<ResumeDetail>(resumeResponse);
+
+  const interviewResponse = await request.post(`${baseURL}/api/interviews`, {
+    data: {
+      jd: "负责合成交易系统的稳定性、容量和故障响应。",
+      requestId: requestId("comparison-state-interview"),
+      resumeId: resume.id,
+      role: "E2E 对比状态 SRE"
+    }
+  });
+  expect(interviewResponse.status()).toBe(201);
+  const interview = await readJson<{ id: string }>(interviewResponse);
+
+  const parent = await completeFormal(request, interview.id);
+  const childResponse = await request.post(
+    `${baseURL}/api/rounds/${parent.id}/retest`,
+    {
+      data: {
+        parentRoundId: parent.id,
+        questionIds: ["topic_2"],
+        requestId: requestId("comparison-state-child"),
+        route: {
+          connectionId: "e2e-api",
+          model: "e2e-model"
+        }
+      }
+    }
+  );
+  expect(childResponse.status()).toBe(200);
+  const unfinishedChild = await readJson<RoundDetail>(childResponse);
+
+  const comparisonResponse = await request.get(
+    `${baseURL}/api/interviews/${interview.id}/comparison`
+  );
+  expect(comparisonResponse.status()).toBe(200);
+  const comparisonPayload = await readJson<Record<string, any>>(
+    comparisonResponse
+  );
+  comparisonPayload.formalRounds[0].topics = [];
+  comparisonPayload.formalRounds[0].models.interviewModels = [
+    {
+      connectionId: "e2e-api",
+      model: "e2e-model"
+    },
+    {
+      connectionId: "e2e-alt",
+      model: "e2e-alt-model"
+    }
+  ];
+  comparisonPayload.formalRounds[0].inputTimings = [
+    {
+      answerCount: 2,
+      averageMs: 2_000,
+      elapsedMs: 4_000,
+      inputMode: "text"
+    },
+    {
+      answerCount: 3,
+      averageMs: 5_000,
+      elapsedMs: 15_000,
+      inputMode: "voice"
+    }
+  ];
+
+  await page.route(
+    `**/api/interviews/${interview.id}/comparison`,
+    async (route) => {
+      await route.fulfill({
+        body: JSON.stringify(comparisonPayload),
+        contentType: "application/json",
+        status: 200
+      });
+    }
+  );
+
+  await page.goto(`${baseURL}/#/interviews`);
+  const card = page
+    .locator(".interview-card")
+    .filter({ hasText: "E2E 对比状态 SRE" });
+  await card.getByRole("button", { name: "多轮对比" }).click();
+
+  const comparison = page.getByRole("region", { name: "多轮对比" });
+  const formalRound = comparison.locator(".comparison-formal-round");
+  const modelTable = comparison.locator(".comparison-table");
+  await expect(formalRound).toContainText("本轮没有生成题目计划");
+  await expect(
+    modelTable.getByText("对话配置历史")
+  ).toBeVisible();
+  await expect(
+    modelTable.getByText("评估实际模型")
+  ).toBeVisible();
+  await expect(modelTable.getByText("e2e-alt-model")).toBeVisible();
+  await expect(modelTable.getByText("语音")).toBeVisible();
+  await expect(modelTable.getByText("3 题")).toBeVisible();
+  await expect(modelTable.getByText("总 00:15")).toBeVisible();
+  await expect(modelTable.getByText("均 00:05")).toBeVisible();
+  await expect(
+    comparison.getByText("报告未就绪，暂不展示题目、分数或证据。")
+  ).toHaveCount(0);
+
+  const child = comparison.locator(".comparison-child");
+  await expect(child).toHaveCount(1);
+  const continueLink = child.getByRole("link", { name: "继续重练" });
+  await expect(continueLink).toHaveAttribute(
+    "href",
+    `#/rounds/${unfinishedChild.id}`
+  );
+  await expect(child.getByLabel("重练暂无反馈")).toBeVisible();
+  await expect(
+    child.getByRole("link", { name: "查看重练证据" })
+  ).toHaveCount(0);
 });
