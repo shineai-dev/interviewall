@@ -12,6 +12,7 @@ const topics = Array.from({ length: 6 }, (_, index) => ({
     index
   ]
 }));
+const failedReportRounds = new Set();
 
 const modelGateway = {
   async complete(input) {
@@ -25,6 +26,103 @@ const modelGateway = {
       payload.resume.includes("E2E_ROUTE_FAILURE")
     ) {
       throw new Error("Synthetic route failure");
+    }
+    if (input.purpose === "report") {
+      if (
+        payload.role.includes("E2E_REPORT_FAILURE") &&
+        !failedReportRounds.has(payload.roundId)
+      ) {
+        failedReportRounds.add(payload.roundId);
+        throw new Error("Synthetic report failure");
+      }
+      const questions = payload.reportTopicStates.map((topic) => {
+        const answers = payload.answers.filter(
+          (answer) => answer.topicId === topic.id
+        );
+        if (topic.status === "answered" && answers[0]) {
+          const answer = answers[0];
+          const start = answer.text.indexOf("最近一次变更");
+          const end =
+            start >= 0 ? start + "最近一次变更".length : answer.text.length;
+          return {
+            dimensions: [
+              {
+                evidence: [],
+                id: "technical_accuracy",
+                reason: "回答给出了定位和验证步骤。",
+                score: payload.roundKind === "retest" ? 3 : 4
+              },
+              {
+                evidence: [],
+                id: "communication",
+                reason: "表达清楚。",
+                score: 4
+              }
+            ],
+            evidence: [
+              {
+                answerId: answer.id,
+                end,
+                quote: answer.text.slice(start >= 0 ? start : 0, end),
+                start: start >= 0 ? start : 0
+              }
+            ],
+            gaps: [],
+            improvements: ["补上恢复指标和停止条件。"],
+            referenceAnswer: null,
+            score: payload.roundKind === "retest" ? 3 : 4,
+            strengths: ["说明了个人的定位动作。"],
+            topicId: topic.id
+          };
+        }
+        if (topic.status === "skipped") {
+          return {
+            dimensions: [],
+            evidence: answers[0]
+              ? [
+                  {
+                    answerId: answers[0].id,
+                    end: answers[0].text.length,
+                    quote: answers[0].text,
+                    start: 0
+                  }
+                ]
+              : [],
+            gaps: ["缺少共同目标和结果验证"],
+            improvements: ["按目标、分歧、决策、验证重讲。"],
+            referenceAnswer:
+              "我先对齐共同目标，再说明分歧和决策，最后用共同指标验证结果。",
+            score: null,
+            strengths: [],
+            topicId: topic.id
+          };
+        }
+        return {
+          dimensions: [],
+          evidence: [],
+          gaps: [],
+          improvements: [],
+          referenceAnswer: null,
+          score: null,
+          strengths: [],
+          topicId: topic.id
+        };
+      });
+      return JSON.stringify({
+        learningPlan: [
+          {
+            id: "practice_evidence",
+            lookAt: "复盘定位和恢复验证的原始回答",
+            practice: "用两分钟重讲一次故障处置",
+            priority: 1,
+            title: "补齐验证闭环",
+            verify: "能说清恢复指标、观测窗口和回滚边界",
+            wording: "我先用错误率和延迟确认恢复，再观察十分钟。"
+          }
+        ],
+        questions,
+        version: 1
+      });
     }
     const prompts = payload.prompts.filter(
       (prompt) => prompt.topicId === payload.currentTopicId

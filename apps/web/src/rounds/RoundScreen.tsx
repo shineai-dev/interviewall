@@ -6,6 +6,7 @@ import type {
   Route
 } from "../../../../packages/contracts/src/index.js";
 import { readSettings } from "../settings/api.js";
+import { ReportPanel } from "../reports/ReportPanel.js";
 import {
   advanceRound,
   answerPrompt,
@@ -18,6 +19,7 @@ import {
 
 interface RoundScreenProps {
   roundId: string;
+  onOpenRound: (roundId: string) => void;
   onBack: () => void;
   onOpenSettings: () => void;
 }
@@ -35,6 +37,7 @@ function nextId(prefix: string): string {
 
 export function RoundScreen({
   roundId,
+  onOpenRound,
   onBack,
   onOpenSettings
 }: RoundScreenProps) {
@@ -235,7 +238,10 @@ export function RoundScreen({
       <header className="round-header">
         <div>
           <p className="section-kicker">
-            第 {round.formalNumber} 轮 · {round.resumeVersion.versionNumber} 版简历
+            {round.roundKind === "retest"
+              ? `第 ${round.formalNumber} 轮重练`
+              : `第 ${round.formalNumber} 轮`} ·{" "}
+            {round.resumeVersion.versionNumber} 版简历
           </p>
           <h2 id="round-title">
             {currentPrompt?.topicId
@@ -286,8 +292,9 @@ export function RoundScreen({
 
       {round.versionNotice.updated ? (
         <p className="round-version-note" role="status">
-          本轮使用简历 v{round.versionNotice.currentVersionNumber}，上一轮为
-          v{round.versionNotice.previousVersionNumber}。
+          {round.roundKind === "retest"
+            ? `本轮使用简历 v${round.versionNotice.currentVersionNumber}，父轮为 v${round.versionNotice.previousVersionNumber}。`
+            : `本轮使用简历 v${round.versionNotice.currentVersionNumber}，上一轮为 v${round.versionNotice.previousVersionNumber}。`}
         </p>
       ) : null}
       {round.timing.reminderDue ? (
@@ -300,27 +307,11 @@ export function RoundScreen({
       ) : null}
 
       {round.status === "ended" ? (
-        <section className="ended-panel" aria-labelledby="ended-title">
-          <p className="section-kicker">本轮结束</p>
-          <h3 id="ended-title">已保存全部回答</h3>
-          <dl className="ended-stats">
-            <div>
-              <dt>回答</dt>
-              <dd>{round.answers.filter((item) => item.topicId).length}</dd>
-            </div>
-            <div>
-              <dt>跳过</dt>
-              <dd>
-                {round.plan?.topics.filter((topic) => topic.status === "skipped")
-                  .length ?? 0}
-              </dd>
-            </div>
-            <div>
-              <dt>用时</dt>
-              <dd>{formatElapsed(round.timing.roundElapsedMs)}</dd>
-            </div>
-          </dl>
-        </section>
+        <ReportPanel
+          round={round}
+          onOpenRound={onOpenRound}
+          onOpenSettings={onOpenSettings}
+        />
       ) : round.status === "needs_retry" ? (
         <section className="retry-panel" aria-labelledby="retry-title">
           <div>

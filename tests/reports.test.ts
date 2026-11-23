@@ -1,0 +1,1090 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+
+import type {
+  AnswerRequest,
+  CreateInterviewRequest,
+  CreateResumeRequest,
+  Interview,
+  ModelCompletionRequest,
+  ModelGateway,
+  ResumeDetail,
+  RoundControlRequest,
+  RoundDetail,
+  StartRoundRequest
+} from "../packages/contracts/src/index.js";
+import { startServer, type LocalServer } from "../apps/service/src/server.js";
+
+interface ReportStateResponse {
+  roundId: string;
+  status: "pending" | "generating" | "ready" | "failed";
+  attempt: number;
+  lastError: string | null;
+  report: Record<string, any> | null;
+}
+
+interface ReportContext {
+  answers: Array<{
+    id: string;
+    promptId: string;
+    topicId: string | null;
+    text: string;
+  }>;
+  prompts: Array<{
+    answer?: { id: string; text: string } | null;
+    id: string;
+    kind: string;
+    status: string;
+    text: string;
+    topicId: string | null;
+  }>;
+  reportTopicStates: Array<{
+    id: string;
+    objective: string;
+    status: string;
+    title: string;
+  }>;
+}
+
+class ScenarioModel implements ModelGateway {
+  readonly calls: ModelCompletionRequest[] = [];
+  readonly planContexts: Array<Record<string, any>> = [];
+  reportCalls = 0;
+  failReportAttempts = 0;
+  reportStarted!: Promise<void>;
+  releaseReport: (() => void) | undefined;
+  holdReport = false;
+  reportResolver:
+    | ((context: ReportContext) => unknown)
+    | undefined;
+  private signalReportStarted: (() => void) | undefined;
+
+  constructor(
+    private readonly topics = [
+      {
+        id: "topic_1",
+        title: "故障处置",
+        objective: "说明定位、取舍和结果"
+      },
+      {
+        id: "topic_2",
+        title: "跨团队推进",
+        objective: "说明协调、影响和验证"
+      },
+      {
+        id: "topic_3",
+        title: "容量治理",
+        objective: "说明容量模型、取舍和结果"
+      },
+      {
+        id: "topic_4",
+        title: "变更管理",
+        objective: "说明风险控制和回滚设计"
+      },
+      {
+        id: "topic_5",
+        title: "成本优化",
+        objective: "说明成本与可靠性的取舍"
+      },
+      {
+        id: "topic_6",
+        title: "复盘改进",
+        objective: "说明根因、改进和验证"
+      }
+    ]
+  ) {
+    this.reportStarted = new Promise((resolve) => {
+      this.signalReportStarted = resolve;
+    });
+  }
+
+  async complete(
+    input: ModelCompletionRequest,
+    signal: AbortSignal
+  ): Promise<string> {
+    this.calls.push(input);
+    const context = JSON.parse(
+      input.messages[1]?.content ?? "{}"
+    ) as Record<string, any>;
+
+    if (input.purpose === "plan") {
+      this.planContexts.push(context);
+      return JSON.stringify({ topics: this.topics, version: 1 });
+    }
+
+    if (input.purpose === "question") {
+      const prompts = (context.prompts ?? []) as Array<{
+        topicId: string | null;
+      }>;
+      const topicPrompts = prompts.filter(
+        (prompt) => prompt.topicId === context.currentTopicId
+      );
+      if (topicPrompts.length > 0) {
+        return JSON.stringify({ action: "complete", version: 1 });
+      }
+      const topic = (context.plan ?? []).find(
+        (item: { id: string }) => item.id === context.currentTopicId
+      );
+      return JSON.stringify({
+        action: "ask",
+        followUpNumber: 0,
+        kind: "question",
+        text: `请说明${topic?.title ?? "该主题"}中的实际决策和结果。`,
+        topicId: context.currentTopicId,
+        version: 1
+      });
+    }
+
+    if (input.purpose !== "report") {
+      throw new Error(`Unexpected model purpose: ${input.purpose}`);
+    }
+
+    this.reportCalls += 1;
+    this.signalReportStarted?.();
+    if (this.reportCalls <= this.failReportAttempts) {
+      throw new Error("Synthetic report failure");
+    }
+    if (this.holdReport && this.reportCalls === 1) {
+      await new Promise<void>((resolve, reject) => {
+        this.releaseReport = resolve;
+        signal.addEventListener(
+          "abort",
+          () => reject(new Error("Synthetic report aborted")),
+          { once: true }
+        );
+      });
+    }
+
+    const reportContext = context as unknown as ReportContext;
+    return JSON.stringify(
+      this.reportResolver
+        ? this.reportResolver(reportContext)
+        : defaultReport(reportContext)
+    );
+  }
+}
+
+let requestSequence = 0;
+const servers = new Set<LocalServer>();
+const directories: string[] = [];
+
+function nextRequestId(prefix: string): string {
+  requestSequence += 1;
+  return `${prefix}-${requestSequence}`;
+}
+
+async function createWorkspace(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "interviewall-reports-"));
+  directories.push(directory);
+  return directory;
+}
+
+async function startWorkspace(
+  dataDir: string,
+  modelGateway: ModelGateway
+): Promise<LocalServer> {
+  const server = await startServer({
+    dataDir,
+    modelGateway,
+    port: 0
+  });
+  servers.add(server);
+  return server;
+}
+
+async function callJson<T>(
+  server: LocalServer,
+  method: string,
+  path: string,
+  body?: unknown
+): Promise<{ data: T; status: number }> {
+  const response = await fetch(`${server.origin}${path}`, {
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers:
+      body === undefined ? undefined : { "Content-Type": "application/json" },
+    method
+  });
+  return {
+    data: (await response.json()) as T,
+    status: response.status
+  };
+}
+
+async function createResume(
+  server: LocalServer,
+  markdown = "# 合成候选人\n\n- 负责交易系统可靠性"
+): Promise<ResumeDetail> {
+  const input: CreateResumeRequest = {
+    markdown,
+    name: "复盘用合成简历",
+    requestId: nextRequestId("report-resume")
+  };
+  const response = await callJson<ResumeDetail>(
+    server,
+    "POST",
+    "/api/resumes",
+    input
+  );
+  expect(response.status).toBe(201);
+  return response.data;
+}
+
+async function createInterview(
+  server: LocalServer,
+  resumeId: string
+): Promise<Interview> {
+  const input: CreateInterviewRequest = {
+    jd: "负责合成交易系统的稳定性、容量和故障响应。",
+    requestId: nextRequestId("report-interview"),
+    resumeId,
+    role: "高级 SRE"
+  };
+  const response = await callJson<Interview>(
+    server,
+    "POST",
+    "/api/interviews",
+    input
+  );
+  expect(response.status).toBe(201);
+  return response.data;
+}
+
+async function startRound(
+  server: LocalServer,
+  interviewId: string,
+  ignoreHistory = false,
+  route = {
+    connectionId: "synthetic-report-route",
+    model: "synthetic-report-model"
+  }
+): Promise<RoundDetail> {
+  const input: StartRoundRequest = {
+    ignoreHistory,
+    requestId: nextRequestId("report-round"),
+    route
+  };
+  const response = await callJson<RoundDetail>(
+    server,
+    "POST",
+    `/api/interviews/${interviewId}/rounds`,
+    input
+  );
+  expect(response.status).toBe(201);
+  return response.data;
+}
+
+async function answerCurrent(
+  server: LocalServer,
+  round: RoundDetail,
+  text: string
+): Promise<RoundDetail> {
+  const promptId = round.currentPrompt?.id;
+  if (!promptId) {
+    throw new Error("Round has no current prompt");
+  }
+  const input: AnswerRequest = {
+    input: { mode: "text" },
+    requestId: nextRequestId("report-answer"),
+    text
+  };
+  const response = await callJson<RoundDetail>(
+    server,
+    "POST",
+    `/api/rounds/${round.id}/prompts/${promptId}/answer`,
+    input
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function skipCurrent(
+  server: LocalServer,
+  round: RoundDetail
+): Promise<RoundDetail> {
+  const promptId = round.currentPrompt?.id;
+  if (!promptId) {
+    throw new Error("Round has no current prompt");
+  }
+  const response = await callJson<RoundDetail>(
+    server,
+    "POST",
+    `/api/rounds/${round.id}/prompts/${promptId}/skip`,
+    { requestId: nextRequestId("report-skip") }
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function finishRound(
+  server: LocalServer,
+  roundId: string
+): Promise<RoundDetail> {
+  const response = await callJson<RoundDetail>(
+    server,
+    "POST",
+    `/api/rounds/${roundId}/finish`,
+    {
+      requestId: nextRequestId("report-finish")
+    } satisfies RoundControlRequest
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function readRound(
+  server: LocalServer,
+  roundId: string
+): Promise<RoundDetail> {
+  const response = await callJson<RoundDetail>(
+    server,
+    "GET",
+    `/api/rounds/${roundId}`
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function readReport(
+  server: LocalServer,
+  roundId: string
+): Promise<ReportStateResponse> {
+  const response = await callJson<ReportStateResponse>(
+    server,
+    "GET",
+    `/api/rounds/${roundId}/report`
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function waitForPersistedReport(
+  databasePath: string,
+  roundId: string
+): Promise<{ status: string; report_json: string | null }> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const database = new DatabaseSync(databasePath);
+    try {
+      const row = database
+        .prepare(`
+          SELECT status, report_json
+          FROM round_reports
+          WHERE round_id = ?
+        `)
+        .get(roundId) as
+        | { status: string; report_json: string | null }
+        | undefined;
+      if (row?.status === "ready") {
+        return row;
+      }
+    } finally {
+      database.close();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("Timed out waiting for persisted report");
+}
+
+async function waitForReport(
+  server: LocalServer,
+  roundId: string,
+  status: ReportStateResponse["status"]
+): Promise<ReportStateResponse> {
+  const deadline = Date.now() + 4_000;
+  let last: ReportStateResponse | undefined;
+  while (Date.now() < deadline) {
+    last = await readReport(server, roundId);
+    if (last.status === status) {
+      return last;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(
+    `Report did not reach ${status}; last state: ${JSON.stringify(last)}`
+  );
+}
+
+function defaultReport(context: ReportContext): unknown {
+  return {
+    learningPlan: [
+      {
+        id: "plan_1",
+        lookAt: "复盘定位和恢复验证的原始回答",
+        practice: "用两分钟重讲一次完整故障处置",
+        priority: 1,
+        title: "补齐验证闭环",
+        verify: "能够说清恢复指标、观测窗口和回滚边界",
+        wording: "我先用错误率和延迟确认恢复，再观察十分钟。"
+      }
+    ],
+    questions: context.reportTopicStates.map((topic) => {
+      const status = topic.status;
+      const answer = context.answers.find(
+        (item) => item.topicId === topic.id
+      );
+      if (status === "answered") {
+        return {
+          dimensions: [
+            {
+              evidence: [],
+              id: "technical_accuracy",
+              reason: "回答给出了定位步骤。",
+              score: 4
+            },
+            {
+              evidence: [],
+              id: "depth_tradeoffs",
+              reason: "取舍说明还可以更具体。",
+              score: 4
+            }
+          ],
+          evidence: [],
+          gaps: [],
+          improvements: ["补充恢复验证的具体指标。"],
+          referenceAnswer: null,
+          score: 4,
+          strengths: ["先定位变更再判断恢复。"],
+          topicId: topic.id
+        };
+      }
+      if (status === "skipped") {
+        return {
+          dimensions: [],
+          evidence: answer
+            ? [
+                {
+                  answerId: answer.id,
+                  quote: answer.text,
+                  start: 0,
+                  end: answer.text.length
+                }
+              ]
+            : [],
+          gaps: ["缺少跨团队协调和结果验证"],
+          improvements: ["按目标、分歧、决策和验证重讲。"],
+          referenceAnswer:
+            "先说共同目标，再说明分歧、你的决策、对方动作和最终验证。",
+          score: null,
+          strengths: [],
+          topicId: topic.id
+        };
+      }
+      return {
+        dimensions: [],
+        evidence: [],
+        gaps: [],
+        improvements: [],
+        referenceAnswer: null,
+        score: null,
+        strengths: [],
+        topicId: topic.id
+      };
+    }),
+    version: 1
+  };
+}
+
+async function createCoreRound(
+  server: LocalServer,
+  interviewId: string
+): Promise<{
+  firstAnswerText: string;
+  round: RoundDetail;
+}> {
+  const round = await startRound(server, interviewId);
+  const afterIntro = await answerCurrent(
+    server,
+    round,
+    "八年合成交易系统 SRE 经验，负责容量和故障处置。"
+  );
+  const firstAnswerText = "😀我会先定位最近一次变更，然后核对恢复指标。";
+  const afterFirst = await answerCurrent(server, afterIntro, firstAnswerText);
+  const topicTwo = await readRound(server, afterFirst.id);
+  const afterSkip = await skipCurrent(server, topicTwo);
+  const ended = await finishRound(server, afterSkip.id);
+  expect(ended.status).toBe("ended");
+  return { firstAnswerText, round: ended };
+}
+
+afterEach(async () => {
+  await Promise.all([...servers].map((server) => server.close()));
+  servers.clear();
+  await Promise.all(
+    directories.splice(0).map((directory) =>
+      rm(directory, { force: true, maxRetries: 3, recursive: true, retryDelay: 50 })
+    )
+  );
+});
+
+describe("round reports", () => {
+  it("scores only answered main questions and reports skipped gaps without a numeric score", async () => {
+    const model = new ScenarioModel();
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const { firstAnswerText, round } = await createCoreRound(
+      workspace,
+      interview.id
+    );
+
+    const state = await waitForReport(workspace, round.id, "ready");
+    const report = state.report!;
+    expect(report.summary).toMatchObject({
+      averageScore: 4,
+      coverage: {
+        plannedTopics: 6,
+        ratio: 1 / 6,
+        scoredQuestions: 1
+      }
+    });
+    expect(report.scores).toEqual([
+      expect.objectContaining({ score: 4, topicId: "topic_1" })
+    ]);
+    expect(report.questions).toHaveLength(6);
+    expect(report.questions[0]).toMatchObject({
+      answerText: firstAnswerText,
+      score: 4,
+      status: "answered",
+      topicId: "topic_1"
+    });
+    expect(report.questions[1]).toMatchObject({
+      gaps: ["缺少跨团队协调和结果验证"],
+      score: null,
+      status: "skipped",
+      topicId: "topic_2"
+    });
+    expect(report.questions[1].referenceAnswer).toContain("共同目标");
+    expect(report.questions.slice(2).every((question: any) => question.score === null))
+      .toBe(true);
+    expect(report.model.assessmentModel).toEqual({
+      connectionId: "synthetic-report-route",
+      model: "synthetic-report-model"
+    });
+    expect(report.model.interviewModels).toContainEqual({
+      connectionId: "synthetic-report-route",
+      model: "synthetic-report-model"
+    });
+  });
+
+  it("marks coverage pending when finishing before a topic plan exists", async () => {
+    const model = new ScenarioModel();
+    model.reportResolver = (context) => {
+      expect(context.reportTopicStates).toEqual([]);
+      return {
+        learningPlan: [
+          {
+            id: "plan_pending",
+            lookAt: "先正常完成自我介绍",
+            practice: "提交一段与岗位相关的自我介绍",
+            priority: 1,
+            title: "先建立题量计划",
+            verify: "下一轮能看到六个主题",
+            wording: "接下来请允许我用一分钟介绍相关经历。"
+          }
+        ],
+        questions: [],
+        version: 1
+      };
+    };
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const round = await startRound(workspace, interview.id);
+    await finishRound(workspace, round.id);
+
+    const state = await waitForReport(workspace, round.id, "ready");
+    expect(state.report?.summary.coverage).toEqual({
+      plannedTopics: null,
+      ratio: null,
+      scoredQuestions: 0
+    });
+    expect(state.report?.summary.averageScore).toBeNull();
+    expect(state.report?.questions).toEqual([]);
+  });
+
+  it("accepts exact UTF-16 evidence spans and downgrades forged, ambiguous, or out-of-topic evidence", async () => {
+    const model = new ScenarioModel();
+    let firstAnswerId = "";
+    let secondAnswerId = "";
+    let validStart = 0;
+    let validEnd = 0;
+    const firstAnswerText = "前文。重复证据。😀 重复证据。";
+    const secondAnswerText = "我用团队目标拆解分歧，并让双方共同验证结果。";
+
+    model.reportResolver = (context) => {
+      const firstAnswer = context.answers.find(
+        (answer) => answer.topicId === "topic_1"
+      )!;
+      const secondAnswer = context.answers.find(
+        (answer) => answer.topicId === "topic_2"
+      )!;
+      firstAnswerId = firstAnswer.id;
+      secondAnswerId = secondAnswer.id;
+      validStart = firstAnswer.text.lastIndexOf("重复证据");
+      validEnd = validStart + "重复证据".length;
+      const base = defaultReport(context) as {
+        learningPlan: unknown[];
+        questions: Array<Record<string, any>>;
+        version: number;
+      };
+      const first = base.questions.find(
+        (question) => question.topicId === "topic_1"
+      )!;
+      const second = base.questions.find(
+        (question) => question.topicId === "topic_2"
+      )!;
+      first.score = 4;
+      first.evidence = [
+        {
+          answerId: firstAnswer.id,
+          end: validEnd,
+          quote: "重复证据",
+          start: validStart
+        },
+        {
+          answerId: firstAnswer.id,
+          end: 999,
+          quote: "重复证据",
+          start: 998
+        },
+        {
+          answerId: firstAnswer.id,
+          quote: "不存在的引文"
+        },
+        {
+          answerId: "answer_forged",
+          quote: "伪造回答"
+        },
+        {
+          answerId: firstAnswer.id,
+          quote: "重复证据"
+        },
+        {
+          answerId: secondAnswer.id,
+          end: 4,
+          quote: secondAnswer.text.slice(0, 4),
+          start: 0
+        }
+      ];
+      first.dimensions = [
+        {
+          evidence: [],
+          id: "technical_accuracy",
+          reason: "事实和步骤准确。",
+          score: 5
+        },
+        {
+          evidence: [],
+          id: "communication",
+          reason: "表达清楚。",
+          score: 2
+        }
+      ];
+      second.score = 2;
+      second.evidence = [
+        {
+          answerId: secondAnswer.id,
+          end: secondAnswer.text.length,
+          quote: secondAnswer.text,
+          start: 0
+        }
+      ];
+      second.dimensions = [
+        {
+          evidence: [],
+          id: "technical_accuracy",
+          reason: "技术细节有限。",
+          score: 3
+        },
+        {
+          evidence: [],
+          id: "communication",
+          reason: "无效维度分。",
+          score: 9
+        }
+      ];
+      const unasked = base.questions.find(
+        (question) => question.topicId === "topic_3"
+      )!;
+      unasked.dimensions = [
+        {
+          evidence: [],
+          id: "communication",
+          reason: "未作答题不应保留维度分。",
+          score: 5
+        }
+      ];
+      return base;
+    };
+
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    let round = await startRound(workspace, interview.id);
+    round = await answerCurrent(
+      workspace,
+      round,
+      "八年合成交易系统 SRE 经验。"
+    );
+    round = await answerCurrent(workspace, round, firstAnswerText);
+    round = await answerCurrent(workspace, round, secondAnswerText);
+    await finishRound(workspace, round.id);
+
+    const state = await waitForReport(workspace, round.id, "ready");
+    const report = state.report!;
+    expect(firstAnswerId).not.toBe("");
+    expect(secondAnswerId).not.toBe("");
+    expect(report.summary.averageScore).toBe(3);
+    expect(report.summary.coverage).toMatchObject({
+      plannedTopics: 6,
+      scoredQuestions: 2
+    });
+    expect(report.summary.dimensions).toEqual([
+      {
+        averageScore: 4,
+        id: "technical_accuracy",
+        label: "技术准确性",
+        scoredQuestions: 2
+      },
+      {
+        averageScore: 2,
+        id: "communication",
+        label: "表达",
+        scoredQuestions: 1
+      }
+    ]);
+    expect(report.questions[0].evidence).toEqual([
+      {
+        answerId: firstAnswerId,
+        end: validEnd,
+        quote: "重复证据",
+        start: validStart
+      }
+    ]);
+    expect(report.questions[0].notes.length).toBeGreaterThan(0);
+    expect(report.questions[0].notes.join(" ")).toContain("题级");
+    expect(report.questions[2].score).toBeNull();
+    expect(report.questions[2].dimensions).toEqual([]);
+  });
+
+  it("persists failure and retries the same ended round report", async () => {
+    const model = new ScenarioModel();
+    model.failReportAttempts = 1;
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const { round } = await createCoreRound(workspace, interview.id);
+
+    const failed = await waitForReport(workspace, round.id, "failed");
+    expect(failed).toMatchObject({
+      attempt: 1,
+      lastError: "REPORT_GENERATION_FAILED"
+    });
+
+    const retried = await callJson<ReportStateResponse>(
+      workspace,
+      "POST",
+      `/api/rounds/${round.id}/report`,
+      { requestId: nextRequestId("retry-report") }
+    );
+    expect(retried.status).toBe(200);
+    expect(retried.data).toMatchObject({
+      attempt: 2,
+      status: "ready"
+    });
+    const readBack = await readReport(workspace, round.id);
+    expect(readBack.status).toBe("ready");
+    expect(model.reportCalls).toBe(2);
+  });
+
+  it("coalesces concurrent report requests and recovers an interrupted claim after restart", async () => {
+    const dataDir = await createWorkspace();
+    const firstModel = new ScenarioModel();
+    firstModel.holdReport = true;
+    const firstServer = await startWorkspace(dataDir, firstModel);
+    const resume = await createResume(firstServer);
+    const interview = await createInterview(firstServer, resume.id);
+    const { round } = await createCoreRound(firstServer, interview.id);
+    await firstModel.reportStarted;
+
+    const generating = await waitForReport(
+      firstServer,
+      round.id,
+      "generating"
+    );
+    expect(generating.attempt).toBe(1);
+    const concurrent = await Promise.all([
+      callJson<ReportStateResponse>(
+        firstServer,
+        "POST",
+        `/api/rounds/${round.id}/report`,
+        { requestId: nextRequestId("concurrent-report-a") }
+      ),
+      callJson<ReportStateResponse>(
+        firstServer,
+        "POST",
+        `/api/rounds/${round.id}/report`,
+        { requestId: nextRequestId("concurrent-report-b") }
+      )
+    ]);
+    expect(concurrent.every((response) => response.status === 200)).toBe(true);
+    expect(firstModel.reportCalls).toBe(1);
+
+    await firstServer.close();
+    servers.delete(firstServer);
+    const secondModel = new ScenarioModel();
+    const secondServer = await startWorkspace(dataDir, secondModel);
+    const recovered = await waitForReport(secondServer, round.id, "ready");
+    expect(recovered.report?.roundId).toBe(round.id);
+    expect(secondModel.reportCalls).toBe(1);
+  });
+
+  it("creates durable report state for an ended round missing a report row", async () => {
+    const dataDir = await createWorkspace();
+    const firstModel = new ScenarioModel();
+    const firstServer = await startWorkspace(dataDir, firstModel);
+    const resume = await createResume(firstServer);
+    const interview = await createInterview(firstServer, resume.id);
+    const { round } = await createCoreRound(firstServer, interview.id);
+    await waitForReport(firstServer, round.id, "ready");
+    await firstServer.close();
+    servers.delete(firstServer);
+
+    const database = new DatabaseSync(
+      join(dataDir, "interviewall.sqlite")
+    );
+    database
+      .prepare("DELETE FROM round_reports WHERE round_id = ?")
+      .run(round.id);
+    database.close();
+
+    const secondModel = new ScenarioModel();
+    const secondServer = await startWorkspace(dataDir, secondModel);
+    const persisted = await waitForPersistedReport(
+      join(dataDir, "interviewall.sqlite"),
+      round.id
+    );
+    expect(persisted.status).toBe("ready");
+    expect(JSON.parse(persisted.report_json!)).toMatchObject({
+      roundId: round.id,
+      status: "ready"
+    });
+    expect(secondModel.reportCalls).toBe(1);
+    const state = await readReport(secondServer, round.id);
+    expect(state.status).toBe("ready");
+  });
+});
+
+describe("retests and bounded planning context", () => {
+  it("starts a selected child topic without an intro, pins the latest resume, and leaves formal number 2 intact", async () => {
+    const model = new ScenarioModel();
+    model.reportResolver = (context) => {
+      const base = defaultReport(context) as {
+        learningPlan: unknown[];
+        questions: Array<Record<string, any>>;
+        version: number;
+      };
+      if (context.reportTopicStates.length === 1) {
+        const only = base.questions[0]!;
+        only.score = 3;
+        only.dimensions = [];
+      }
+      return base;
+    };
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(
+      workspace,
+      "# 合成候选人\n\n- 交易系统可靠性 v1"
+    );
+    const interview = await createInterview(workspace, resume.id);
+    const { round: parentRound } = await createCoreRound(
+      workspace,
+      interview.id
+    );
+    const parentState = await waitForReport(
+      workspace,
+      parentRound.id,
+      "ready"
+    );
+    expect(parentState.report?.questions[1].status).toBe("skipped");
+
+    const savedResume = await callJson<ResumeDetail>(
+      workspace,
+      "POST",
+      `/api/resumes/${resume.id}/versions`,
+      {
+        baseVersionId: resume.versions[0]!.id,
+        markdown: "# 合成候选人\n\n- 交易系统可靠性 v2",
+        requestId: nextRequestId("retest-resume-v2")
+      }
+    );
+    expect(savedResume.status).toBe(200);
+
+    const child = await callJson<RoundDetail>(
+      workspace,
+      "POST",
+      `/api/rounds/${parentRound.id}/retest`,
+      {
+        questionIds: ["topic_2"],
+        requestId: nextRequestId("start-retest"),
+        route: {
+          connectionId: "retest-route",
+          model: "retest-model"
+        }
+      }
+    );
+    expect(child.status).toBe(200);
+    expect(child.data).toMatchObject({
+      formalNumber: parentRound.formalNumber,
+      parentRoundId: parentRound.id,
+      roundKind: "retest",
+      route: {
+        connectionId: "retest-route",
+        model: "retest-model"
+      },
+      status: "awaiting_answer"
+    });
+    expect(child.data.plan?.topics).toEqual([
+      expect.objectContaining({
+        id: "topic_2",
+        objective: "说明协调、影响和验证",
+        title: "跨团队推进"
+      })
+    ]);
+    expect(child.data.prompts.some((prompt) => prompt.kind === "intro")).toBe(
+      false
+    );
+    expect(child.data.currentPrompt?.topicId).toBe("topic_2");
+    expect(child.data.resumeVersion.versionNumber).toBe(2);
+    expect(child.data.versionNotice).toMatchObject({
+      currentVersionNumber: 2,
+      previousVersionNumber: 1,
+      updated: true
+    });
+
+    const answeredChild = await answerCurrent(
+      workspace,
+      child.data,
+      "我先对齐共同目标，再拆解分歧并共同验证结果。"
+    );
+    const endedChild = await finishRound(workspace, answeredChild.id);
+    expect(endedChild.status).toBe("ended");
+    const childReport = await waitForReport(workspace, child.data.id, "ready");
+    expect(childReport.report).toMatchObject({
+      questions: [
+        expect.objectContaining({
+          score: 3,
+          status: "answered",
+          topicId: "topic_2"
+        })
+      ],
+      roundId: child.data.id,
+      summary: {
+        averageScore: 3,
+        coverage: {
+          plannedTopics: 1,
+          ratio: 1,
+          scoredQuestions: 1
+        }
+      }
+    });
+
+    const formalTwo = await startRound(workspace, interview.id);
+    expect(formalTwo.formalNumber).toBe(2);
+    expect(formalTwo.roundKind).toBe("formal");
+    expect(formalTwo.parentRoundId).toBeNull();
+  });
+
+  it("gives planning prior report summaries but leaves report scoring isolated to the current round", async () => {
+    const model = new ScenarioModel();
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const { round: firstRound } = await createCoreRound(
+      workspace,
+      interview.id
+    );
+    await waitForReport(workspace, firstRound.id, "ready");
+
+    const secondRound = await startRound(workspace, interview.id);
+    const secondAfterIntro = await answerCurrent(
+      workspace,
+      secondRound,
+      "第二轮合成自我介绍，只描述本轮材料。"
+    );
+    expect(model.planContexts).toHaveLength(2);
+    const planningContext = model.planContexts[1]!;
+    expect(planningContext.reportSummaries).toEqual([
+      expect.objectContaining({
+        roundId: firstRound.id,
+        weakTopics: expect.arrayContaining([
+          expect.objectContaining({
+            status: "skipped",
+            title: "跨团队推进"
+          })
+        ])
+      })
+    ]);
+
+    const secondQuestion = await readRound(workspace, secondAfterIntro.id);
+    const secondAnswered = await answerCurrent(
+      workspace,
+      secondQuestion,
+      "第二轮原文：我用错误率和延迟确认恢复。"
+    );
+    await finishRound(workspace, secondAnswered.id);
+    await waitForReport(workspace, secondRound.id, "ready");
+    const reportCall = model.calls.filter(
+      (call) => call.purpose === "report"
+    )[1]!;
+    const reportContext = JSON.parse(
+      reportCall.messages[1]!.content
+    ) as Record<string, unknown>;
+    expect(JSON.stringify(reportContext)).toContain(
+      "第二轮原文：我用错误率和延迟确认恢复。"
+    );
+    expect(JSON.stringify(reportContext)).not.toContain(
+      "😀我会先定位最近一次变更"
+    );
+    expect(reportContext).not.toHaveProperty("reportSummaries");
+
+    const ignoreModel = new ScenarioModel();
+    const ignoreServer = await startWorkspace(
+      await createWorkspace(),
+      ignoreModel
+    );
+    const ignoreResume = await createResume(
+      ignoreServer,
+      "# 合成候选人\n\n本轮允许使用的简历材料"
+    );
+    const ignoreInterview = await createInterview(
+      ignoreServer,
+      ignoreResume.id
+    );
+    let ignored = await startRound(ignoreServer, ignoreInterview.id);
+    ignored = await answerCurrent(
+      ignoreServer,
+      ignored,
+      "前轮秘密回答 MUST_NOT_ENTER_PLAN"
+    );
+    await skipCurrent(ignoreServer, ignored);
+    const ignoredEnded = await finishRound(ignoreServer, ignored.id);
+    await waitForReport(ignoreServer, ignoredEnded.id, "ready");
+
+    const cleanRound = await startRound(ignoreServer, ignoreInterview.id, true);
+    await answerCurrent(
+      ignoreServer,
+      cleanRound,
+      "清空历史的自我介绍。"
+    );
+    const cleanPlanContext = ignoreModel.planContexts[1]!;
+    expect(cleanPlanContext.history).toEqual([]);
+    expect(cleanPlanContext.reportSummaries).toEqual([]);
+    expect(JSON.stringify(cleanPlanContext)).not.toContain(
+      "MUST_NOT_ENTER_PLAN"
+    );
+  });
+});

@@ -63,7 +63,7 @@ test("creates and resumes a one-question-at-a-time interview", async ({
   expect(agentDraftPayload?.apiKey).toBeUndefined();
 
   await page.getByRole("tab", { name: "面试" }).click();
-  await expect(page.getByRole("heading", { name: "还没有面试记录" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "面试" })).toBeVisible();
   await page.getByRole("tab", { name: "简历" }).click();
 
   await page.getByRole("button", { name: "开始模拟" }).click();
@@ -276,7 +276,7 @@ test("starts the next formal round on the same interview and latest resume", asy
 
   page.once("dialog", (dialog) => void dialog.accept());
   await page.getByRole("button", { name: "结束本轮" }).click();
-  await expect(page.getByRole("heading", { name: "已保存全部回答" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "本轮复盘" })).toBeVisible();
 
   await page.getByRole("tab", { name: "简历" }).click();
   const editor = page.getByLabel("简历 Markdown 正文");
@@ -285,7 +285,11 @@ test("starts the next formal round on the same interview and latest resume", asy
   await expect(page.getByText(/已保存为 v2/)).toBeVisible();
 
   await page.getByRole("tab", { name: "面试" }).click();
-  await page.getByRole("button", { name: "开新一轮" }).click();
+  await page
+    .locator(".interview-card")
+    .filter({ hasText: "复用面试 SRE" })
+    .getByRole("button", { name: "开新一轮" })
+    .click();
   await expect(
     page.getByRole("heading", { name: "开始新一轮" })
   ).toBeVisible();

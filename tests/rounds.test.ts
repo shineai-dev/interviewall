@@ -975,7 +975,10 @@ describe("interviews and recoverable rounds", () => {
     expect(
       finished.data.plan?.topics.map((topic) => topic.status)
     ).toEqual(["unasked", "unasked"]);
-    expect(recoveryModel.calls).toHaveLength(0);
+    expect(recoveryModel.questionCalls).toBe(0);
+    expect(recoveryModel.calls.map((call) => call.purpose)).toEqual([
+      "report"
+    ]);
   });
 
   it("ignores a late model result after the round is finished", async () => {

@@ -19,6 +19,7 @@ import {
 import { createInterviewStore } from "./interviews.js";
 import { createResumeStore } from "./resumes.js";
 import { createRoundStore } from "./rounds.js";
+import { createReportStore } from "./reports.js";
 import {
   openProviderSettings,
   ProviderGateway,
@@ -128,9 +129,15 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     settings: providerSettings,
     timeoutMs: options.providerTimeoutMs
   });
+  const modelGateway = options.modelGateway ?? providerGateway;
   const rounds = createRoundStore(database, {
     ownerId: LOCAL_OWNER_ID,
-    modelGateway: options.modelGateway ?? providerGateway,
+    modelGateway,
+    now: options.now,
+    newId: options.newId
+  });
+  const reports = createReportStore(database, rounds, modelGateway, {
+    ownerId: LOCAL_OWNER_ID,
     now: options.now,
     newId: options.newId
   });
@@ -140,6 +147,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     resumes,
     interviews,
     rounds,
+    reports,
     providerGateway,
     providerSettings
   });
@@ -187,6 +195,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
   try {
     localPort = await listenOnLoopback(server, options.port);
   } catch (error) {
+    await reports.close();
     await rounds.close();
     await providerGateway.close();
     database.close();
@@ -196,6 +205,9 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
   const origin = `http://127.0.0.1:${localPort}`;
   let closePromise: Promise<void> | undefined;
   const recovery = rounds.recoverPendingActions().catch(() => undefined);
+  const reportRecovery = recovery
+    .then(() => reports.recoverPendingReports())
+    .catch(() => undefined);
 
   return {
     origin,
@@ -205,9 +217,11 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     },
     close() {
       closePromise ??= closeServer(server, database, async () => {
+        await reports.close();
         await rounds.close();
         await providerGateway.close();
         await recovery;
+        await reportRecovery;
       });
       return closePromise;
     }

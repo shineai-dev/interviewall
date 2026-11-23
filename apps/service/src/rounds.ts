@@ -23,6 +23,7 @@ import type {
   RoundTopic,
   Route,
   SkipRequest,
+  StartRetestRequest,
   StartRoundRequest,
   SwitchRoundRouteRequest
 } from "../../../packages/contracts/src/index.js";
@@ -30,7 +31,8 @@ import type { LocalDatabase } from "./db.js";
 import {
   buildInterviewPlanMessages,
   buildInterviewQuestionMessages,
-  FIXED_INTRO
+  FIXED_INTRO,
+  type InterviewPlanReportSummary
 } from "./interviewer.js";
 import {
   isRoundReminderDue,
@@ -52,7 +54,9 @@ interface ReceiptRow {
 interface RoundRow {
   id: string;
   interview_id: string;
+  round_type: "formal" | "retest";
   formal_number: number;
+  parent_round_id: string | null;
   snapshot_version_id: string;
   history_base_version_id: string;
   previous_formal_round_id: string | null;
@@ -239,6 +243,35 @@ function normalizeRoute(route: Route): Route {
     connectionId: route.connectionId.trim(),
     model: route.model.trim()
   };
+}
+
+function normalizeQuestionIds(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw new RoundServiceError(
+      400,
+      "INVALID_ROUND_INPUT",
+      "questionIds must be an array"
+    );
+  }
+  const ids = value.map((item) => {
+    assertNonEmpty(item, "questionIds[]");
+    return item.trim();
+  });
+  if (ids.length < 1 || ids.length > 6) {
+    throw new RoundServiceError(
+      400,
+      "INVALID_ROUND_INPUT",
+      "questionIds must contain between 1 and 6 topics"
+    );
+  }
+  if (new Set(ids).size !== ids.length) {
+    throw new RoundServiceError(
+      400,
+      "INVALID_ROUND_INPUT",
+      "questionIds must be unique"
+    );
+  }
+  return ids;
 }
 
 function hashRequest(value: unknown): string {
@@ -490,9 +523,13 @@ export class RoundStore {
   private parseReceiptDetail(receipt: ReceiptRow): RoundDetail {
     const detail = JSON.parse(receipt.result_json) as RoundDetail & {
       routeHistory?: RoundRouteChange[];
+      roundKind?: RoundDetail["roundKind"];
+      parentRoundId?: string | null;
     };
     return {
       ...detail,
+      roundKind: detail.roundKind === "retest" ? "retest" : "formal",
+      parentRoundId: detail.parentRoundId ?? null,
       routeHistory: Array.isArray(detail.routeHistory)
         ? detail.routeHistory
         : []
@@ -538,7 +575,9 @@ export class RoundStore {
         SELECT
           id,
           interview_id,
+          round_type,
           formal_number,
+          parent_round_id,
           snapshot_version_id,
           history_base_version_id,
           previous_formal_round_id,
@@ -825,6 +864,8 @@ export class RoundStore {
     return {
       id: round.id,
       interviewId: round.interview_id,
+      roundKind: round.round_type,
+      parentRoundId: round.parent_round_id,
       status: round.status,
       formalNumber: round.formal_number,
       route: {
@@ -961,6 +1002,8 @@ export class RoundStore {
           SELECT id, snapshot_version_id, formal_number
           FROM interview_rounds
           WHERE interview_id = ? AND owner_id = ?
+            AND round_type = 'formal'
+            AND parent_round_id IS NULL
           ORDER BY formal_number DESC
           LIMIT 1
         `)
@@ -1076,6 +1119,211 @@ export class RoundStore {
       this.writeReceipt(
         database,
         "start_round",
+        input.requestId,
+        hash,
+        detail,
+        now
+      );
+      return detail;
+    });
+  }
+
+  createRetest(input: StartRetestRequest): RoundDetail {
+    assertNonEmpty(input.parentRoundId, "parentRoundId");
+    const route = normalizeRoute(input.route);
+    const questionIds = normalizeQuestionIds(input.questionIds);
+    assertRequestId(input.requestId);
+    const normalized = {
+      parentRoundId: input.parentRoundId,
+      questionIds,
+      route
+    };
+    const hash = hashRequest(normalized);
+
+    return this.database.transaction((database) => {
+      const receipt = this.readReceipt(
+        database,
+        "start_retest",
+        input.requestId
+      );
+      if (receipt) {
+        this.assertReceiptMatches(receipt, hash);
+        return this.parseReceiptDetail(receipt);
+      }
+
+      const parent = this.requireRound(database, input.parentRoundId);
+      if (parent.ended_at === null || parent.status !== "ended") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "Only an ended formal round can start a retest"
+        );
+      }
+      if (parent.round_type !== "formal" || parent.parent_round_id !== null) {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "A retest must start from a formal round"
+        );
+      }
+
+      const context = database
+        .prepare(`
+          SELECT
+            interview.id,
+            interview.resume_id,
+            interview.role,
+            interview.company,
+            interview.jd,
+            interview.compensation,
+            interview.initial_version_id,
+            resume.latest_version_id
+          FROM interviews AS interview
+          JOIN resumes AS resume
+            ON resume.id = interview.resume_id
+           AND resume.owner_id = interview.owner_id
+          WHERE interview.id = ? AND interview.owner_id = ?
+        `)
+        .get(parent.interview_id, this.ownerId) as
+        | InterviewContextRow
+        | undefined;
+      if (!context) {
+        throw new RoundServiceError(
+          404,
+          "INTERVIEW_NOT_FOUND",
+          "Interview not found in this local workspace"
+        );
+      }
+
+      const parentTopics = this.readTopics(database, parent.id);
+      const topicById = new Map(parentTopics.map((topic) => [topic.id, topic]));
+      const selectedTopics = questionIds.map((topicId) => {
+        const topic = topicById.get(topicId);
+        if (!topic) {
+          throw new RoundServiceError(
+            400,
+            "INVALID_ROUND_INPUT",
+            "questionIds must reference topics from the parent round"
+          );
+        }
+        return topic;
+      });
+      if (selectedTopics.length === 0) {
+        throw new RoundServiceError(
+          400,
+          "INVALID_ROUND_INPUT",
+          "At least one parent topic is required"
+        );
+      }
+
+      const now = readClock(this.now);
+      const roundId = `round_${this.newId()}`;
+      database
+        .prepare(`
+          INSERT INTO interview_rounds (
+            id,
+            owner_id,
+            interview_id,
+            round_type,
+            formal_number,
+            parent_round_id,
+            snapshot_version_id,
+            history_base_version_id,
+            previous_formal_round_id,
+            route_connection_id,
+            route_model,
+            conversation_id,
+            ignore_history,
+            status,
+            paused_from_status,
+            current_prompt_id,
+            plan_generated_at,
+            started_at,
+            ended_at,
+            paused_at,
+            paused_total_ms,
+            state_version,
+            created_at,
+            updated_at
+          )
+          VALUES (
+            ?, ?, ?, 'retest', ?, ?, ?, ?, ?, ?, ?, ?, 1, 'generating',
+            NULL, NULL, ?, ?, NULL, NULL, 0, 1, ?, ?
+          )
+        `)
+        .run(
+          roundId,
+          this.ownerId,
+          parent.interview_id,
+          parent.formal_number,
+          parent.id,
+          context.latest_version_id,
+          parent.snapshot_version_id,
+          parent.id,
+          route.connectionId,
+          route.model,
+          `conversation_${this.newId()}`,
+          now,
+          now,
+          now,
+          now
+        );
+
+      const insertTopic = database.prepare(`
+        INSERT INTO round_topics (
+          id,
+          owner_id,
+          round_id,
+          ordinal,
+          title,
+          objective,
+          created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      selectedTopics.forEach((topic, index) => {
+        insertTopic.run(
+          topic.id,
+          this.ownerId,
+          roundId,
+          index + 1,
+          topic.title,
+          topic.objective,
+          now
+        );
+      });
+
+      database
+        .prepare(`
+          INSERT INTO round_generation_jobs (
+            round_id,
+            owner_id,
+            stage,
+            status,
+            topic_id,
+            after_prompt_id,
+            request_id,
+            token,
+            owner_instance_id,
+            lease_expires_at,
+            attempt,
+            last_error,
+            updated_at
+          )
+          VALUES (?, ?, 'question', 'pending', ?, NULL, ?, NULL, NULL, NULL, 0, NULL, ?)
+        `)
+        .run(
+          roundId,
+          this.ownerId,
+          selectedTopics[0]!.id,
+          `generation_${this.newId()}`,
+          now
+        );
+
+      const detail = this.readDetail(database, roundId);
+      this.writeReceipt(
+        database,
+        "start_retest",
         input.requestId,
         hash,
         detail,
@@ -1255,7 +1503,11 @@ export class RoundStore {
           SELECT id
           FROM interview_rounds
           WHERE interview_id = ? AND owner_id = ?
-          ORDER BY formal_number DESC, id ASC
+          ORDER BY
+            formal_number DESC,
+            CASE WHEN parent_round_id IS NULL THEN 0 ELSE 1 END,
+            created_at DESC,
+            id ASC
         `)
         .all(interviewId, this.ownerId) as Array<{ id: string }>;
       const now = readClock(this.now);
@@ -2432,6 +2684,66 @@ export class RoundStore {
                   this.ownerId
                 )
             );
+      const reportSummaries: InterviewPlanReportSummary[] =
+        round.ignore_history === 1
+          ? []
+          : this.database.transaction((database) =>
+              (
+                database
+                  .prepare(`
+                    SELECT report.round_id, report.report_json
+                    FROM round_reports AS report
+                    JOIN interview_rounds AS previous
+                      ON previous.id = report.round_id
+                     AND previous.owner_id = report.owner_id
+                    WHERE previous.interview_id = ?
+                      AND previous.id <> ?
+                      AND previous.formal_number < ?
+                      AND previous.parent_round_id IS NULL
+                      AND previous.owner_id = ?
+                      AND report.status = 'ready'
+                      AND report.report_json IS NOT NULL
+                    ORDER BY previous.formal_number DESC
+                    LIMIT 6
+                  `)
+                  .all(
+                    round.interview_id,
+                    round.id,
+                    round.formal_number,
+                    this.ownerId
+                  ) as Array<{ round_id: string; report_json: string }>
+              ).map((row) => {
+                const parsed = JSON.parse(row.report_json) as {
+                  questions?: Array<{
+                    topicId: string;
+                    title: string;
+                    objective: string;
+                    status: string;
+                    score: number | null;
+                    gaps: string[];
+                    improvements: string[];
+                  }>;
+                };
+                return {
+                  roundId: row.round_id,
+                  weakTopics: (parsed.questions ?? [])
+                    .filter(
+                      (question) =>
+                        question.status !== "answered" ||
+                        (question.score !== null && question.score <= 3) ||
+                        question.gaps.length > 0 ||
+                        question.improvements.length > 0
+                    )
+                    .map((question) => ({
+                      id: question.topicId,
+                      title: question.title,
+                      objective: question.objective,
+                      status: question.status,
+                      gaps: question.gaps
+                    }))
+                };
+              })
+            );
 
       return buildInterviewPlanMessages({
         company: interview.company,
@@ -2444,6 +2756,7 @@ export class RoundStore {
           (answer) => answer.topicId === null
         )?.text,
         jd: interview.jd,
+        reportSummaries,
         resume: detail.resumeVersion.markdown,
         resumeVersion: detail.resumeVersion.versionNumber,
         role: interview.role

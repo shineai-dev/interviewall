@@ -1,0 +1,1173 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import {
+  REPORT_DIMENSIONS,
+  REPORT_RUBRIC_VERSION,
+  type InterviewReport,
+  type ModelCompletionRequest,
+  type ModelGateway,
+  type ReportDimensionId,
+  type ReportDimensionScore,
+  type ReportDimensionSummary,
+  type ReportEvidence,
+  type ReportIntroduction,
+  type ReportLearningAction,
+  type ReportPrompt,
+  type ReportQuestion,
+  type ReportState,
+  type ReportStatus,
+  type Route,
+  type RoundDetail,
+  type RoundPrompt,
+  type RoundTopic,
+  type StartRetestRequest
+} from "../../../packages/contracts/src/index.js";
+import type { LocalDatabase } from "./db.js";
+import {
+  buildInterviewReportMessages,
+  type InterviewReportContext
+} from "./interviewer.js";
+import { type RoundStore } from "./rounds.js";
+import { readClock, type Clock } from "./timing.js";
+
+const REPORT_LEASE_MS = 120_000;
+const INVALID_EVIDENCE_NOTE =
+  "部分引文未通过本题原文校验，已改为题级建议。";
+
+interface ReportRow {
+  round_id: string;
+  status: ReportStatus;
+  request_id: string;
+  conversation_id: string;
+  assessment_connection_id: string;
+  assessment_model: string;
+  token: string | null;
+  owner_instance_id: string | null;
+  lease_expires_at: number | null;
+  attempt: number;
+  last_error: string | null;
+  report_json: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RoundContext {
+  role: string;
+  company: string | null;
+  jd: string | null;
+}
+
+export type ReportServiceErrorCode =
+  | "REPORT_NOT_FOUND"
+  | "REPORT_ROUND_NOT_ENDED"
+  | "REPORT_NOT_READY"
+  | "INVALID_REPORT_INPUT"
+  | "REPORT_STATE_CONFLICT";
+
+export class ReportServiceError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: ReportServiceErrorCode,
+    message: string,
+    readonly details?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = "ReportServiceError";
+  }
+}
+
+class ReportModelOutputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReportModelOutputError";
+  }
+}
+
+export interface ReportStoreOptions {
+  ownerId: string;
+  now?: Clock;
+  newId?: () => string;
+}
+
+function hashRequest(value: unknown): string {
+  return createHash("sha256")
+    .update(JSON.stringify(value), "utf8")
+    .digest("hex");
+}
+
+function parseObject(raw: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ReportModelOutputError("Report output must be valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new ReportModelOutputError("Report output must be a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function readStringArray(value: unknown, field: string): string[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new ReportModelOutputError(`${field} must be an array`);
+  }
+  return value.map((item) => {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new ReportModelOutputError(`${field} must contain non-empty text`);
+    }
+    return item.trim();
+  });
+}
+
+function readOptionalText(value: unknown, field: string): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ReportModelOutputError(`${field} must be non-empty text or null`);
+  }
+  return value.trim();
+}
+
+function readRequiredText(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ReportModelOutputError(`${field} must be non-empty text`);
+  }
+  return value.trim();
+}
+
+function average(values: readonly number[]): number | null {
+  if (values.length === 0) {
+    return null;
+  }
+  const total = values.reduce((sum, value) => sum + value, 0);
+  return Math.round((total / values.length) * 100) / 100;
+}
+
+function uniqueRoutes(routes: readonly Route[]): Route[] {
+  const seen = new Set<string>();
+  return routes.filter((route) => {
+    const key = `${route.connectionId}\u0000${route.model}`;
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
+
+function interviewRoutes(detail: RoundDetail): Route[] {
+  const routes: Route[] = [];
+  if (detail.routeHistory.length > 0) {
+    routes.push(detail.routeHistory[0]!.fromRoute);
+  }
+  for (const change of detail.routeHistory) {
+    routes.push(change.toRoute);
+  }
+  routes.push(detail.route);
+  return uniqueRoutes(routes);
+}
+
+function reportPrompt(
+  prompt: RoundPrompt
+): ReportPrompt {
+  return {
+    id: prompt.id,
+    kind: prompt.kind,
+    text: prompt.text,
+    status: prompt.status,
+    shownAt: prompt.shownAt,
+    submittedAt: prompt.submittedAt,
+    elapsedMs: prompt.answer?.elapsedMs ?? null,
+    answerId: prompt.answer?.id ?? null,
+    answerText: prompt.answer?.text ?? null
+  };
+}
+
+function sourceQuestions(detail: RoundDetail): ReportQuestion[] {
+  const topics = detail.plan?.topics ?? [];
+  return topics.map((topic) => {
+    const prompts = detail.prompts
+      .filter((prompt) => prompt.topicId === topic.id)
+      .map(reportPrompt);
+    const mainPrompt =
+      prompts.find((prompt) => prompt.kind === "question") ?? prompts[0];
+    return {
+      topicId: topic.id,
+      title: topic.title,
+      objective: topic.objective,
+      status: topic.status,
+      prompts,
+      answerId: mainPrompt?.answerId ?? null,
+      answerText: mainPrompt?.answerText ?? null,
+      score: null,
+      dimensions: [],
+      strengths: [],
+      improvements: [],
+      referenceAnswer: null,
+      gaps: [],
+      notes: [],
+      evidence: []
+    };
+  });
+}
+
+function evidenceForQuestion(
+  value: unknown,
+  detail: RoundDetail,
+  topicId: string | null
+): { evidence: ReportEvidence[]; invalid: boolean } {
+  if (value === undefined) {
+    return { evidence: [], invalid: false };
+  }
+  if (!Array.isArray(value)) {
+    return { evidence: [], invalid: true };
+  }
+
+  const answers = new Map(
+    detail.answers.map((answer) => [answer.id, answer] as const)
+  );
+  const accepted: ReportEvidence[] = [];
+  const seen = new Set<string>();
+  let invalid = false;
+
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      invalid = true;
+      continue;
+    }
+    const evidence = entry as Record<string, unknown>;
+    if (
+      typeof evidence.answerId !== "string" ||
+      typeof evidence.quote !== "string" ||
+      evidence.quote.length === 0
+    ) {
+      invalid = true;
+      continue;
+    }
+    const answer = answers.get(evidence.answerId);
+    if (!answer || answer.topicId !== topicId) {
+      invalid = true;
+      continue;
+    }
+
+    let start: number | null = null;
+    let end: number | null = null;
+    if (
+      Number.isInteger(evidence.start) &&
+      Number.isInteger(evidence.end)
+    ) {
+      start = evidence.start as number;
+      end = evidence.end as number;
+      if (
+        start < 0 ||
+        end <= start ||
+        end > answer.text.length ||
+        answer.text.slice(start, end) !== evidence.quote
+      ) {
+        invalid = true;
+        continue;
+      }
+    } else if (evidence.start === undefined && evidence.end === undefined) {
+      const matches: number[] = [];
+      let cursor = 0;
+      while (cursor <= answer.text.length) {
+        const found = answer.text.indexOf(evidence.quote, cursor);
+        if (found < 0) {
+          break;
+        }
+        matches.push(found);
+        cursor = found + Math.max(1, evidence.quote.length);
+      }
+      if (matches.length !== 1) {
+        invalid = true;
+        continue;
+      }
+      start = matches[0]!;
+      end = start + evidence.quote.length;
+    } else {
+      invalid = true;
+      continue;
+    }
+
+    const normalized: ReportEvidence = {
+      answerId: answer.id,
+      start,
+      end,
+      quote: answer.text.slice(start, end)
+    };
+    const key = `${normalized.answerId}:${normalized.start}:${normalized.end}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      accepted.push(normalized);
+    }
+  }
+
+  return { evidence: accepted, invalid };
+}
+
+function normalizeDimensions(
+  value: unknown,
+  detail: RoundDetail,
+  topicId: string,
+  questionNotes: string[]
+): ReportDimensionScore[] {
+  if (!Array.isArray(value)) {
+    questionNotes.push("维度分结构无效，已忽略。");
+    return [];
+  }
+  const accepted: ReportDimensionScore[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      questionNotes.push("有维度分无法验证，已忽略。");
+      continue;
+    }
+    const item = entry as Record<string, unknown>;
+    const dimension = REPORT_DIMENSIONS.find(
+      (candidate) => candidate.id === item.id
+    );
+    if (
+      !dimension ||
+      seen.has(dimension.id) ||
+      typeof item.score !== "number" ||
+      !Number.isInteger(item.score) ||
+      item.score < 1 ||
+      item.score > 5
+    ) {
+      questionNotes.push("有维度分无法验证，已忽略。");
+      continue;
+    }
+    seen.add(dimension.id);
+    const evidence = evidenceForQuestion(item.evidence, detail, topicId);
+    if (evidence.invalid) {
+      questionNotes.push(INVALID_EVIDENCE_NOTE);
+    }
+    accepted.push({
+      id: dimension.id,
+      label: dimension.label,
+      score: item.score,
+      reason: readRequiredText(item.reason, "dimensions.reason"),
+      evidence: evidence.evidence
+    });
+  }
+  return accepted;
+}
+
+function normalizeLearningPlan(value: unknown): ReportLearningAction[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 3) {
+    throw new ReportModelOutputError(
+      "learningPlan must contain between 1 and 3 actions"
+    );
+  }
+  const ids = new Set<string>();
+  return value.map((entry) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new ReportModelOutputError("learningPlan action must be an object");
+    }
+    const action = entry as Record<string, unknown>;
+    const id = readRequiredText(action.id, "learningPlan.id");
+    if (ids.has(id)) {
+      throw new ReportModelOutputError("learningPlan ids must be unique");
+    }
+    ids.add(id);
+    if (
+      typeof action.priority !== "number" ||
+      !Number.isInteger(action.priority) ||
+      action.priority < 1 ||
+      action.priority > 3
+    ) {
+      throw new ReportModelOutputError(
+        "learningPlan.priority must be an integer from 1 to 3"
+      );
+    }
+    return {
+      id,
+      priority: action.priority,
+      title: readRequiredText(action.title, "learningPlan.title"),
+      lookAt: readRequiredText(action.lookAt, "learningPlan.lookAt"),
+      practice: readRequiredText(action.practice, "learningPlan.practice"),
+      verify: readRequiredText(action.verify, "learningPlan.verify"),
+      wording: readRequiredText(action.wording, "learningPlan.wording")
+    };
+  }).sort(
+    (left, right) =>
+      left.priority - right.priority || left.id.localeCompare(right.id)
+  );
+}
+
+function normalizeIntroduction(
+  value: unknown,
+  detail: RoundDetail
+): ReportIntroduction {
+  const prompt = detail.prompts.find((item) => item.kind === "intro");
+  const answer = prompt?.answer ?? null;
+  if (value === undefined) {
+    return {
+      answerId: answer?.id ?? null,
+      answerText: answer?.text ?? null,
+      strengths: [],
+      improvements: [],
+      evidence: [],
+      notes: []
+    };
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new ReportModelOutputError("introduction must be an object");
+  }
+  const introduction = value as Record<string, unknown>;
+  const normalizedEvidence = evidenceForQuestion(
+    introduction.evidence,
+    detail,
+    null
+  );
+  return {
+    answerId: answer?.id ?? null,
+    answerText: answer?.text ?? null,
+    strengths: readStringArray(
+      introduction.strengths,
+      "introduction.strengths"
+    ),
+    improvements: readStringArray(
+      introduction.improvements,
+      "introduction.improvements"
+    ),
+    evidence: normalizedEvidence.evidence,
+    notes: normalizedEvidence.invalid ? [INVALID_EVIDENCE_NOTE] : []
+  };
+}
+
+function normalizeReport(
+  raw: string,
+  detail: RoundDetail,
+  actualRoute: Route,
+  reportId: string,
+  createdAt: number,
+  now: number
+): InterviewReport {
+  const parsed = parseObject(raw);
+  if (parsed.version !== 1 || !Array.isArray(parsed.questions)) {
+    throw new ReportModelOutputError("Report output does not match version 1");
+  }
+
+  const topics = detail.plan?.topics ?? [];
+  const entries = new Map<string, Record<string, unknown>>();
+  for (const candidate of parsed.questions) {
+    if (
+      typeof candidate !== "object" ||
+      candidate === null ||
+      Array.isArray(candidate)
+    ) {
+      throw new ReportModelOutputError("Report question must be an object");
+    }
+    const entry = candidate as Record<string, unknown>;
+    const topicId = readRequiredText(entry.topicId, "questions.topicId");
+    if (entries.has(topicId)) {
+      throw new ReportModelOutputError("Report topic ids must be unique");
+    }
+    if (!topics.some((topic) => topic.id === topicId)) {
+      throw new ReportModelOutputError(
+        "Report question referenced a topic outside this round"
+      );
+    }
+    entries.set(topicId, entry);
+  }
+  if (entries.size !== topics.length) {
+    throw new ReportModelOutputError(
+      "Report must contain exactly one entry for every planned topic"
+    );
+  }
+
+  const questionSources = sourceQuestions(detail);
+  const questions = questionSources.map((source) => {
+    const entry = entries.get(source.topicId)!;
+    const notes: string[] = [];
+    const status = source.status;
+    let score: number | null = null;
+    if (status === "answered") {
+      if (
+        typeof entry.score === "number" &&
+        Number.isInteger(entry.score) &&
+        entry.score >= 1 &&
+        entry.score <= 5
+      ) {
+        score = entry.score;
+      } else if (entry.score !== null) {
+        notes.push("题分不在 1–5 的有效范围内，已忽略。");
+      }
+    } else if (entry.score !== null && entry.score !== undefined) {
+      notes.push("跳过、未作答或未问主题不参与自动计分。");
+    }
+
+    const dimensions =
+      score === null
+        ? []
+        : normalizeDimensions(
+            entry.dimensions,
+            detail,
+            source.topicId,
+            notes
+          );
+    if (
+      score === null &&
+      Array.isArray(entry.dimensions) &&
+      entry.dimensions.length > 0
+    ) {
+      notes.push("未计分主题的维度分已忽略。");
+    }
+    const normalizedEvidence = evidenceForQuestion(
+      entry.evidence,
+      detail,
+      source.topicId
+    );
+    if (normalizedEvidence.invalid) {
+      notes.push(INVALID_EVIDENCE_NOTE);
+    }
+    const improvements = readStringArray(
+      entry.improvements,
+      "questions.improvements"
+    );
+    const gaps = readStringArray(entry.gaps, "questions.gaps");
+    const referenceAnswer = readOptionalText(
+      entry.referenceAnswer,
+      "questions.referenceAnswer"
+    );
+    if (status === "skipped") {
+      if (!referenceAnswer || gaps.length === 0) {
+        throw new ReportModelOutputError(
+          "Skipped topics require a referenceAnswer and at least one gap"
+        );
+      }
+    }
+
+    return {
+      ...source,
+      score,
+      dimensions,
+      strengths: readStringArray(entry.strengths, "questions.strengths"),
+      improvements,
+      referenceAnswer,
+      gaps,
+      notes: [...new Set(notes)],
+      evidence: normalizedEvidence.evidence
+    } satisfies ReportQuestion;
+  });
+
+  const scores = questions
+    .filter(
+      (question): question is ReportQuestion & { score: number } =>
+        question.status === "answered" && question.score !== null
+    )
+    .map((question) => ({
+      topicId: question.topicId,
+      score: question.score,
+      dimensions: question.dimensions
+    }));
+  const scoreValues = scores.map((score) => score.score);
+  const dimensionSummaries: ReportDimensionSummary[] = REPORT_DIMENSIONS.flatMap(
+    (dimension) => {
+      const values = questions
+        .filter(
+          (question) =>
+            question.status === "answered" && question.score !== null
+        )
+        .flatMap((question) => {
+          const found = question.dimensions.find(
+            (item) => item.id === dimension.id
+          );
+          return found ? [found.score] : [];
+        });
+      const averageScore = average(values);
+      return averageScore === null
+        ? []
+        : [
+            {
+              id: dimension.id,
+              label: dimension.label,
+              averageScore,
+              scoredQuestions: values.length
+            }
+          ];
+    }
+  );
+  const plannedTopics = detail.plan?.topics.length ?? null;
+
+  return {
+    id: reportId,
+    roundId: detail.id,
+    interviewId: detail.interviewId,
+    status: "ready",
+    version: 1,
+    rubricVersion: REPORT_RUBRIC_VERSION,
+    roundKind: detail.roundKind,
+    parentRoundId: detail.parentRoundId,
+    resumeVersion: detail.resumeVersion,
+    versionNotice: detail.versionNotice,
+    model: {
+      interviewModels: interviewRoutes(detail),
+      assessmentModel: actualRoute
+    },
+    summary: {
+      averageScore: average(scoreValues),
+      coverage: {
+        scoredQuestions: scores.length,
+        plannedTopics,
+        ratio:
+          plannedTopics === null || plannedTopics === 0
+            ? null
+            : scores.length / plannedTopics
+      },
+      dimensions: dimensionSummaries
+    },
+    introduction: normalizeIntroduction(parsed.introduction, detail),
+    questions,
+    scores,
+    learningPlan: normalizeLearningPlan(parsed.learningPlan),
+    createdAt,
+    generatedAt: now,
+    updatedAt: now
+  };
+}
+
+function mapReportState(row: ReportRow | undefined, roundId: string): ReportState {
+  if (!row) {
+    return {
+      roundId,
+      status: "pending",
+      attempt: 0,
+      lastError: null,
+      report: null
+    };
+  }
+  return {
+    roundId,
+    status: row.status,
+    attempt: row.attempt,
+    lastError: row.last_error,
+    report:
+      row.status === "ready" && row.report_json
+        ? (JSON.parse(row.report_json) as InterviewReport)
+        : null
+  };
+}
+
+export class ReportStore {
+  private readonly now: Clock;
+  private readonly newId: () => string;
+  private readonly activeGenerations = new Map<string, Promise<void>>();
+  private readonly activeControllers = new Map<string, AbortController>();
+  private readonly instanceId: string;
+  private closed = false;
+  private closePromise: Promise<void> | undefined;
+
+  constructor(
+    private readonly database: LocalDatabase,
+    private readonly rounds: RoundStore,
+    private readonly modelGateway: ModelGateway,
+    private readonly ownerId: string,
+    options: Omit<ReportStoreOptions, "ownerId"> = {}
+  ) {
+    this.now = options.now ?? Date.now;
+    this.newId = options.newId ?? randomUUID;
+    this.instanceId = `report_service_${this.newId()}`;
+    const now = readClock(this.now);
+    this.database.transaction((database) => {
+      database
+        .prepare(`
+          INSERT INTO service_instances (
+            id,
+            owner_id,
+            started_at,
+            heartbeat_at,
+            closed_at
+          )
+          VALUES (?, ?, ?, ?, NULL)
+        `)
+        .run(this.instanceId, this.ownerId, now, now);
+    });
+  }
+
+  ensurePending(roundId: string): void {
+    const detail = this.rounds.readRound(roundId);
+    if (detail.status !== "ended") {
+      throw new ReportServiceError(
+        409,
+        "REPORT_ROUND_NOT_ENDED",
+        "The report can be generated only after the round ends"
+      );
+    }
+    const now = readClock(this.now);
+    this.database.transaction((database) => {
+      database
+        .prepare(`
+          INSERT INTO round_reports (
+            round_id,
+            owner_id,
+            status,
+            request_id,
+            conversation_id,
+            assessment_connection_id,
+            assessment_model,
+            token,
+            owner_instance_id,
+            lease_expires_at,
+            attempt,
+            last_error,
+            report_json,
+            created_at,
+            updated_at
+          )
+          VALUES (?, ?, 'pending', ?, ?, ?, ?, NULL, NULL, NULL, 0, NULL, NULL, ?, ?)
+          ON CONFLICT(round_id) DO NOTHING
+        `)
+        .run(
+          roundId,
+          this.ownerId,
+          `report_request_${this.newId()}`,
+          `report_conversation_${this.newId()}`,
+          detail.route.connectionId,
+          detail.route.model,
+          now,
+          now
+        );
+    });
+  }
+
+  readReport(roundId: string): ReportState {
+    const detail = this.rounds.readRound(roundId);
+    if (detail.status !== "ended") {
+      throw new ReportServiceError(
+        409,
+        "REPORT_ROUND_NOT_ENDED",
+        "The round has not ended"
+      );
+    }
+    this.ensurePending(roundId);
+    const row = this.database.transaction((database) =>
+      this.readReportRow(database, roundId)
+    );
+    return mapReportState(row, roundId);
+  }
+
+  async startGeneration(roundId: string): Promise<ReportState> {
+    this.ensurePending(roundId);
+    const existing = this.activeGenerations.get(roundId);
+    if (existing) {
+      return this.readReport(roundId);
+    }
+    const operation = this.generate(roundId).finally(() => {
+      this.activeGenerations.delete(roundId);
+    });
+    this.activeGenerations.set(roundId, operation);
+    await operation;
+    return this.readReport(roundId);
+  }
+
+  async startRetest(input: StartRetestRequest): Promise<RoundDetail> {
+    const parent = this.rounds.readRound(input.parentRoundId);
+    if (parent.status !== "ended") {
+      throw new ReportServiceError(
+        409,
+        "REPORT_ROUND_NOT_ENDED",
+        "The parent round must end before a retest"
+      );
+    }
+    this.ensurePending(parent.id);
+    const state = this.readReport(parent.id);
+    if (state.status !== "ready" || !state.report) {
+      throw new ReportServiceError(
+        409,
+        "REPORT_NOT_READY",
+        "Finish the parent report before starting a retest"
+      );
+    }
+    const available = new Set(
+      state.report.questions.map((question) => question.topicId)
+    );
+    for (const questionId of input.questionIds) {
+      if (!available.has(questionId)) {
+        throw new ReportServiceError(
+          400,
+          "INVALID_REPORT_INPUT",
+          "A retest question must come from the parent report"
+        );
+      }
+    }
+
+    const child = this.rounds.createRetest(input);
+    return this.rounds.advance(child.id);
+  }
+
+  async recoverPendingReports(): Promise<void> {
+    const missingRoundIds = this.database.transaction((database) => {
+      const now = readClock(this.now);
+      database
+        .prepare(`
+          UPDATE round_reports
+          SET
+            status = 'pending',
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            updated_at = ?
+          WHERE owner_id = ?
+            AND status = 'generating'
+            AND (
+              owner_instance_id IS NULL
+              OR lease_expires_at IS NULL
+              OR lease_expires_at <= ?
+              OR NOT EXISTS (
+                SELECT 1
+                FROM service_instances AS instance
+                WHERE instance.id = round_reports.owner_instance_id
+                  AND instance.owner_id = round_reports.owner_id
+                  AND instance.closed_at IS NULL
+              )
+            )
+        `)
+        .run(now, this.ownerId, now);
+      return database
+        .prepare(`
+          SELECT round.id AS round_id
+          FROM interview_rounds AS round
+          WHERE round.owner_id = ?
+            AND round.status = 'ended'
+            AND NOT EXISTS (
+              SELECT 1
+              FROM round_reports AS report
+              WHERE report.round_id = round.id
+                AND report.owner_id = round.owner_id
+            )
+          ORDER BY round.ended_at ASC, round.id ASC
+        `)
+        .all(this.ownerId) as Array<{ round_id: string }>;
+    });
+    for (const row of missingRoundIds) {
+      this.ensurePending(row.round_id);
+    }
+    const rows = this.database.transaction((database) =>
+      database
+        .prepare(`
+          SELECT round_id
+          FROM round_reports
+          WHERE owner_id = ? AND status = 'pending'
+          ORDER BY updated_at ASC, round_id ASC
+        `)
+        .all(this.ownerId) as Array<{ round_id: string }>
+    );
+    for (const row of rows) {
+      try {
+        await this.startGeneration(row.round_id);
+      } catch {
+        // One corrupt or unavailable round must not block other recoveries.
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closePromise ??= this.closeInternal();
+    return this.closePromise;
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.activeGenerations.size > 0) {
+      await Promise.allSettled([...this.activeGenerations.values()]);
+    }
+  }
+
+  private readReportRow(
+    database: LocalDatabase["connection"],
+    roundId: string
+  ): ReportRow | undefined {
+    return database
+      .prepare(`
+        SELECT
+          round_id,
+          status,
+          request_id,
+          conversation_id,
+          assessment_connection_id,
+          assessment_model,
+          token,
+          owner_instance_id,
+          lease_expires_at,
+          attempt,
+          last_error,
+          report_json,
+          created_at,
+          updated_at
+        FROM round_reports
+        WHERE round_id = ? AND owner_id = ?
+      `)
+      .get(roundId, this.ownerId) as ReportRow | undefined;
+  }
+
+  private roundContext(roundId: string): RoundContext {
+    return this.database.transaction((database) => {
+      const row = database
+        .prepare(`
+          SELECT interview.role, interview.company, interview.jd
+          FROM interview_rounds AS round
+          JOIN interviews AS interview
+            ON interview.id = round.interview_id
+           AND interview.owner_id = round.owner_id
+          WHERE round.id = ? AND round.owner_id = ?
+        `)
+        .get(roundId, this.ownerId) as RoundContext | undefined;
+      if (!row) {
+        throw new ReportServiceError(
+          404,
+          "REPORT_NOT_FOUND",
+          "Report round was not found"
+        );
+      }
+      return row;
+    });
+  }
+
+  private claim(roundId: string): ReportRow | undefined {
+    return this.database.transaction((database) => {
+      const row = this.readReportRow(database, roundId);
+      if (!row || row.status === "ready") {
+        return undefined;
+      }
+      const now = readClock(this.now);
+      const live =
+        row.status === "generating" &&
+        row.lease_expires_at !== null &&
+        row.lease_expires_at > now &&
+        row.owner_instance_id !== null &&
+        Boolean(
+          database
+            .prepare(`
+              SELECT 1 AS live
+              FROM service_instances
+              WHERE id = ? AND owner_id = ? AND closed_at IS NULL
+            `)
+            .get(row.owner_instance_id, this.ownerId)
+        );
+      if (live) {
+        return undefined;
+      }
+
+      const token = `report_attempt_${this.newId()}`;
+      const result = database
+        .prepare(`
+          UPDATE round_reports
+          SET
+            status = 'generating',
+            token = ?,
+            owner_instance_id = ?,
+            lease_expires_at = ?,
+            attempt = attempt + 1,
+            last_error = NULL,
+            updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+            AND status <> 'ready'
+            AND (
+              status IN ('pending', 'failed')
+              OR status = 'generating'
+            )
+        `)
+        .run(
+          token,
+          this.instanceId,
+          now + REPORT_LEASE_MS,
+          now,
+          roundId,
+          this.ownerId
+        );
+      if (Number(result.changes) !== 1) {
+        return undefined;
+      }
+      return {
+        ...row,
+        status: "generating",
+        token,
+        owner_instance_id: this.instanceId,
+        lease_expires_at: now + REPORT_LEASE_MS,
+        attempt: row.attempt + 1,
+        last_error: null,
+        updated_at: now
+      };
+    });
+  }
+
+  private async generate(roundId: string): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    const claim = this.claim(roundId);
+    if (!claim || !claim.token) {
+      return;
+    }
+    const detail = this.rounds.readRound(roundId);
+    const context = this.roundContext(roundId);
+    const questions = sourceQuestions(detail);
+    const reportContext: InterviewReportContext = {
+      company: context.company,
+      jd: context.jd,
+      questions,
+      reportTopicStates: detail.plan?.topics ?? [],
+      role: context.role,
+      round: detail
+    };
+    const request: ModelCompletionRequest = {
+      conversationId: claim.conversation_id,
+      messages: buildInterviewReportMessages(reportContext),
+      purpose: "report",
+      requestId: claim.request_id,
+      route: {
+        connectionId: claim.assessment_connection_id,
+        model: claim.assessment_model
+      }
+    };
+    const controller = new AbortController();
+    this.activeControllers.set(roundId, controller);
+    let raw: string;
+    try {
+      raw = await this.modelGateway.complete(request, controller.signal);
+    } catch {
+      this.activeControllers.delete(roundId);
+      if (!this.closed) {
+        this.recordFailure(roundId, claim.token);
+      }
+      return;
+    }
+    this.activeControllers.delete(roundId);
+    if (this.closed) {
+      return;
+    }
+    try {
+      const report = normalizeReport(
+        raw,
+        detail,
+        {
+          connectionId: claim.assessment_connection_id,
+          model: claim.assessment_model
+        },
+        `report_${roundId}`,
+        claim.created_at,
+        readClock(this.now)
+      );
+      this.commitReport(roundId, claim.token, report);
+    } catch {
+      this.recordFailure(roundId, claim.token);
+    }
+  }
+
+  private commitReport(
+    roundId: string,
+    token: string,
+    report: InterviewReport
+  ): void {
+    this.database.transaction((database) => {
+      const row = this.readReportRow(database, roundId);
+      if (
+        !row ||
+        row.status !== "generating" ||
+        row.token !== token
+      ) {
+        return;
+      }
+      const now = readClock(this.now);
+      database
+        .prepare(`
+          UPDATE round_reports
+          SET
+            status = 'ready',
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            last_error = NULL,
+            report_json = ?,
+            updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+        `)
+        .run(JSON.stringify(report), now, roundId, this.ownerId);
+    });
+  }
+
+  private recordFailure(roundId: string, token: string): void {
+    this.database.transaction((database) => {
+      const row = this.readReportRow(database, roundId);
+      if (
+        !row ||
+        row.status !== "generating" ||
+        row.token !== token
+      ) {
+        return;
+      }
+      const now = readClock(this.now);
+      database
+        .prepare(`
+          UPDATE round_reports
+          SET
+            status = 'failed',
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            last_error = 'REPORT_GENERATION_FAILED',
+            updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
+    });
+  }
+
+  private async closeInternal(): Promise<void> {
+    this.closed = true;
+    for (const controller of this.activeControllers.values()) {
+      controller.abort();
+    }
+    await this.waitForIdle();
+    if (!this.database.connection.isOpen) {
+      return;
+    }
+    this.database.transaction((database) => {
+      const now = readClock(this.now);
+      database
+        .prepare(`
+          UPDATE service_instances
+          SET closed_at = ?, heartbeat_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(now, now, this.instanceId, this.ownerId);
+      database
+        .prepare(`
+          UPDATE round_reports
+          SET
+            status = 'pending',
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            updated_at = ?
+          WHERE owner_id = ? AND owner_instance_id = ?
+            AND status = 'generating'
+        `)
+        .run(now, this.ownerId, this.instanceId);
+    });
+  }
+}
+
+export function createReportStore(
+  database: LocalDatabase,
+  rounds: RoundStore,
+  modelGateway: ModelGateway,
+  options: ReportStoreOptions
+): ReportStore {
+  return new ReportStore(
+    database,
+    rounds,
+    modelGateway,
+    options.ownerId,
+    {
+      now: options.now,
+      newId: options.newId
+    }
+  );
+}

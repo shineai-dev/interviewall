@@ -1,0 +1,75 @@
+import type {
+  GenerateReportRequest,
+  ReportState,
+  RoundDetail,
+  StartRetestRequest
+} from "../../../../packages/contracts/src/index.js";
+import { WorkspaceApiError } from "../settings/api.js";
+
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit
+): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: {
+      ...(init?.body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...init?.headers
+    }
+  });
+  const payload = (await response.json()) as
+    | T
+    | {
+        error?: {
+          code?: string;
+          message?: string;
+        };
+      };
+  if (!response.ok) {
+    const error =
+      typeof payload === "object" && payload !== null && "error" in payload
+        ? payload.error
+        : undefined;
+    throw new WorkspaceApiError(
+      response.status,
+      error?.code ?? "REQUEST_FAILED",
+      error?.message ?? "请求失败"
+    );
+  }
+  return payload as T;
+}
+
+export function readReport(roundId: string): Promise<ReportState> {
+  return requestJson<ReportState>(
+    `/api/rounds/${encodeURIComponent(roundId)}/report`
+  );
+}
+
+export function generateReport(
+  roundId: string,
+  input: GenerateReportRequest
+): Promise<ReportState> {
+  return requestJson<ReportState>(
+    `/api/rounds/${encodeURIComponent(roundId)}/report`,
+    {
+      body: JSON.stringify(input),
+      method: "POST"
+    }
+  );
+}
+
+export function startRetest(
+  parentRoundId: string,
+  input: Omit<StartRetestRequest, "parentRoundId">
+): Promise<RoundDetail> {
+  return requestJson<RoundDetail>(
+    `/api/rounds/${encodeURIComponent(parentRoundId)}/retest`,
+    {
+      body: JSON.stringify({
+        ...input,
+        parentRoundId
+      }),
+      method: "POST"
+    }
+  );
+}

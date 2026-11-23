@@ -1,8 +1,11 @@
 import type {
   ModelMessage,
+  ReportQuestion,
   RoundDetail,
-  RoundPrompt
+  RoundPrompt,
+  RoundTopic
 } from "../../../packages/contracts/src/index.js";
+import { REPORT_DIMENSIONS } from "../../../packages/contracts/src/index.js";
 
 export const FIXED_INTRO =
   "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";
@@ -10,6 +13,17 @@ export const FIXED_INTRO =
 export interface InterviewPlanHistoryEntry {
   prompt_text: string;
   answer_text: string;
+}
+
+export interface InterviewPlanReportSummary {
+  roundId: string;
+  weakTopics: Array<{
+    id: string;
+    title: string;
+    objective: string;
+    status: string;
+    gaps: string[];
+  }>;
 }
 
 export interface InterviewPlanContext {
@@ -21,6 +35,7 @@ export interface InterviewPlanContext {
   resume: string;
   introAnswer: string | undefined;
   history: readonly InterviewPlanHistoryEntry[];
+  reportSummaries: readonly InterviewPlanReportSummary[];
 }
 
 export function buildInterviewPlanMessages(
@@ -43,10 +58,68 @@ export function buildInterviewPlanMessages(
         history: context.history,
         introAnswer: context.introAnswer,
         jd: context.jd,
+        reportSummaries: context.reportSummaries,
         resume: context.resume,
         resumeVersion: context.resumeVersion,
         role: context.role,
         task: "interview_plan"
+      }),
+      role: "user"
+    }
+  ];
+}
+
+export interface InterviewReportContext {
+  role: string;
+  company: string | null;
+  jd: string | null;
+  round: RoundDetail;
+  reportTopicStates: RoundTopic[];
+  questions: ReportQuestion[];
+}
+
+export function buildInterviewReportMessages(
+  context: InterviewReportContext
+): ModelMessage[] {
+  return [
+    {
+      content:
+        "Evaluate this completed Chinese mock interview. Return only JSON with this shape: " +
+        '{"version":1,"introduction":{"strengths":[string],"improvements":[string],' +
+        '"evidence":[{"answerId":string,"start":number,"end":number,"quote":string}]},' +
+        '"questions":[{"topicId":string,"score":number|null,' +
+        '"dimensions":[{"id":string,"score":number,"reason":string,' +
+        '"evidence":[{"answerId":string,"start":number,"end":number,"quote":string}]}],' +
+        '"evidence":[{"answerId":string,"start":number,"end":number,"quote":string}],' +
+        '"strengths":[string],"improvements":[string],"referenceAnswer":string|null,' +
+        '"gaps":[string]}],"learningPlan":[{"id":string,"priority":number,' +
+        '"title":string,"lookAt":string,"practice":string,"verify":string,' +
+        '"wording":string}]}. ' +
+        "Return exactly one question entry for every planned topic. Use scores from 1 to 5 only for answered main questions; " +
+        "skipped, unanswered, and unasked topics must use null. Every skipped topic must include a concrete referenceAnswer and gaps. " +
+        "Evidence must use an answerId from the supplied current-round answers. start and end are UTF-16 offsets into that exact raw answer, " +
+        "and quote must equal the exact substring. Prefer an exact interval when text repeats. Do not score the introduction. " +
+        `Use only these dimension ids: ${REPORT_DIMENSIONS.map((item) => item.id).join(", ")}.`,
+      role: "system"
+    },
+    {
+      content: JSON.stringify({
+        answers: context.round.answers,
+        company: context.company,
+        jd: context.jd,
+        plan: context.round.plan,
+        prompts: context.questions,
+        reportTopicStates: context.reportTopicStates,
+        role: context.role,
+        roundId: context.round.id,
+        roundKind: context.round.roundKind,
+        rubric: {
+          dimensions: REPORT_DIMENSIONS,
+          maximum: 5,
+          minimum: 1,
+          version: 1
+        },
+        task: "interview_report"
       }),
       role: "user"
     }

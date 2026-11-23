@@ -296,6 +296,8 @@ export interface RoundRouteChange {
 export interface RoundDetail {
   id: string;
   interviewId: string;
+  roundKind: "formal" | "retest";
+  parentRoundId: string | null;
   status: RoundStatus;
   formalNumber: number;
   route: Route;
@@ -341,3 +343,199 @@ export type InterviewQuestionModelOutput =
       version: 1;
       action: "complete";
     };
+
+export type ReportStatus = "pending" | "generating" | "ready" | "failed";
+
+export const REPORT_RUBRIC_VERSION = 1 as const;
+
+export const REPORT_DIMENSIONS = [
+  { id: "technical_accuracy", label: "技术准确性" },
+  { id: "depth_tradeoffs", label: "深度与取舍" },
+  { id: "communication", label: "表达" },
+  { id: "contribution_evidence", label: "贡献与依据" }
+] as const;
+
+export type ReportDimensionId = (typeof REPORT_DIMENSIONS)[number]["id"];
+
+export interface ReportEvidence {
+  answerId: string;
+  start: number;
+  end: number;
+  quote: string;
+}
+
+export interface ReportDimensionScore {
+  id: ReportDimensionId;
+  label: string;
+  score: number;
+  reason: string;
+  evidence: ReportEvidence[];
+}
+
+export interface ReportPrompt {
+  id: string;
+  kind: RoundPromptKind;
+  text: string;
+  status: RoundPromptStatus;
+  shownAt: number | null;
+  submittedAt: number | null;
+  elapsedMs: number | null;
+  answerId: string | null;
+  answerText: string | null;
+}
+
+export interface ReportQuestion {
+  topicId: string;
+  title: string;
+  objective: string;
+  status: RoundTopicStatus;
+  prompts: ReportPrompt[];
+  answerId: string | null;
+  answerText: string | null;
+  score: number | null;
+  dimensions: ReportDimensionScore[];
+  strengths: string[];
+  improvements: string[];
+  referenceAnswer: string | null;
+  gaps: string[];
+  notes: string[];
+  evidence: ReportEvidence[];
+}
+
+export interface ReportScore {
+  topicId: string;
+  score: number;
+  dimensions: ReportDimensionScore[];
+}
+
+export interface ReportDimensionSummary {
+  id: ReportDimensionId;
+  label: string;
+  averageScore: number;
+  scoredQuestions: number;
+}
+
+export interface ReportCoverage {
+  scoredQuestions: number;
+  plannedTopics: number | null;
+  ratio: number | null;
+}
+
+export interface ReportSummary {
+  averageScore: number | null;
+  coverage: ReportCoverage;
+  dimensions: ReportDimensionSummary[];
+}
+
+export interface ReportLearningAction {
+  id: string;
+  priority: number;
+  title: string;
+  lookAt: string;
+  practice: string;
+  verify: string;
+  wording: string;
+}
+
+export interface ReportIntroduction {
+  answerId: string | null;
+  answerText: string | null;
+  strengths: string[];
+  improvements: string[];
+  evidence: ReportEvidence[];
+  notes: string[];
+}
+
+export interface ReportModelIdentity {
+  interviewModels: Route[];
+  assessmentModel: Route;
+}
+
+export interface InterviewReport {
+  id: string;
+  roundId: string;
+  interviewId: string;
+  status: "ready";
+  version: 1;
+  rubricVersion: typeof REPORT_RUBRIC_VERSION;
+  roundKind: RoundDetail["roundKind"];
+  parentRoundId: string | null;
+  resumeVersion: ResumeVersion;
+  versionNotice: RoundVersionNotice;
+  model: ReportModelIdentity;
+  summary: ReportSummary;
+  introduction: ReportIntroduction;
+  questions: ReportQuestion[];
+  scores: ReportScore[];
+  learningPlan: ReportLearningAction[];
+  createdAt: number;
+  generatedAt: number;
+  updatedAt: number;
+}
+
+export interface ReportState {
+  roundId: string;
+  status: ReportStatus;
+  attempt: number;
+  lastError: string | null;
+  report: InterviewReport | null;
+}
+
+export interface GenerateReportRequest {
+  requestId: string;
+}
+
+export interface StartRetestRequest {
+  parentRoundId: string;
+  questionIds: string[];
+  route: Route;
+  requestId: string;
+}
+
+export interface InterviewReportModelOutput {
+  version: 1;
+  introduction?: {
+    strengths?: string[];
+    improvements?: string[];
+    evidence?: Array<{
+      answerId: string;
+      start?: number;
+      end?: number;
+      quote: string;
+    }>;
+  };
+  questions: Array<{
+    topicId: string;
+    score: number | null;
+    dimensions: Array<{
+      id: string;
+      score: number;
+      reason: string;
+      evidence?: Array<{
+        answerId: string;
+        start?: number;
+        end?: number;
+        quote: string;
+      }>;
+    }>;
+    evidence?: Array<{
+      answerId: string;
+      start?: number;
+      end?: number;
+      quote: string;
+    }>;
+    strengths?: string[];
+    improvements?: string[];
+    referenceAnswer?: string | null;
+    gaps?: string[];
+  }>;
+  learningPlan: Array<{
+    id: string;
+    priority: number;
+    title: string;
+    lookAt: string;
+    practice: string;
+    verify: string;
+    wording: string;
+  }>;
+}

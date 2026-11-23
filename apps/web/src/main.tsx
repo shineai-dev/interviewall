@@ -274,6 +274,9 @@ function App() {
       ) : connection.status === "connected" && route.page === "round" ? (
         <RoundScreen
           roundId={route.roundId}
+          onOpenRound={(roundId) =>
+            navigate(`/rounds/${encodeURIComponent(roundId)}`)
+          }
           onBack={() => navigate("/interviews")}
           onOpenSettings={() => navigate("/settings")}
         />

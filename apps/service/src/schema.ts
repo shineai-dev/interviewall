@@ -5,6 +5,7 @@ import { WorkspaceBindingError } from "./workspace.js";
 interface Migration {
   version: number;
   name: string;
+  foreignKeysOff?: boolean;
   apply(database: DatabaseSync): void;
 }
 
@@ -495,10 +496,207 @@ const migrations: Migration[] = [
           ON round_route_changes(round_id, changed_at, id);
       `);
     }
+  },
+  {
+    version: 7,
+    name: "round_reports_and_retests",
+    foreignKeysOff: true,
+    apply(database) {
+      database.exec(`
+        DROP INDEX interview_rounds_formal_number_idx;
+        DROP INDEX interview_rounds_interview_created_idx;
+
+        ALTER TABLE interview_rounds RENAME TO interview_rounds_legacy_7;
+
+        CREATE TABLE interview_rounds (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          interview_id TEXT NOT NULL,
+          round_type TEXT NOT NULL CHECK (round_type IN ('formal', 'retest')),
+          formal_number INTEGER NOT NULL CHECK (formal_number > 0),
+          parent_round_id TEXT,
+          snapshot_version_id TEXT NOT NULL,
+          history_base_version_id TEXT NOT NULL,
+          previous_formal_round_id TEXT,
+          route_connection_id TEXT NOT NULL CHECK (length(route_connection_id) > 0),
+          route_model TEXT NOT NULL CHECK (length(route_model) > 0),
+          conversation_id TEXT NOT NULL UNIQUE CHECK (length(conversation_id) > 0),
+          ignore_history INTEGER NOT NULL CHECK (ignore_history IN (0, 1)),
+          status TEXT NOT NULL CHECK (
+            status IN (
+              'awaiting_intro',
+              'awaiting_answer',
+              'paused',
+              'generating',
+              'needs_retry',
+              'ended'
+            )
+          ),
+          paused_from_status TEXT CHECK (
+            paused_from_status IS NULL OR paused_from_status IN (
+              'awaiting_intro',
+              'awaiting_answer',
+              'generating',
+              'needs_retry'
+            )
+          ),
+          current_prompt_id TEXT,
+          plan_generated_at INTEGER,
+          started_at INTEGER NOT NULL,
+          timing_started_at INTEGER,
+          ended_at INTEGER,
+          paused_at INTEGER,
+          paused_total_ms INTEGER NOT NULL DEFAULT 0 CHECK (paused_total_ms >= 0),
+          state_version INTEGER NOT NULL DEFAULT 0 CHECK (state_version >= 0),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE (id, owner_id),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (interview_id, owner_id)
+            REFERENCES interviews(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (snapshot_version_id, owner_id)
+            REFERENCES resume_versions(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (history_base_version_id, owner_id)
+            REFERENCES resume_versions(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (previous_formal_round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (parent_round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        INSERT INTO interview_rounds (
+          id,
+          owner_id,
+          interview_id,
+          round_type,
+          formal_number,
+          parent_round_id,
+          snapshot_version_id,
+          history_base_version_id,
+          previous_formal_round_id,
+          route_connection_id,
+          route_model,
+          conversation_id,
+          ignore_history,
+          status,
+          paused_from_status,
+          current_prompt_id,
+          plan_generated_at,
+          started_at,
+          timing_started_at,
+          ended_at,
+          paused_at,
+          paused_total_ms,
+          state_version,
+          created_at,
+          updated_at
+        )
+        SELECT
+          id,
+          owner_id,
+          interview_id,
+          round_type,
+          formal_number,
+          parent_round_id,
+          snapshot_version_id,
+          history_base_version_id,
+          previous_formal_round_id,
+          route_connection_id,
+          route_model,
+          conversation_id,
+          ignore_history,
+          status,
+          paused_from_status,
+          current_prompt_id,
+          plan_generated_at,
+          started_at,
+          timing_started_at,
+          ended_at,
+          paused_at,
+          paused_total_ms,
+          state_version,
+          created_at,
+          updated_at
+        FROM interview_rounds_legacy_7;
+
+        DROP TABLE interview_rounds_legacy_7;
+
+        CREATE UNIQUE INDEX interview_rounds_formal_number_idx
+          ON interview_rounds(interview_id, formal_number)
+          WHERE parent_round_id IS NULL;
+
+        CREATE INDEX interview_rounds_interview_created_idx
+          ON interview_rounds(interview_id, created_at DESC, id);
+
+        CREATE INDEX interview_rounds_parent_created_idx
+          ON interview_rounds(parent_round_id, created_at DESC, id)
+          WHERE parent_round_id IS NOT NULL;
+
+        CREATE TABLE round_reports (
+          round_id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (
+            status IN ('pending', 'generating', 'ready', 'failed')
+          ),
+          request_id TEXT NOT NULL CHECK (length(request_id) > 0),
+          conversation_id TEXT NOT NULL CHECK (length(conversation_id) > 0),
+          assessment_connection_id TEXT NOT NULL
+            CHECK (length(assessment_connection_id) > 0),
+          assessment_model TEXT NOT NULL CHECK (length(assessment_model) > 0),
+          token TEXT,
+          owner_instance_id TEXT,
+          lease_expires_at INTEGER,
+          attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+          last_error TEXT,
+          report_json TEXT CHECK (
+            report_json IS NULL OR json_valid(report_json)
+          ),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE INDEX round_reports_status_updated_idx
+          ON round_reports(owner_id, status, updated_at);
+
+        CREATE INDEX round_reports_claim_idx
+          ON round_reports(owner_instance_id, lease_expires_at);
+      `);
+    }
   }
 ];
 
 function applyMigration(database: DatabaseSync, migration: Migration, now: number): void {
+  const foreignKeys = database
+    .prepare("PRAGMA foreign_keys")
+    .get() as { foreign_keys: number };
+  const legacyAlterTable = database
+    .prepare("PRAGMA legacy_alter_table")
+    .get() as { legacy_alter_table: number };
+  if (migration.foreignKeysOff) {
+    database.exec(`
+      PRAGMA foreign_keys = OFF;
+      PRAGMA legacy_alter_table = ON;
+    `);
+  }
   database.exec("BEGIN IMMEDIATE");
   try {
     const alreadyApplied = database
@@ -510,6 +708,14 @@ function applyMigration(database: DatabaseSync, migration: Migration, now: numbe
     }
 
     migration.apply(database);
+    if (migration.foreignKeysOff) {
+      const violations = database
+        .prepare("PRAGMA foreign_key_check")
+        .all();
+      if (violations.length > 0) {
+        throw new Error("Migration introduced foreign key violations");
+      }
+    }
     database
       .prepare(
         "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)"
@@ -519,6 +725,17 @@ function applyMigration(database: DatabaseSync, migration: Migration, now: numbe
   } catch (error) {
     database.exec("ROLLBACK");
     throw error;
+  } finally {
+    if (migration.foreignKeysOff) {
+      database.exec(
+        `PRAGMA legacy_alter_table = ${
+          legacyAlterTable.legacy_alter_table === 1 ? "ON" : "OFF"
+        };`
+      );
+      database.exec(
+        `PRAGMA foreign_keys = ${foreignKeys.foreign_keys === 1 ? "ON" : "OFF"};`
+      );
+    }
   }
 }
 

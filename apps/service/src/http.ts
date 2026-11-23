@@ -14,9 +14,11 @@ import {
   type InterviewListResponse,
   type CheckProviderConnectionRequest,
   type ResumeListResponse,
+  type ReportState,
   type RoundControlRequest,
   type RoundListResponse,
   type SkipRequest,
+  type StartRetestRequest,
   type StartRoundRequest,
   type SaveResumeVersionInput,
   type SaveProviderConnectionRequest,
@@ -36,6 +38,10 @@ import {
   RoundServiceError,
   type RoundStore
 } from "./rounds.js";
+import {
+  ReportServiceError,
+  type ReportStore
+} from "./reports.js";
 import {
   ProviderGateway,
   ProviderSettingsError,
@@ -79,8 +85,20 @@ export interface ApiHandlerContext {
   resumes: ResumeStore;
   interviews: InterviewStore;
   rounds: RoundStore;
+  reports: ReportStore;
   providerSettings: ProviderSettingsService;
   providerGateway: ProviderGateway;
+}
+
+function ensureReportForEndedRound(
+  context: ApiHandlerContext,
+  detail: { id: string; status: string }
+): void {
+  if (detail.status !== "ended") {
+    return;
+  }
+  context.reports.ensurePending(detail.id);
+  void context.reports.startGeneration(detail.id).catch(() => undefined);
 }
 
 export type ApiHandler = (
@@ -299,6 +317,14 @@ function withServiceErrors<T>(operation: () => T): T {
       );
     }
     if (error instanceof RoundServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    if (error instanceof ReportServiceError) {
       throw new ApiRequestError(
         error.status,
         error.code,
@@ -598,7 +624,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
     }
 
     const roundMatch = requestUrl.pathname.match(
-      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route))?$/
+      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route|\/report|\/retest))?$/
     );
     if (roundMatch) {
       const roundId = decodePathSegment(roundMatch[1]!);
@@ -627,6 +653,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
               requestBody as unknown as AnswerRequest
             )
           );
+          ensureReportForEndedRound(context, detail);
           sendJson(response, 200, detail);
           return true;
         }
@@ -639,13 +666,52 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
               requestBody as unknown as SkipRequest
             )
           );
+          ensureReportForEndedRound(context, detail);
           sendJson(response, 200, detail);
           return true;
         }
       }
 
       if (controlAction) {
+        if (controlAction === "/report") {
+          const method = (request.method ?? "GET").toUpperCase();
+          if (method === "GET") {
+            const state: ReportState = withServiceErrors(() =>
+              context.reports.readReport(roundId)
+            );
+            if (
+              state.status === "pending" ||
+              state.status === "generating"
+            ) {
+              void context.reports
+                .startGeneration(roundId)
+                .catch(() => undefined);
+            }
+            sendJson(response, 200, state);
+            return true;
+          }
+          assertMethod(request, "POST");
+          readJsonObject(body);
+          const state = await withServiceErrorsAsync(() =>
+            context.reports.startGeneration(roundId)
+          );
+          sendJson(response, 200, state);
+          return true;
+        }
         assertMethod(request, "POST");
+        if (controlAction === "/retest") {
+          const requestBody = readJsonObject(
+            body
+          ) as unknown as StartRetestRequest;
+          const detail = await withServiceErrorsAsync(() =>
+            context.reports.startRetest({
+              ...requestBody,
+              parentRoundId: roundId
+            })
+          );
+          sendJson(response, 200, detail);
+          return true;
+        }
         if (controlAction === "/route") {
           const requestBody = readJsonObject(
             body
@@ -660,6 +726,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
           const detail = await withServiceErrorsAsync(() =>
             context.rounds.advance(roundId)
           );
+          ensureReportForEndedRound(context, detail);
           sendJson(response, 200, detail);
           return true;
         }
@@ -677,6 +744,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
           const detail = await withServiceErrorsAsync(() =>
             context.rounds.resume(roundId, requestBody)
           );
+          ensureReportForEndedRound(context, detail);
           sendJson(response, 200, detail);
           return true;
         }
@@ -684,6 +752,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
           const detail = withServiceErrors(() =>
             context.rounds.finish(roundId, requestBody)
           );
+          ensureReportForEndedRound(context, detail);
           sendJson(response, 200, detail);
           return true;
         }
