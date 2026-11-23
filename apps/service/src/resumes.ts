@@ -46,6 +46,7 @@ export type ResumeServiceErrorCode =
   | "RESUME_NOT_FOUND"
   | "RESUME_VERSION_NOT_FOUND"
   | "RESUME_VERSION_CONFLICT"
+  | "RESUME_ARCHIVED"
   | "REQUEST_ID_REUSED";
 
 export class ResumeServiceError extends Error {
@@ -87,6 +88,17 @@ export class ResumeVersionConflictError extends ResumeServiceError {
     this.name = "ResumeVersionConflictError";
     this.attemptedBaseVersionId = attemptedBaseVersionId;
     this.currentVersion = currentVersion;
+  }
+}
+
+export class ResumeArchivedError extends ResumeServiceError {
+  constructor() {
+    super(
+      409,
+      "RESUME_ARCHIVED",
+      "归档简历只读，不能再保存新版本"
+    );
+    this.name = "ResumeArchivedError";
   }
 }
 
@@ -454,13 +466,25 @@ export class ResumeStore {
         return JSON.parse(receipt.result_json) as ResumeVersion;
       }
 
+      const summary = this.readSummary(database, input.resumeId);
+      if (summary.archivedAt !== null) {
+        throw new ResumeArchivedError();
+      }
+
       const currentVersion = this.readVersionRecord(
         database,
         input.resumeId,
-        this.readSummary(database, input.resumeId).latestVersionId
+        summary.latestVersionId
       );
       if (!currentVersion) {
         throw new ResumeNotFoundError();
+      }
+
+      if (input.baseVersionId !== currentVersion.id) {
+        throw new ResumeVersionConflictError(
+          input.baseVersionId,
+          currentVersion
+        );
       }
 
       if (input.markdown === currentVersion.markdown) {
@@ -472,13 +496,6 @@ export class ResumeStore {
           currentVersion
         );
         return currentVersion;
-      }
-
-      if (input.baseVersionId !== currentVersion.id) {
-        throw new ResumeVersionConflictError(
-          input.baseVersionId,
-          currentVersion
-        );
       }
 
       const now = this.now();

@@ -41,8 +41,8 @@ function App() {
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">IA</span>
           <div>
-            <p className="eyebrow">InterviewAll · 本地工作台</p>
-            <h1 id="page-title">简历先清楚，模拟才有依据。</h1>
+            <p className="eyebrow">个人面试练习</p>
+            <h1 id="page-title">InterviewAll 工作台</h1>
           </div>
         </div>
         <section className="status-card" aria-live="polite">

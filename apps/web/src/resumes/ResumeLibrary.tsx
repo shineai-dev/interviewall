@@ -23,6 +23,15 @@ import {
 import { DiffView } from "./DiffView.js";
 import { MarkdownView } from "./MarkdownView.js";
 import { selectVersionPair } from "./diff.js";
+import {
+  ensurePendingMutation,
+  isAmbiguousMutationFailure,
+  type PendingMutation
+} from "./pending.js";
+import {
+  reconcileConflictRecovery,
+  reconcileSaveRefresh
+} from "./sync.js";
 
 export interface ResumeLibraryProps {
   onStartInterview?: (resume: ResumeSummary) => void;
@@ -36,6 +45,25 @@ type LoadState =
 interface VersionConflict {
   message: string;
   currentVersion: ResumeVersion;
+}
+
+interface CreateMutationPayload {
+  name: string;
+  markdown: string;
+}
+
+interface SaveMutationPayload {
+  resumeId: string;
+  baseVersionId: string;
+  markdown: string;
+}
+
+interface ApplyDetailOptions {
+  preserveDraft?: boolean;
+  preserveComparison?: boolean;
+  baseVersionId?: string;
+  draftVersionId?: string;
+  preferredAfterVersionId?: string;
 }
 
 function summaryOf(detail: ResumeDetail): ResumeSummary {
@@ -90,6 +118,16 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
   const [errorMessage, setErrorMessage] = useState("");
   const [conflict, setConflict] = useState<VersionConflict | null>(null);
   const createNameRef = useRef<HTMLInputElement>(null);
+  const activeResumeIdRef = useRef<string | null>(null);
+  const detailRevisionRef = useRef(0);
+  const selectionEpochRef = useRef(0);
+  const draftRef = useRef("");
+  const beforeVersionIdRef = useRef("");
+  const afterVersionIdRef = useRef("");
+  const pendingCreateRef =
+    useRef<PendingMutation<CreateMutationPayload> | null>(null);
+  const pendingSaveRef =
+    useRef<PendingMutation<SaveMutationPayload> | null>(null);
 
   const activeResumes = useMemo(
     () => resumes.filter((resume) => resume.archivedAt === null),
@@ -124,52 +162,86 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     });
   }
 
+  function updateDraft(value: string): void {
+    draftRef.current = value;
+    setDraft(value);
+  }
+
+  function updateComparison(beforeId: string, afterId: string): void {
+    beforeVersionIdRef.current = beforeId;
+    afterVersionIdRef.current = afterId;
+    setBeforeVersionId(beforeId);
+    setAfterVersionId(afterId);
+  }
+
   function applyDetail(
     nextDetail: ResumeDetail,
-    preserveDraft = false,
-    preferredAfterVersionId?: string
+    options: ApplyDetailOptions = {}
   ): void {
+    selectionEpochRef.current += 1;
+    detailRevisionRef.current += 1;
+    activeResumeIdRef.current = nextDetail.id;
     setDetail(nextDetail);
     setSelectedId(nextDetail.id);
     replaceSummary(nextDetail);
     setConfirmArchive(false);
 
     const latest = nextDetail.versions.at(-1);
-    if (!preserveDraft && latest) {
-      setDraft(latest.markdown);
-      setBaseVersionId(latest.id);
+    if (!options.preserveDraft && latest) {
+      const draftVersion =
+        nextDetail.versions.find(
+          (version) => version.id === options.draftVersionId
+        ) ?? latest;
+      updateDraft(draftVersion.markdown);
+      setBaseVersionId(options.baseVersionId ?? latest.id);
       setPreviewVersion("draft");
+    } else if (options.baseVersionId) {
+      setBaseVersionId(options.baseVersionId);
     }
 
-    if (preferredAfterVersionId) {
+    if (options.preferredAfterVersionId && !options.preserveComparison) {
       const pair = selectVersionPair(
         nextDetail.versions,
-        preferredAfterVersionId
+        options.preferredAfterVersionId
       );
-      setBeforeVersionId(pair.beforeId);
-      setAfterVersionId(pair.afterId);
-    } else {
+      updateComparison(pair.beforeId, pair.afterId);
+    } else if (!options.preferredAfterVersionId) {
       const fallbackPair = selectVersionPair(nextDetail.versions);
-      setBeforeVersionId((current) =>
-        nextDetail.versions.some((version) => version.id === current)
-          ? current
-          : fallbackPair.beforeId
-      );
-      setAfterVersionId((current) =>
-        nextDetail.versions.some((version) => version.id === current)
-          ? current
+      updateComparison(
+        nextDetail.versions.some(
+          (version) => version.id === beforeVersionIdRef.current
+        )
+          ? beforeVersionIdRef.current
+          : fallbackPair.beforeId,
+        nextDetail.versions.some(
+          (version) => version.id === afterVersionIdRef.current
+        )
+          ? afterVersionIdRef.current
           : fallbackPair.afterId
       );
     }
   }
 
   async function selectResume(resumeId: string): Promise<void> {
+    const selectionEpoch = ++selectionEpochRef.current;
+    activeResumeIdRef.current = resumeId;
+    setSelectedId(resumeId);
     setErrorMessage("");
     setConflict(null);
     try {
       const nextDetail = await readResume(resumeId);
+      if (selectionEpoch !== selectionEpochRef.current) {
+        return;
+      }
       applyDetail(nextDetail);
     } catch (error) {
+      if (selectionEpoch !== selectionEpochRef.current) {
+        return;
+      }
+      if (detail) {
+        activeResumeIdRef.current = detail.id;
+        setSelectedId(detail.id);
+      }
       setErrorMessage(
         error instanceof Error ? error.message : "无法读取这份简历。"
       );
@@ -193,8 +265,12 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
           return;
         }
 
+        const initialSelectionEpoch = selectionEpochRef.current;
         const firstDetail = await readResume(first.id);
-        if (active) {
+        if (
+          active &&
+          initialSelectionEpoch === selectionEpochRef.current
+        ) {
           applyDetail(firstDetail);
         }
       })
@@ -224,21 +300,40 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     setErrorMessage("");
     setMessage("");
 
+    const payload: CreateMutationPayload = {
+      name: createName.trim(),
+      markdown: createMarkdown
+    };
+    const pending = ensurePendingMutation(
+      pendingCreateRef.current,
+      payload,
+      nextRequestId
+    );
+    pendingCreateRef.current = pending;
+
     try {
       const created = await createResume({
-        name: createName,
-        markdown: createMarkdown,
-        requestId: nextRequestId()
+        name: pending.payload.name,
+        markdown: pending.payload.markdown,
+        requestId: pending.requestId
       });
+      pendingCreateRef.current = null;
       applyDetail(created);
       setCreateName("");
       setCreateMarkdown("");
       setCreateOpen(false);
       setMessage(`已创建「${created.name}」v1。`);
     } catch (error) {
-      setErrorMessage(
-        error instanceof Error ? error.message : "创建简历失败。"
-      );
+      if (isAmbiguousMutationFailure(error)) {
+        setErrorMessage(
+          "创建结果暂未确认。保持表单内容不变并重试会复用同一请求，不会重复创建。"
+        );
+      } else {
+        pendingCreateRef.current = null;
+        setErrorMessage(
+          error instanceof Error ? error.message : "创建简历失败。"
+        );
+      }
     } finally {
       setCreating(false);
     }
@@ -254,22 +349,82 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     setMessage("");
     setConflict(null);
 
+    const requestedResumeId = detail.id;
+    const capturedDetailRevision = detailRevisionRef.current;
+    const submittedMarkdown = draftRef.current;
+    const capturedBeforeVersionId = beforeVersionIdRef.current;
+    const capturedAfterVersionId = afterVersionIdRef.current;
+    const payload: SaveMutationPayload = {
+      resumeId: requestedResumeId,
+      baseVersionId,
+      markdown: submittedMarkdown
+    };
+    const pending = ensurePendingMutation(
+      pendingSaveRef.current,
+      payload,
+      nextRequestId
+    );
+    pendingSaveRef.current = pending;
+    let committedVersion: ResumeVersion | undefined;
+
     try {
-      const version = await saveResumeVersion(detail.id, {
-        baseVersionId,
-        markdown: draft,
-        requestId: nextRequestId()
+      const version = await saveResumeVersion(requestedResumeId, {
+        baseVersionId: pending.payload.baseVersionId,
+        markdown: pending.payload.markdown,
+        requestId: pending.requestId
       });
-      const refreshed = await readResume(detail.id);
-      applyDetail(refreshed, false, version.id);
-      setPreviewVersion(version.id);
-      setMessage(
-        version.versionNumber === detail.latestVersionNumber
-          ? `内容未变化，仍使用 v${version.versionNumber}。`
-          : `已保存为 v${version.versionNumber}。`
-      );
+      committedVersion = version;
+      pendingSaveRef.current = null;
+
+      const refreshed = await readResume(requestedResumeId);
+      const decision = reconcileSaveRefresh({
+        requestedResumeId,
+        activeResumeId: activeResumeIdRef.current,
+        capturedDetailRevision,
+        activeDetailRevision: detailRevisionRef.current,
+        submittedMarkdown,
+        currentDraft: draftRef.current,
+        capturedBeforeVersionId,
+        capturedAfterVersionId,
+        activeBeforeVersionId: beforeVersionIdRef.current,
+        activeAfterVersionId: afterVersionIdRef.current,
+        savedVersionId: version.id,
+        latest: refreshed
+      });
+
+      if (!decision.acceptDetail) {
+        setMessage(
+          `已保存为 v${version.versionNumber}；当前页面已切换到其他内容，未覆盖正在查看的简历。`
+        );
+        return;
+      }
+
+      applyDetail(refreshed, {
+        preserveDraft: decision.preserveDraft,
+        preserveComparison: decision.preserveComparison,
+        baseVersionId: decision.baseVersionId,
+        draftVersionId: version.id,
+        preferredAfterVersionId: decision.afterId
+      });
+      setPreviewVersion(decision.preserveDraft ? "draft" : version.id);
+      if (decision.hasNewerVersion) {
+        setMessage(
+          `已保存为 v${version.versionNumber}；服务端已有更新版本，继续保存前需重新核对基线。`
+        );
+      } else if (decision.preserveDraft) {
+        setMessage(
+          `已保存为 v${version.versionNumber}，请求期间输入的后续编辑已保留。`
+        );
+      } else {
+        setMessage(
+          version.versionNumber === detail.latestVersionNumber
+            ? `内容未变化，仍使用 v${version.versionNumber}。`
+            : `已保存为 v${version.versionNumber}。`
+        );
+      }
     } catch (error) {
       if (error instanceof ResumeApiError && error.code === "RESUME_VERSION_CONFLICT") {
+        pendingSaveRef.current = null;
         const currentVersion = asVersion(error.details.currentVersion);
         if (currentVersion) {
           setConflict({
@@ -279,7 +434,30 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
         } else {
           setErrorMessage(error.message);
         }
+      } else if (error instanceof ResumeApiError && error.code === "RESUME_ARCHIVED") {
+        pendingSaveRef.current = null;
+        setErrorMessage(error.message);
+        try {
+          const latest = await readResume(requestedResumeId);
+          if (
+            activeResumeIdRef.current === requestedResumeId &&
+            detailRevisionRef.current === capturedDetailRevision
+          ) {
+            applyDetail(latest, { preserveDraft: true });
+          }
+        } catch {
+          // The archive response already explained the conflict.
+        }
+      } else if (committedVersion) {
+        setErrorMessage(
+          `v${committedVersion.versionNumber} 已保存，但界面刷新失败。重新打开简历即可读取已提交版本。`
+        );
+      } else if (isAmbiguousMutationFailure(error)) {
+        setErrorMessage(
+          "保存结果暂未确认。保持草稿和基线不变并重试会复用同一请求，不会重复生成版本。"
+        );
       } else {
+        pendingSaveRef.current = null;
         setErrorMessage(
           error instanceof Error ? error.message : "保存版本失败。"
         );
@@ -295,20 +473,29 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     }
 
     setErrorMessage("");
+    const requestedResumeId = detail.id;
+    const capturedDetailRevision = detailRevisionRef.current;
     try {
-      const latest = await readResume(detail.id);
-      applyDetail(latest, true);
-      setBaseVersionId(conflict.currentVersion.id);
-      setPreviewVersion(conflict.currentVersion.id);
-      const pair = selectVersionPair(
-        latest.versions,
-        conflict.currentVersion.id
-      );
-      setBeforeVersionId(pair.beforeId);
-      setAfterVersionId(pair.afterId);
+      const latest = await readResume(requestedResumeId);
+      if (
+        activeResumeIdRef.current !== requestedResumeId ||
+        detailRevisionRef.current !== capturedDetailRevision
+      ) {
+        return;
+      }
+      const recovery = reconcileConflictRecovery(latest);
+      applyDetail(latest, {
+        preserveDraft: true,
+        baseVersionId: recovery.baseVersionId,
+        preferredAfterVersionId: recovery.afterId
+      });
+      setPreviewVersion("draft");
       setConflict(null);
+      const currentVersion = latest.versions.find(
+        (version) => version.id === recovery.baseVersionId
+      );
       setMessage(
-        `已采用 v${conflict.currentVersion.versionNumber} 为基线，草稿内容仍然保留。`
+        `已采用服务端最新 v${currentVersion?.versionNumber ?? latest.latestVersionNumber} 为基线，草稿内容仍然保留。`
       );
     } catch (error) {
       setErrorMessage(
@@ -329,11 +516,19 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     setArchiving(true);
     setErrorMessage("");
     setMessage("");
+    const requestedResumeId = detail.id;
+    const capturedDetailRevision = detailRevisionRef.current;
     try {
-      const archived = await archiveResume(detail.id, {
+      const archived = await archiveResume(requestedResumeId, {
         requestId: nextRequestId()
       });
-      applyDetail(archived, true);
+      if (
+        activeResumeIdRef.current !== requestedResumeId ||
+        detailRevisionRef.current !== capturedDetailRevision
+      ) {
+        return;
+      }
+      applyDetail(archived, { preserveDraft: true });
       setMessage("简历已归档，历史版本仍可读取。");
     } catch (error) {
       setErrorMessage(
@@ -344,10 +539,6 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
       setConfirmArchive(false);
     }
   }
-
-  const startDisabledReasonId = detail
-    ? `start-disabled-${detail.id}`
-    : undefined;
 
   return (
     <section className="resume-library" aria-labelledby="resume-library-title">
@@ -403,6 +594,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
               onChange={(event) => setCreateName(event.target.value)}
               placeholder="例如：SRE 平台工程"
               maxLength={120}
+              disabled={creating}
               required
             />
           </label>
@@ -413,6 +605,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
               value={createMarkdown}
               onChange={(event) => setCreateMarkdown(event.target.value)}
               placeholder={"# 姓名\n\n## 经历\n\n- 项目与结果"}
+              disabled={creating}
               required
             />
           </label>
@@ -515,19 +708,15 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                   </p>
                 </div>
                 <div className="titlebar-actions">
-                  <button
-                    className="button button--primary"
-                    type="button"
-                    disabled={!onStartInterview || detail.archivedAt !== null}
-                    aria-describedby={
-                      !onStartInterview && detail.archivedAt === null
-                        ? startDisabledReasonId
-                        : undefined
-                    }
-                    onClick={() => onStartInterview?.(summaryOf(detail))}
-                  >
-                    开始模拟
-                  </button>
+                  {onStartInterview && detail.archivedAt === null ? (
+                    <button
+                      className="button button--primary"
+                      type="button"
+                      onClick={() => onStartInterview(summaryOf(detail))}
+                    >
+                      开始模拟
+                    </button>
+                  ) : null}
                   {detail.archivedAt === null ? (
                     <>
                       <button
@@ -538,7 +727,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                         }
                         type="button"
                         onClick={() => void handleArchive()}
-                        disabled={archiving}
+                        disabled={archiving || saving}
                       >
                         {archiving
                           ? "正在归档…"
@@ -560,12 +749,6 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                   ) : null}
                 </div>
               </header>
-
-              {!onStartInterview && detail.archivedAt === null ? (
-                <p className="handoff-note" id={startDisabledReasonId}>
-                  面试创建入口将在 Task 4 接入；这里已预留当前简历的明确交接动作。
-                </p>
-              ) : null}
 
               {conflict ? (
                 <div className="conflict-panel" role="alert">
@@ -606,7 +789,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                     className="resume-editor"
                     aria-label="简历 Markdown 正文"
                     value={draft}
-                    onChange={(event) => setDraft(event.target.value)}
+                    onChange={(event) => updateDraft(event.target.value)}
                     readOnly={detail.archivedAt !== null}
                     spellCheck={false}
                   />
@@ -616,7 +799,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                         className="button button--primary"
                         type="button"
                         onClick={() => void handleSave()}
-                        disabled={saving || conflict !== null}
+                        disabled={saving || archiving || conflict !== null}
                       >
                         {saving ? "正在保存…" : "保存为新版本"}
                       </button>
@@ -691,7 +874,12 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                     <span>左侧版本</span>
                     <select
                       value={beforeVersionId}
-                      onChange={(event) => setBeforeVersionId(event.target.value)}
+                      onChange={(event) =>
+                        updateComparison(
+                          event.target.value,
+                          afterVersionIdRef.current
+                        )
+                      }
                     >
                       {detail.versions.map((version) => (
                         <option value={version.id} key={version.id}>
@@ -704,7 +892,12 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                     <span>右侧版本</span>
                     <select
                       value={afterVersionId}
-                      onChange={(event) => setAfterVersionId(event.target.value)}
+                      onChange={(event) =>
+                        updateComparison(
+                          beforeVersionIdRef.current,
+                          event.target.value
+                        )
+                      }
                     >
                       {detail.versions.map((version) => (
                         <option value={version.id} key={version.id}>

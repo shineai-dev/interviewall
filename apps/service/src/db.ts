@@ -140,6 +140,7 @@ export async function openLocalDatabase(
       PRAGMA foreign_keys = ON;
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
+      PRAGMA recursive_triggers = ON;
       PRAGMA synchronous = NORMAL;
     `);
 

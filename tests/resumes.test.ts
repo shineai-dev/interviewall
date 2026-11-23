@@ -20,6 +20,14 @@ import {
   groupDiffSections,
   selectVersionPair
 } from "../apps/web/src/resumes/diff.js";
+import {
+  ensurePendingMutation,
+  isAmbiguousMutationFailure
+} from "../apps/web/src/resumes/pending.js";
+import {
+  reconcileConflictRecovery,
+  reconcileSaveRefresh
+} from "../apps/web/src/resumes/sync.js";
 import type {
   ResumeDetail,
   ResumeListResponse,
@@ -223,6 +231,84 @@ describe("resume versions", () => {
     expect(local.readResume(java.id).versions).toHaveLength(1);
   });
 
+  it("rejects stale or foreign bases even when the submitted text equals current", async () => {
+    const database = await openTestDatabase();
+    const store = createResumeStore(database, {
+      ownerId: "local-owner",
+      now: () => 1_700_000_000_250
+    });
+    const sre = store.createResume({
+      name: "SRE",
+      markdown: "SRE v1",
+      requestId: "same-text-create-sre"
+    });
+    const java = store.createResume({
+      name: "Java",
+      markdown: "Java v1",
+      requestId: "same-text-create-java"
+    });
+
+    expect(() =>
+      store.saveResumeVersion({
+        resumeId: java.id,
+        baseVersionId: sre.versions[0]!.id,
+        markdown: java.versions[0]!.markdown,
+        requestId: "same-text-foreign-base"
+      })
+    ).toThrow(ResumeVersionConflictError);
+
+    const javaV2 = store.saveResumeVersion({
+      resumeId: java.id,
+      baseVersionId: java.versions[0]!.id,
+      markdown: "Java v2",
+      requestId: "same-text-java-v2"
+    });
+    expect(() =>
+      store.saveResumeVersion({
+        resumeId: java.id,
+        baseVersionId: java.versions[0]!.id,
+        markdown: javaV2.markdown,
+        requestId: "same-text-stale-base"
+      })
+    ).toThrow(ResumeVersionConflictError);
+    expect(store.readResume(java.id).versions).toHaveLength(2);
+  });
+
+  it("replays committed creates and saves after a lost response without duplicates", async () => {
+    const database = await openTestDatabase();
+    const store = createResumeStore(database, {
+      ownerId: "local-owner",
+      now: () => 1_700_000_000_275
+    });
+    const createInput = {
+      name: "网络重试",
+      markdown: "v1",
+      requestId: "lost-response-create"
+    };
+
+    const committedCreate = store.createResume(createInput);
+    const replayedCreate = store.createResume(createInput);
+
+    expect(replayedCreate).toEqual(committedCreate);
+    expect(store.listResumes().resumes).toHaveLength(1);
+
+    const saveInput = {
+      resumeId: committedCreate.id,
+      baseVersionId: committedCreate.versions[0]!.id,
+      markdown: "v2",
+      requestId: "lost-response-save"
+    };
+    const committedSave = store.saveResumeVersion(saveInput);
+    const replayedSave = store.saveResumeVersion(saveInput);
+
+    expect(replayedSave).toEqual(committedSave);
+    expect(store.readResume(committedCreate.id)).toMatchObject({
+      latestVersionId: committedSave.id,
+      latestVersionNumber: 2,
+      versions: [{ markdown: "v1" }, { markdown: "v2" }]
+    });
+  });
+
   it("makes version rows immutable and records numbered ownership migrations", async () => {
     const database = await openTestDatabase();
     const store = createResumeStore(database, {
@@ -260,6 +346,113 @@ describe("resume versions", () => {
           .run(resume.versions[0]!.id);
       })
     ).toThrow(/append-only/i);
+
+    database.transaction((connection) => {
+      connection
+        .prepare(`
+          INSERT INTO resume_versions (
+            id,
+            resume_id,
+            owner_id,
+            version_number,
+            base_version_id,
+            markdown,
+            source,
+            created_at
+          )
+          VALUES (?, ?, ?, ?, NULL, ?, 'manual', ?)
+        `)
+        .run(
+          "version_replace_probe",
+          resume.id,
+          "local-owner",
+          99,
+          "replace probe",
+          1_700_000_000_301
+        );
+    });
+    expect(
+      database.connection.prepare("PRAGMA recursive_triggers").get()
+    ).toEqual({ recursive_triggers: 1 });
+    expect(() =>
+      database.transaction((connection) => {
+        connection
+          .prepare(`
+            INSERT OR REPLACE INTO resume_versions (
+              id,
+              resume_id,
+              owner_id,
+              version_number,
+              base_version_id,
+              markdown,
+              source,
+              created_at
+            )
+            VALUES (?, ?, ?, ?, NULL, ?, 'manual', ?)
+          `)
+          .run(
+            "version_replace_probe",
+            resume.id,
+            "local-owner",
+            99,
+            "tampered",
+            1_700_000_000_302
+          );
+      })
+    ).toThrow(/append-only/i);
+    expect(
+      database.connection
+        .prepare("SELECT markdown FROM resume_versions WHERE id = ?")
+        .get("version_replace_probe")
+    ).toEqual({ markdown: "replace probe" });
+  });
+
+  it("blocks a newly saved version after archive but replays pre-archive receipts", async () => {
+    const database = await openTestDatabase();
+    const store = createResumeStore(database, {
+      ownerId: "local-owner",
+      now: () => 1_700_000_000_350
+    });
+    const resume = store.createResume({
+      name: "归档并发",
+      markdown: "v1",
+      requestId: "archive-concurrency-create"
+    });
+    const v2 = store.saveResumeVersion({
+      resumeId: resume.id,
+      baseVersionId: resume.versions[0]!.id,
+      markdown: "v2",
+      requestId: "archive-concurrency-v2"
+    });
+    store.archiveResume({
+      resumeId: resume.id,
+      requestId: "archive-concurrency-archive"
+    });
+
+    expect(
+      store.saveResumeVersion({
+        resumeId: resume.id,
+        baseVersionId: resume.versions[0]!.id,
+        markdown: v2.markdown,
+        requestId: "archive-concurrency-v2"
+      })
+    ).toEqual(v2);
+    let archiveRejection: unknown;
+    try {
+      store.saveResumeVersion({
+        resumeId: resume.id,
+        baseVersionId: v2.id,
+        markdown: "late edit",
+        requestId: "archive-concurrency-late"
+      });
+    } catch (error) {
+      archiveRejection = error;
+    }
+    expect(archiveRejection).toMatchObject({
+      status: 409,
+      code: "RESUME_ARCHIVED"
+    });
+    expect(store.readResume(resume.id).versions).toHaveLength(2);
   });
 });
 
@@ -400,6 +593,21 @@ describe("resume HTTP API", () => {
         (version) => version.id === sreCreated.versions[0]!.id
       )?.markdown
     ).toBe(sreCreated.versions[0]!.markdown);
+
+    const archivedSave = await call(
+      server,
+      "POST",
+      `/api/resumes/${sreCreated.id}/versions`,
+      {
+        baseVersionId: concurrentVersions[0]!.id,
+        markdown: "# 归档后迟到的保存",
+        requestId: "http-save-archived"
+      }
+    );
+    expect(archivedSave.status).toBe(409);
+    expect(parseBody(archivedSave)).toMatchObject({
+      error: { code: "RESUME_ARCHIVED" }
+    });
   });
 
   it("returns structured validation and ownership errors", async () => {
@@ -446,6 +654,27 @@ describe("resume presentation", () => {
     const visibleText = markup.replace(/<[^>]+>/g, "");
     expect(visibleText).not.toContain("危险链接)");
     expect(markup).toContain("远程图未自动加载");
+  });
+
+  it("preserves nested Markdown list structure", () => {
+    const markup = renderToStaticMarkup(
+      createElement(MarkdownView, {
+        markdown: [
+          "- 平台可靠性",
+          "  - 值班自动化",
+          "  - 容量规划",
+          "- 交付效率",
+          "  - 发布流水线"
+        ].join("\n")
+      })
+    );
+
+    expect(markup).toMatch(
+      /平台可靠性[\s\S]*<ul>[\s\S]*值班自动化[\s\S]*容量规划[\s\S]*<\/ul>/i
+    );
+    expect(markup).toMatch(
+      /交付效率[\s\S]*<ul>[\s\S]*发布流水线[\s\S]*<\/ul>/i
+    );
   });
 
   it("builds line-aware diffs and folds a large replacement into a readable section", () => {
@@ -513,6 +742,153 @@ describe("resume presentation", () => {
     ).toEqual({
       beforeId: "version-1",
       afterId: "version-2"
+    });
+  });
+
+  it("reuses an ambiguous mutation request and payload until the payload changes", () => {
+    const payload = { name: "合成简历", markdown: "v1" };
+    const first = ensurePendingMutation(null, payload, () => "request-1");
+    const replay = ensurePendingMutation(first, payload, () => "request-2");
+    const changed = ensurePendingMutation(
+      first,
+      { ...payload, markdown: "v2" },
+      () => "request-3"
+    );
+
+    expect(isAmbiguousMutationFailure(new TypeError("fetch failed"))).toBe(true);
+    expect(
+      isAmbiguousMutationFailure({
+        status: 503,
+        code: "INTERNAL_ERROR"
+      })
+    ).toBe(true);
+    expect(
+      isAmbiguousMutationFailure({
+        status: 409,
+        code: "RESUME_VERSION_CONFLICT"
+      })
+    ).toBe(false);
+    expect(replay.requestId).toBe("request-1");
+    expect(replay.payload).toEqual(payload);
+    expect(changed.requestId).toBe("request-3");
+  });
+
+  it("guards save refetches and preserves edits typed while the request was in flight", () => {
+    const latest = {
+      id: "resume-1",
+      name: "合成简历",
+      latestVersionId: "version-2",
+      latestVersionNumber: 2,
+      createdAt: 1,
+      updatedAt: 2,
+      archivedAt: null,
+      versions: [
+        {
+          id: "version-1",
+          resumeId: "resume-1",
+          versionNumber: 1,
+          baseVersionId: null,
+          markdown: "v1",
+          source: "manual" as const,
+          createdAt: 1
+        },
+        {
+          id: "version-2",
+          resumeId: "resume-1",
+          versionNumber: 2,
+          baseVersionId: "version-1",
+          markdown: "v2",
+          source: "manual" as const,
+          createdAt: 2
+        }
+      ]
+    } satisfies ResumeDetail;
+
+    const preserved = reconcileSaveRefresh({
+      requestedResumeId: "resume-1",
+      activeResumeId: "resume-1",
+      capturedDetailRevision: 4,
+      activeDetailRevision: 4,
+      submittedMarkdown: "v2",
+      currentDraft: "v2\n- 请求期间继续编辑",
+      capturedBeforeVersionId: "version-1",
+      capturedAfterVersionId: "version-1",
+      activeBeforeVersionId: "version-2",
+      activeAfterVersionId: "version-1",
+      savedVersionId: "version-2",
+      latest
+    });
+    expect(preserved).toEqual({
+      acceptDetail: true,
+      preserveDraft: true,
+      preserveComparison: true,
+      baseVersionId: "version-2",
+      beforeId: "version-1",
+      afterId: "version-2",
+      hasNewerVersion: false
+    });
+
+    expect(
+      reconcileSaveRefresh({
+        requestedResumeId: "resume-1",
+        activeResumeId: "resume-2",
+        capturedDetailRevision: 4,
+        activeDetailRevision: 4,
+        submittedMarkdown: "v2",
+        currentDraft: "v2",
+        capturedBeforeVersionId: "version-1",
+        capturedAfterVersionId: "version-1",
+        activeBeforeVersionId: "version-1",
+        activeAfterVersionId: "version-1",
+        savedVersionId: "version-2",
+        latest
+      }).acceptDetail
+    ).toBe(false);
+    expect(
+      reconcileSaveRefresh({
+        requestedResumeId: "resume-1",
+        activeResumeId: "resume-1",
+        capturedDetailRevision: 4,
+        activeDetailRevision: 5,
+        submittedMarkdown: "v2",
+        currentDraft: "v2",
+        capturedBeforeVersionId: "version-1",
+        capturedAfterVersionId: "version-1",
+        activeBeforeVersionId: "version-1",
+        activeAfterVersionId: "version-1",
+        savedVersionId: "version-2",
+        latest
+      }).acceptDetail
+    ).toBe(false);
+  });
+
+  it("uses the freshly fetched latest version when conflict recovery finds another update", () => {
+    const latest = {
+      id: "resume-1",
+      name: "合成简历",
+      latestVersionId: "version-4",
+      latestVersionNumber: 4,
+      createdAt: 1,
+      updatedAt: 4,
+      archivedAt: null,
+      versions: ["version-1", "version-2", "version-3", "version-4"].map(
+        (id, index) => ({
+          id,
+          resumeId: "resume-1",
+          versionNumber: index + 1,
+          baseVersionId:
+            index === 0 ? null : `version-${String(index).padStart(1, "0")}`,
+          markdown: `v${index + 1}`,
+          source: "manual" as const,
+          createdAt: index + 1
+        })
+      )
+    } satisfies ResumeDetail;
+
+    expect(reconcileConflictRecovery(latest)).toEqual({
+      baseVersionId: "version-4",
+      beforeId: "version-3",
+      afterId: "version-4"
     });
   });
 });
