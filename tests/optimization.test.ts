@@ -82,6 +82,7 @@ class OptimizationModel implements ModelGateway {
   readonly calls: ModelCompletionRequest[] = [];
   failResumeAttempts = 0;
   resumeAttempts = 0;
+  reportEvidenceQuote?: string;
   generatedCitations:
     | ((context: Record<string, any>, attempt: number) => string[])
     | undefined;
@@ -145,14 +146,16 @@ class OptimizationModel implements ModelGateway {
               topicId: string | null;
             }>
           ).find((item) => item.topicId === topic.id);
+          const quote = this.reportEvidenceQuote ?? answer?.text ?? "";
+          const start = answer?.text.indexOf(quote) ?? 0;
           const evidence =
             topic.status === "answered" && answer
               ? [
                   {
                     answerId: answer.id,
-                    end: answer.text.length,
-                    quote: answer.text,
-                    start: 0
+                    end: start + quote.length,
+                    quote,
+                    start
                   }
                 ]
               : [];
@@ -452,14 +455,15 @@ async function waitForReadyReport(
 
 async function completeRoundWithReport(
   server: LocalServer,
-  round: RoundDetail
+  round: RoundDetail,
+  firstAnswer = FIRST_ANSWER
 ): Promise<RoundDetail> {
   const afterIntro = await answerCurrent(
     server,
     round,
     "八年合成交易系统 SRE 经验，负责容量和故障处置。"
   );
-  const afterFirstAnswer = await answerCurrent(server, afterIntro, FIRST_ANSWER);
+  const afterFirstAnswer = await answerCurrent(server, afterIntro, firstAnswer);
   const secondTopic = await readRound(server, afterFirstAnswer.id);
   const promptId = secondTopic.currentPrompt?.id;
   if (!promptId) {
@@ -541,6 +545,61 @@ afterEach(async () => {
 });
 
 describe("resume optimization drafts", () => {
+  it.each([
+    ["5% reduction in latency", "25% reduction in latency"],
+    ["20% reduction in latency", "20% reduction in latency variance"],
+    ["5% reduction in latency", "2.5% reduction in latency"]
+  ])("rejects quantified claim %s with source %s", async (claim, source) => {
+    const model = new OptimizationModel();
+    model.generatedMarkdown = () => `# 合成候选人\n\n- ${claim}`;
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(
+      workspace,
+      `# 合成候选人\n\n- ${source}`
+    );
+
+    const draft = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-partial-quantified-source"),
+      resumeId: resume.id
+    });
+
+    expect(draft.status).toBe("failed");
+    expect(draft.lastError).toBe("OPTIMIZATION_GENERATION_FAILED");
+  });
+
+  it("rejects a quantified claim copied from a clipped report quote", async () => {
+    const model = new OptimizationModel();
+    model.reportEvidenceQuote = "5% reduction in latency";
+    model.generatedMarkdown = () => "# 合成候选人\n\n- 5% reduction in latency";
+    model.generatedCitations = (context) =>
+      (context.evidence as Array<{ answerId: string; quote: string }>)
+        .filter((item) => item.quote === model.reportEvidenceQuote)
+        .map((item) => item.answerId);
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const round = await startRound(workspace, interview.id);
+    const endedRound = await completeRoundWithReport(
+      workspace,
+      round,
+      "25% reduction in latency."
+    );
+
+    const draft = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-clipped-quantified-quote"),
+      resumeId: resume.id,
+      roundId: endedRound.id
+    });
+
+    expect(draft.evidence).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ quote: "5% reduction in latency", start: 1 })
+      ])
+    );
+    expect(draft.status).toBe("failed");
+    expect(draft.lastError).toBe("OPTIMIZATION_GENERATION_FAILED");
+  });
+
   it("uses v2 as the editable base while binding the v1 report and completes v1 through v4", async () => {
     const model = new OptimizationModel();
     const workspace = await startWorkspace(await createWorkspace(), model);

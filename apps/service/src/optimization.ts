@@ -368,7 +368,8 @@ function factSegments(markdown: string): string[] {
         return [];
       }
       return normalized
-        .split(/[.!?。！？；;]+/)
+        // Keep decimal points inside quantities when splitting sentences.
+        .split(/[!?。！？；;]+|(?<!\p{Nd})[.．]|[.．](?!\p{Nd})/u)
         .map((item) => item.trim())
         .filter((item) => item.length >= 3);
     });
@@ -457,21 +458,21 @@ function sourceSupportsFact(fact: string, source: string): boolean {
     .toLowerCase()
     .replace(/\s+/g, " ")
     .trim();
+  if (normalizedFact === "" || normalizedSource === "") {
+    return false;
+  }
+  const factNumbers = numbersIn(normalizedFact);
   if (
-    normalizedFact !== "" &&
-    normalizedSource !== "" &&
-    normalizedSource.includes(normalizedFact)
+    factNumbers.length > 0
+      ? normalizedSource === normalizedFact
+      : normalizedSource.includes(normalizedFact)
   ) {
     return true;
   }
-  const factNumbers = numbersIn(normalizedFact);
   if (
     factNumbers.length > 0 &&
     !supportsQuantifiedContexts(normalizedFact, normalizedSource)
   ) {
-    return false;
-  }
-  if (normalizedFact === "" || normalizedSource === "") {
     return false;
   }
   const sourceNumbers = new Set(numbersIn(normalizedSource));
@@ -516,17 +517,23 @@ function assertGroundedOutput(
     draft.sourceVersion?.markdown ?? ""
   ].flatMap(factSegments);
   const citedIds = new Set(citedAnswerIds);
-  const citedEvidence = draft.evidence
-    .filter((item) => citedIds.has(item.answerId))
-    .flatMap((item) => factSegments(`${item.text}\n${item.quote}`));
+  const citedEvidence = draft.evidence.filter((item) =>
+    citedIds.has(item.answerId)
+  );
+  const citedContexts = citedEvidence.flatMap((item) => factSegments(item.text));
+  // Report quotes can start or end inside a quantity or metric.
+  const citedQuoteContexts = citedEvidence.flatMap((item) =>
+    factSegments(item.quote)
+  );
 
   for (const fact of factSegments(markdown)) {
     if (sourceContexts.some((source) => sourceSupportsFact(fact, source))) {
       continue;
     }
     if (
-      draft.evidence.length > 0 &&
-      citedEvidence.some((source) => sourceSupportsFact(fact, source))
+      citedContexts.some((source) => sourceSupportsFact(fact, source)) ||
+      (numbersIn(fact).length === 0 &&
+        citedQuoteContexts.some((source) => sourceSupportsFact(fact, source)))
     ) {
       continue;
     }
