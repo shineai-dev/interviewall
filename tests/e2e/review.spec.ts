@@ -170,8 +170,9 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     .getByRole("checkbox", { name: "选择重练 故障处置" })
     .check();
 
+  const parentRoundUrl = page.url();
   const parentRoundId = decodeURIComponent(
-    new URL(page.url()).hash.split("/")[2]!
+    new URL(parentRoundUrl).hash.split("/")[2]!
   );
   const savedResume = await request.post(
     `${baseURL}/api/resumes/${resume.id}/versions`,
@@ -249,16 +250,23 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   expect(pendingStorage).not.toContain("最近一次变更");
   expect(pendingStorage).not.toContain("复盘合成简历");
 
-  await page.reload();
-  await expect(page.getByLabel("重练模型")).toHaveValue(
-    "e2e-alt\ne2e-alt-model"
-  );
-  const reloadedSelection = page.getByRole("checkbox", {
+  const selectedTopic = page.getByRole("checkbox", {
     name: "选择重练 故障处置"
   });
-  await expect(reloadedSelection).toBeChecked();
-  await reloadedSelection.uncheck();
-  await reloadedSelection.check();
+  const unselectedTopic = page.getByRole("checkbox", {
+    name: "选择重练 容量治理"
+  });
+  const retestModel = page.getByLabel("重练模型");
+  await expect(selectedTopic).toBeDisabled();
+  await expect(retestModel).toBeDisabled();
+
+  await page.reload();
+  await expect(selectedTopic).toBeChecked();
+  await expect(selectedTopic).toBeDisabled();
+  await expect(unselectedTopic).not.toBeChecked();
+  await expect(unselectedTopic).toBeDisabled();
+  await expect(retestModel).toHaveValue("e2e-alt\ne2e-alt-model");
+  await expect(retestModel).toBeDisabled();
   await expect(
     page.getByText("上次重练请求可能已提交，再次开始会复用同一请求。")
   ).toBeVisible();
@@ -305,6 +313,11 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   expect(
     rounds.rounds.filter((item) => item.parentRoundId === parentRoundId)
   ).toHaveLength(1);
+
+  await page.goto(parentRoundUrl);
+  await expect(selectedTopic).toBeEnabled();
+  await expect(unselectedTopic).toBeEnabled();
+  await expect(retestModel).toBeEnabled();
 
   await page.getByRole("tab", { name: "面试" }).click();
   const interviewCard = page

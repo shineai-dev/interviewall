@@ -940,7 +940,7 @@ export function ReportPanel({
                 <h4 id="retest-title">只重练选中的主题</h4>
                 <p>子轮最先使用开轮时最新的简历版本，不增加正式轮编号。</p>
               </div>
-              <fieldset>
+              <fieldset disabled={pendingRetest !== null}>
                 <legend>选择要重练的问题</legend>
                 {report.questions.map((question) => (
                   <label className="report-retest-choice" key={question.topicId}>
@@ -971,6 +971,7 @@ export function ReportPanel({
                     <label className="field">
                       <span>重练模型</span>
                       <select
+                        disabled={pendingRetest !== null}
                         value={route ? routeKey(route) : ""}
                         onChange={(event) => {
                           const [connectionId, model] =
