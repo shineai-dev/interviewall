@@ -12,12 +12,16 @@ import {
   type CreateInterviewRequest,
   type HealthResponse,
   type InterviewListResponse,
+  type CheckProviderConnectionRequest,
   type ResumeListResponse,
   type RoundControlRequest,
   type RoundListResponse,
   type SkipRequest,
   type StartRoundRequest,
-  type SaveResumeVersionInput
+  type SaveResumeVersionInput,
+  type SaveProviderConnectionRequest,
+  type SetDefaultRouteRequest,
+  type SwitchRoundRouteRequest
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
 import {
@@ -32,6 +36,11 @@ import {
   RoundServiceError,
   type RoundStore
 } from "./rounds.js";
+import {
+  ProviderGateway,
+  ProviderSettingsError,
+  type ProviderSettingsService
+} from "./providers.js";
 
 export const MAX_REQUEST_BYTES = 64 * 1024;
 
@@ -70,6 +79,8 @@ export interface ApiHandlerContext {
   resumes: ResumeStore;
   interviews: InterviewStore;
   rounds: RoundStore;
+  providerSettings: ProviderSettingsService;
+  providerGateway: ProviderGateway;
 }
 
 export type ApiHandler = (
@@ -295,6 +306,13 @@ function withServiceErrors<T>(operation: () => T): T {
         error.details
       );
     }
+    if (error instanceof ProviderSettingsError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message
+      );
+    }
     throw error;
   }
 }
@@ -329,6 +347,13 @@ async function withServiceErrorsAsync<T>(
         error.details
       );
     }
+    if (error instanceof ProviderSettingsError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message
+      );
+    }
     throw error;
   }
 }
@@ -360,6 +385,81 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
       };
       sendJson(response, 200, payload);
       return true;
+    }
+
+    if (requestUrl.pathname === "/api/settings") {
+      assertMethod(request, "GET");
+      const settings = await withServiceErrorsAsync(() =>
+        context.providerSettings.getPublicSettings()
+      );
+      sendJson(response, 200, settings);
+      return true;
+    }
+
+    if (requestUrl.pathname === "/api/settings/default") {
+      if ((request.method ?? "GET").toUpperCase() !== "PUT") {
+        throw new ApiRequestError(
+          405,
+          "METHOD_NOT_ALLOWED",
+          "Only PUT is supported for this endpoint"
+        );
+      }
+      const requestBody = readJsonObject(
+        body
+      ) as unknown as SetDefaultRouteRequest;
+      const settings = await withServiceErrorsAsync(() =>
+        context.providerSettings.setDefaultRoute(requestBody.route)
+      );
+      sendJson(response, 200, settings);
+      return true;
+    }
+
+    const providerMatch = requestUrl.pathname.match(
+      /^\/api\/settings\/connections\/([^/]+)(?:\/(check))?$/
+    );
+    if (providerMatch) {
+      const connectionId = decodePathSegment(providerMatch[1]!);
+      const check = providerMatch[2] === "check";
+      if (check) {
+        assertMethod(request, "POST");
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as CheckProviderConnectionRequest;
+        const result = await withServiceErrorsAsync(() =>
+          context.providerGateway.checkConnection(
+            connectionId,
+            requestBody.model
+          )
+        );
+        sendJson(response, 200, result);
+        return true;
+      }
+
+      const method = (request.method ?? "GET").toUpperCase();
+      if (method === "PUT") {
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as SaveProviderConnectionRequest;
+        const settings = await withServiceErrorsAsync(() =>
+          context.providerSettings.saveConnection(connectionId, requestBody)
+        );
+        await context.providerGateway.invalidate(connectionId);
+        sendJson(response, 200, settings);
+        return true;
+      }
+      if (method === "DELETE") {
+        const settings = await withServiceErrorsAsync(() =>
+          context.providerSettings.deleteConnection(connectionId)
+        );
+        await context.providerGateway.invalidate(connectionId);
+        sendJson(response, 200, settings);
+        return true;
+      }
+      throw new ApiRequestError(
+        405,
+        "METHOD_NOT_ALLOWED",
+        "Only PUT and DELETE are supported for this endpoint"
+      );
     }
 
     if (requestUrl.pathname === "/api/resumes") {
@@ -496,7 +596,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
     }
 
     const roundMatch = requestUrl.pathname.match(
-      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish))?$/
+      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route))?$/
     );
     if (roundMatch) {
       const roundId = decodePathSegment(roundMatch[1]!);
@@ -544,6 +644,16 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
 
       if (controlAction) {
         assertMethod(request, "POST");
+        if (controlAction === "/route") {
+          const requestBody = readJsonObject(
+            body
+          ) as unknown as SwitchRoundRouteRequest;
+          const detail = withServiceErrors(() =>
+            context.rounds.switchRoute(roundId, requestBody)
+          );
+          sendJson(response, 200, detail);
+          return true;
+        }
         if (controlAction === "/advance") {
           const detail = await withServiceErrorsAsync(() =>
             context.rounds.advance(roundId)

@@ -1,0 +1,505 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+
+import type {
+  ProviderSettings,
+  RoundDetail,
+  Route
+} from "../../../../packages/contracts/src/index.js";
+import { readSettings } from "../settings/api.js";
+import {
+  advanceRound,
+  answerPrompt,
+  controlRound,
+  readRound,
+  showPrompt,
+  skipPrompt,
+  switchRoundRoute
+} from "../interviews/api.js";
+
+interface RoundScreenProps {
+  roundId: string;
+  onBack: () => void;
+  onOpenSettings: () => void;
+}
+
+function formatElapsed(milliseconds: number): string {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1_000));
+  return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(
+    seconds % 60
+  ).padStart(2, "0")}`;
+}
+
+function nextId(prefix: string): string {
+  return `${prefix}-${crypto.randomUUID()}`;
+}
+
+export function RoundScreen({
+  roundId,
+  onBack,
+  onOpenSettings
+}: RoundScreenProps) {
+  const [round, setRound] = useState<RoundDetail | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [busyAction, setBusyAction] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [settings, setSettings] = useState<ProviderSettings | null>(null);
+  const [switchRoute, setSwitchRoute] = useState<Route | null>(null);
+  const [clock, setClock] = useState(Date.now());
+  const shownPromptIds = useRef(new Set<string>());
+  const requestIds = useRef(new Map<string, string>());
+  const anchor = useRef({ elapsedMs: 0, at: Date.now() });
+
+  function stableRequestId(key: string, prefix: string): string {
+    const existing = requestIds.current.get(key);
+    if (existing) {
+      return existing;
+    }
+    const created = nextId(prefix);
+    requestIds.current.set(key, created);
+    return created;
+  }
+
+  function applyRound(detail: RoundDetail): void {
+    setRound(detail);
+    anchor.current = {
+      at: Date.now(),
+      elapsedMs: detail.timing.roundElapsedMs
+    };
+    setClock(Date.now());
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void readRound(roundId)
+      .then((detail) => {
+        if (!controller.signal.aborted) {
+          applyRound(detail);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setLoadError(
+            error instanceof Error ? error.message : "无法读取本轮面试。"
+          );
+        }
+      });
+    void readSettings()
+      .then((value) => {
+        if (!controller.signal.aborted) {
+          setSettings(value);
+          setSwitchRoute(value.defaultRoute);
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [roundId]);
+
+  useEffect(() => {
+    if (round === null || round.status === "ended") {
+      return;
+    }
+    const timer = window.setInterval(() => setClock(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [round?.status]);
+
+  useEffect(() => {
+    const prompt = round?.currentPrompt;
+    if (prompt === null || prompt === undefined || prompt.shownAt !== null) {
+      return;
+    }
+    const key = `${round!.id}:${prompt.id}`;
+    if (shownPromptIds.current.has(key)) {
+      return;
+    }
+    shownPromptIds.current.add(key);
+    void showPrompt(round!.id, prompt.id)
+      .then((detail) => {
+        applyRound(detail);
+      })
+      .catch((error: unknown) => {
+        shownPromptIds.current.delete(key);
+        setActionError(
+          error instanceof Error ? error.message : "无法记录题目展示时间。"
+        );
+      });
+  }, [round?.currentPrompt?.id, round?.currentPrompt?.shownAt]);
+
+  useEffect(() => {
+    if (
+      round?.status !== "generating" ||
+      round.generation.status !== "in_flight"
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void readRound(round.id)
+        .then(applyRound)
+        .catch(() => undefined);
+    }, 1_500);
+    return () => window.clearInterval(timer);
+  }, [round?.generation.status, round?.status]);
+
+  const routeChoices = useMemo(
+    () =>
+      settings?.connections.flatMap((connection) =>
+        connection.models.map((model) => ({
+          connection,
+          model
+        }))
+      ) ?? [],
+    [settings]
+  );
+
+  async function runAction(
+    key: string,
+    label: string,
+    operation: () => Promise<RoundDetail>
+  ): Promise<boolean> {
+    if (round === null) {
+      return false;
+    }
+    setBusyAction(key);
+    setActionError("");
+    try {
+      await operation();
+      applyRound(await readRound(round.id));
+      requestIds.current.delete(key);
+      return true;
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : `${label}失败。`
+      );
+      return false;
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function submitAnswer(): Promise<void> {
+    if (!round?.currentPrompt || !answer.trim()) {
+      return;
+    }
+    const promptId = round.currentPrompt.id;
+    const text = answer.trim();
+    const submitted = await runAction(
+      `answer:${promptId}:${text}`,
+      "提交回答",
+      () =>
+        answerPrompt(round.id, promptId, {
+          input: { mode: "text" },
+          requestId: stableRequestId(
+            `answer:${promptId}:${text}`,
+            "answer"
+          ),
+          text
+        })
+    );
+    if (submitted) {
+      setAnswer("");
+    }
+  }
+
+  if (round === null) {
+    return (
+      <section className="round-page">
+        {loadError ? (
+          <p className="notice notice--error" role="alert">{loadError}</p>
+        ) : (
+          <p className="loading-note" role="status">正在读取本轮面试…</p>
+        )}
+        <button className="button button--quiet" type="button" onClick={onBack}>
+          返回面试列表
+        </button>
+      </section>
+    );
+  }
+
+  const paused = round.status === "paused" || round.timing.pausedAt !== null;
+  const elapsed = paused
+    ? round.timing.roundElapsedMs
+    : round.status === "ended"
+      ? round.timing.roundElapsedMs
+      : round.timing.roundElapsedMs + (clock - anchor.current.at);
+  const currentPrompt = round.currentPrompt;
+  const isIntro = currentPrompt?.kind === "intro";
+  const canAnswer =
+    currentPrompt !== null &&
+    currentPrompt.status === "awaiting" &&
+    round.status !== "generating" &&
+    round.status !== "needs_retry" &&
+    round.status !== "ended";
+
+  return (
+    <section className="round-page" aria-labelledby="round-title">
+      <header className="round-header">
+        <div>
+          <p className="section-kicker">
+            第 {round.formalNumber} 轮 · {round.resumeVersion.versionNumber} 版简历
+          </p>
+          <h2 id="round-title">
+            {currentPrompt?.topicId
+              ? round.plan?.topics.find(
+                  (topic) => topic.id === currentPrompt.topicId
+                )?.title ?? "面试进行中"
+              : "面试进行中"}
+          </h2>
+        </div>
+        <div className="round-controls">
+          <time className="round-clock" dateTime={`PT${Math.floor(elapsed / 1_000)}S`}>
+            {formatElapsed(elapsed)}
+          </time>
+          <button
+            className="button button--quiet"
+            type="button"
+            aria-label={paused ? "继续计时" : "暂停计时"}
+            onClick={() =>
+              void runAction(
+                paused ? "resume" : "pause",
+                paused ? "继续计时" : "暂停计时",
+                () =>
+                  controlRound(
+                    round.id,
+                    paused ? "resume" : "pause",
+                    {
+                      requestId: stableRequestId(
+                        paused ? "resume" : "pause",
+                        paused ? "resume-round" : "pause-round"
+                      )
+                    }
+                  )
+              )
+            }
+            disabled={busyAction !== "" || round.status === "ended"}
+          >
+            {busyAction === "pause" || busyAction === "resume"
+              ? "处理中…"
+              : paused
+                ? "继续计时"
+                : "暂停计时"}
+          </button>
+          <button className="text-button" type="button" onClick={onBack}>
+            返回
+          </button>
+        </div>
+      </header>
+
+      {round.timing.reminderDue ? (
+        <p className="round-reminder" role="status">
+          本轮已进行约 60 分钟。可以收尾，也可以继续作答。
+        </p>
+      ) : null}
+      {actionError ? (
+        <p className="notice notice--error" role="alert">{actionError}</p>
+      ) : null}
+
+      {round.status === "ended" ? (
+        <section className="ended-panel" aria-labelledby="ended-title">
+          <p className="section-kicker">本轮结束</p>
+          <h3 id="ended-title">已保存全部回答</h3>
+          <dl className="ended-stats">
+            <div>
+              <dt>回答</dt>
+              <dd>{round.answers.filter((item) => item.topicId).length}</dd>
+            </div>
+            <div>
+              <dt>跳过</dt>
+              <dd>
+                {round.plan?.topics.filter((topic) => topic.status === "skipped")
+                  .length ?? 0}
+              </dd>
+            </div>
+            <div>
+              <dt>用时</dt>
+              <dd>{formatElapsed(round.timing.roundElapsedMs)}</dd>
+            </div>
+          </dl>
+        </section>
+      ) : round.status === "needs_retry" ? (
+        <section className="retry-panel" aria-labelledby="retry-title">
+          <div>
+            <p className="section-kicker">生成未完成</p>
+            <h3 id="retry-title">已提交的回答仍然保留</h3>
+            <p>可以重试当前连接，或明确切换到其他模型后继续。</p>
+          </div>
+          <div className="retry-actions">
+            <button
+              className="button button--primary"
+              type="button"
+              onClick={() =>
+                void runAction("advance", "重试生成", () =>
+                  advanceRound(round.id)
+                )
+              }
+              disabled={busyAction !== ""}
+            >
+              {busyAction === "advance" ? "正在重试…" : "重试生成"}
+            </button>
+            {routeChoices.length > 0 ? (
+              <>
+                <select
+                  aria-label="切换模型"
+                  value={
+                    switchRoute
+                      ? `${switchRoute.connectionId}\n${switchRoute.model}`
+                      : ""
+                  }
+                  onChange={(event) => {
+                    const [connectionId, model] =
+                      event.target.value.split("\n");
+                    if (connectionId && model) {
+                      setSwitchRoute({ connectionId, model });
+                    }
+                  }}
+                >
+                  {routeChoices.map((choice) => (
+                    <option
+                      value={`${choice.connection.id}\n${choice.model}`}
+                      key={`${choice.connection.id}:${choice.model}`}
+                    >
+                      {choice.connection.name} · {choice.model}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="button button--quiet"
+                  type="button"
+                  disabled={switchRoute === null || busyAction !== ""}
+                  onClick={() => {
+                    if (switchRoute === null) {
+                      return;
+                    }
+                    void runAction(
+                      "switch-route",
+                      "切换模型",
+                      async () => {
+                        await switchRoundRoute(round.id, {
+                          requestId: stableRequestId(
+                            "switch-round-route",
+                            "switch-route"
+                          ),
+                          route: switchRoute
+                        });
+                        const refreshed = await readRound(round.id);
+                        return advanceRound(refreshed.id);
+                      }
+                    );
+                  }}
+                >
+                  {busyAction === "switch-route"
+                    ? "正在切换…"
+                    : "切换并继续"}
+                </button>
+              </>
+            ) : null}
+            <button
+              className="text-button"
+              type="button"
+              onClick={onOpenSettings}
+            >
+              连接设置
+            </button>
+          </div>
+        </section>
+      ) : (
+        <>
+          <article className="prompt-panel">
+            <div className="prompt-meta">
+              <span>
+                {isIntro
+                  ? "自我介绍"
+                  : currentPrompt?.kind === "follow_up"
+                    ? `追问 ${currentPrompt.ordinal - 1}`
+                    : "主问题"}
+              </span>
+              <span>{round.route.model}</span>
+            </div>
+            {round.status === "generating" ? (
+              <p className="generation-note" role="status">正在准备下一问…</p>
+            ) : (
+              <h3 data-testid={isIntro ? undefined : "interview-question"}>
+                {currentPrompt?.text}
+              </h3>
+            )}
+            {currentPrompt?.answer ? (
+              <p className="submitted-answer">{currentPrompt.answer.text}</p>
+            ) : null}
+          </article>
+
+          <div className="answer-panel">
+            <label className="field">
+              <span>回答</span>
+              <textarea
+                value={answer}
+                onChange={(event) => setAnswer(event.target.value)}
+                placeholder="按真实经历作答，提交后原文会保留。"
+                disabled={!canAnswer}
+                rows={8}
+              />
+            </label>
+            <div className="answer-actions">
+              <button
+                className="button button--primary"
+                type="button"
+                onClick={() => void submitAnswer()}
+                disabled={!canAnswer || !answer.trim() || busyAction !== ""}
+              >
+                {busyAction.startsWith("answer:")
+                  ? "正在提交…"
+                  : "提交回答"}
+              </button>
+              {currentPrompt && !isIntro ? (
+                <button
+                  className="button button--quiet"
+                  type="button"
+                  onClick={() =>
+                    void runAction("skip", "跳过本题", () =>
+                      skipPrompt(round.id, currentPrompt.id, {
+                        requestId: stableRequestId("skip", "skip-prompt")
+                      })
+                    )
+                  }
+                  disabled={busyAction !== ""}
+                >
+                  {busyAction === "skip" ? "正在跳过…" : "跳过本题"}
+                </button>
+              ) : null}
+              <button
+                className="text-button text-button--danger"
+                type="button"
+                onClick={() => {
+                  if (window.confirm("结束本轮并保留当前回答？")) {
+                    void runAction("finish", "结束本轮", () =>
+                      controlRound(round.id, "finish", {
+                        requestId: stableRequestId("finish", "finish-round")
+                      })
+                    );
+                  }
+                }}
+                disabled={busyAction !== ""}
+              >
+                结束本轮
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      <details className="round-history">
+        <summary>已提交内容</summary>
+        {round.answers.length === 0 ? (
+          <p className="empty-note">还没有已提交回答。</p>
+        ) : (
+          <ol>
+            {round.answers.map((item) => (
+              <li key={item.id}>
+                <p>{item.text}</p>
+                <span>{formatElapsed(item.elapsedMs)}</span>
+              </li>
+            ))}
+          </ol>
+        )}
+      </details>
+    </section>
+  );
+}

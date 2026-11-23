@@ -463,6 +463,38 @@ const migrations: Migration[] = [
           ON round_generation_jobs(owner_instance_id, lease_expires_at);
       `);
     }
+  },
+  {
+    version: 6,
+    name: "round_route_changes",
+    apply(database) {
+      database.exec(`
+        CREATE TABLE round_route_changes (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          round_id TEXT NOT NULL,
+          request_id TEXT NOT NULL CHECK (length(request_id) > 0),
+          from_connection_id TEXT NOT NULL CHECK (length(from_connection_id) > 0),
+          from_model TEXT NOT NULL CHECK (length(from_model) > 0),
+          to_connection_id TEXT NOT NULL CHECK (length(to_connection_id) > 0),
+          to_model TEXT NOT NULL CHECK (length(to_model) > 0),
+          previous_conversation_id TEXT NOT NULL CHECK (length(previous_conversation_id) > 0),
+          conversation_id TEXT NOT NULL CHECK (length(conversation_id) > 0),
+          changed_at INTEGER NOT NULL,
+          UNIQUE (round_id, request_id),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE INDEX round_route_changes_round_changed_idx
+          ON round_route_changes(round_id, changed_at, id);
+      `);
+    }
   }
 ];
 

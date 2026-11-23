@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 
+import type { AgentCommand, AgentKind } from "@learnall/ai";
 import type { ModelGateway } from "../../../packages/contracts/src/index.js";
 import {
   LOCAL_OWNER_ID,
@@ -18,6 +19,11 @@ import {
 import { createInterviewStore } from "./interviews.js";
 import { createResumeStore } from "./resumes.js";
 import { createRoundStore } from "./rounds.js";
+import {
+  openProviderSettings,
+  ProviderGateway,
+  type CredentialVault
+} from "./providers.js";
 import type { Clock } from "./timing.js";
 import { resolveWorkspaceIdentity } from "./workspace.js";
 
@@ -27,6 +33,9 @@ export interface StartServerOptions {
   dataDir: string;
   port: number;
   modelGateway?: ModelGateway;
+  credentialVault?: CredentialVault;
+  commandResolver?: (kind: AgentKind) => Promise<AgentCommand>;
+  providerTimeoutMs?: number;
   now?: Clock;
   newId?: () => string;
 }
@@ -92,6 +101,11 @@ async function closeServer(
 
 export async function startServer(options: StartServerOptions): Promise<LocalServer> {
   const workspace = await resolveWorkspaceIdentity(options.dataDir);
+  const providerSettings = await openProviderSettings({
+    dataDir: options.dataDir,
+    now: options.now,
+    vault: options.credentialVault
+  });
   const database = await openLocalDatabase({
     workspace,
     now: options.now?.()
@@ -107,9 +121,16 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     now: options.now,
     newId: options.newId
   });
+  const providerGateway = new ProviderGateway({
+    commandResolver: options.commandResolver,
+    dataDir: options.dataDir,
+    newId: options.newId,
+    settings: providerSettings,
+    timeoutMs: options.providerTimeoutMs
+  });
   const rounds = createRoundStore(database, {
     ownerId: LOCAL_OWNER_ID,
-    modelGateway: options.modelGateway,
+    modelGateway: options.modelGateway ?? providerGateway,
     now: options.now,
     newId: options.newId
   });
@@ -118,7 +139,9 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     database,
     resumes,
     interviews,
-    rounds
+    rounds,
+    providerGateway,
+    providerSettings
   });
   let localPort = 0;
 
@@ -165,6 +188,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     localPort = await listenOnLoopback(server, options.port);
   } catch (error) {
     await rounds.close();
+    await providerGateway.close();
     database.close();
     throw error;
   }
@@ -182,6 +206,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     close() {
       closePromise ??= closeServer(server, database, async () => {
         await rounds.close();
+        await providerGateway.close();
         await recovery;
       });
       return closePromise;

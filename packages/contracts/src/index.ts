@@ -99,6 +99,52 @@ export interface ModelGateway {
   ): Promise<string>;
 }
 
+export type ProviderKind = "api" | "codex" | "dsh" | "codebuddy";
+
+export interface ProviderConnection {
+  id: string;
+  kind: ProviderKind;
+  name: string;
+  endpoint: string | null;
+  defaultModel: string;
+  models: string[];
+  credentialStored: boolean;
+  updatedAt: number;
+}
+
+export interface ProviderSettings {
+  connections: ProviderConnection[];
+  defaultRoute: Route | null;
+}
+
+export interface SaveProviderConnectionRequest {
+  kind: ProviderKind;
+  name: string;
+  endpoint?: string | null;
+  apiKey?: string;
+  defaultModel: string;
+  models?: string[];
+}
+
+export interface SetDefaultRouteRequest {
+  route: Route;
+}
+
+export interface CheckProviderConnectionRequest {
+  model: string;
+}
+
+export interface ProviderModel {
+  id: string;
+  label?: string;
+}
+
+export interface ProviderConnectionCheck {
+  valid: boolean;
+  message: string;
+  models: ProviderModel[];
+}
+
 export interface CreateInterviewRequest {
   resumeId: string;
   role: string;
@@ -136,6 +182,11 @@ export type RoundStatus =
 export interface StartRoundRequest {
   route: Route;
   ignoreHistory: boolean;
+  requestId: string;
+}
+
+export interface SwitchRoundRouteRequest {
+  route: Route;
   requestId: string;
 }
 
@@ -236,6 +287,12 @@ export interface RoundGenerationState {
   lastError: string | null;
 }
 
+export interface RoundRouteChange {
+  fromRoute: Route;
+  toRoute: Route;
+  changedAt: number;
+}
+
 export interface RoundDetail {
   id: string;
   interviewId: string;
@@ -252,6 +309,7 @@ export interface RoundDetail {
   answers: RoundAnswer[];
   timing: RoundTiming;
   generation: RoundGenerationState;
+  routeHistory: RoundRouteChange[];
   createdAt: number;
   updatedAt: number;
   endedAt: number | null;

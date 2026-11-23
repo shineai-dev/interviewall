@@ -17,14 +17,21 @@ import type {
   RoundPrompt,
   RoundPromptKind,
   RoundPromptStatus,
+  RoundRouteChange,
   RoundStatus,
   RoundTiming,
   RoundTopic,
   Route,
   SkipRequest,
-  StartRoundRequest
+  StartRoundRequest,
+  SwitchRoundRouteRequest
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
+import {
+  buildInterviewPlanMessages,
+  buildInterviewQuestionMessages,
+  FIXED_INTRO
+} from "./interviewer.js";
 import {
   isRoundReminderDue,
   openPauseOverlapMs,
@@ -35,8 +42,6 @@ import {
   type Clock
 } from "./timing.js";
 
-const FIXED_INTRO =
-  "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";
 const GENERATION_LEASE_MS = 120_000;
 
 interface ReceiptRow {
@@ -143,6 +148,14 @@ interface VersionRow {
   markdown: string;
   source: "manual";
   created_at: number;
+}
+
+interface RouteChangeRow {
+  from_connection_id: string;
+  from_model: string;
+  to_connection_id: string;
+  to_model: string;
+  changed_at: number;
 }
 
 export interface RoundStoreOptions {
@@ -472,6 +485,18 @@ export class RoundStore {
         "requestId was already used for a different round action"
       );
     }
+  }
+
+  private parseReceiptDetail(receipt: ReceiptRow): RoundDetail {
+    const detail = JSON.parse(receipt.result_json) as RoundDetail & {
+      routeHistory?: RoundRouteChange[];
+    };
+    return {
+      ...detail,
+      routeHistory: Array.isArray(detail.routeHistory)
+        ? detail.routeHistory
+        : []
+    };
   }
 
   private writeReceipt(
@@ -827,6 +852,33 @@ export class RoundStore {
       answers,
       timing,
       generation: mapGeneration(this.readJob(database, round.id)),
+      routeHistory: (
+        database
+          .prepare(`
+            SELECT
+              from_connection_id,
+              from_model,
+              to_connection_id,
+              to_model,
+              changed_at
+            FROM round_route_changes
+            WHERE round_id = ? AND owner_id = ?
+            ORDER BY changed_at ASC, id ASC
+          `)
+          .all(round.id, this.ownerId) as unknown as RouteChangeRow[]
+      ).map(
+        (change): RoundRouteChange => ({
+          changedAt: change.changed_at,
+          fromRoute: {
+            connectionId: change.from_connection_id,
+            model: change.from_model
+          },
+          toRoute: {
+            connectionId: change.to_connection_id,
+            model: change.to_model
+          }
+        })
+      ),
       createdAt: round.created_at,
       updatedAt: round.updated_at,
       endedAt: round.ended_at
@@ -873,7 +925,7 @@ export class RoundStore {
       );
       if (receipt) {
         this.assertReceiptMatches(receipt, hash);
-        return JSON.parse(receipt.result_json) as RoundDetail;
+        return this.parseReceiptDetail(receipt);
       }
 
       const interview = database
@@ -1024,6 +1076,124 @@ export class RoundStore {
       this.writeReceipt(
         database,
         "start_round",
+        input.requestId,
+        hash,
+        detail,
+        now
+      );
+      return detail;
+    });
+  }
+
+  switchRoute(
+    roundId: string,
+    input: SwitchRoundRouteRequest
+  ): RoundDetail {
+    assertNonEmpty(roundId, "roundId");
+    const route = normalizeRoute(input.route);
+    assertRequestId(input.requestId);
+    const normalized = { roundId, route };
+    const hash = hashRequest(normalized);
+
+    return this.database.transaction((database) => {
+      const receipt = this.readReceipt(
+        database,
+        "switch_round_route",
+        input.requestId
+      );
+      if (receipt) {
+        this.assertReceiptMatches(receipt, hash);
+        return this.parseReceiptDetail(receipt);
+      }
+
+      const round = this.requireRound(database, roundId);
+      if (round.ended_at !== null || round.status === "ended") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_ENDED",
+          "The round has ended"
+        );
+      }
+      if (round.status === "generating") {
+        throw new RoundServiceError(
+          409,
+          "ROUND_STATE_CONFLICT",
+          "Wait for the current model request before switching routes"
+        );
+      }
+
+      const now = readClock(this.now);
+      const conversationId = `conversation_${this.newId()}`;
+      database
+        .prepare(`
+          INSERT INTO round_route_changes (
+            id,
+            owner_id,
+            round_id,
+            request_id,
+            from_connection_id,
+            from_model,
+            to_connection_id,
+            to_model,
+            previous_conversation_id,
+            conversation_id,
+            changed_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          `route_change_${this.newId()}`,
+          this.ownerId,
+          roundId,
+          input.requestId,
+          round.route_connection_id,
+          round.route_model,
+          route.connectionId,
+          route.model,
+          round.conversation_id,
+          conversationId,
+          now
+        );
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET
+            route_connection_id = ?,
+            route_model = ?,
+            conversation_id = ?,
+            state_version = state_version + 1,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(
+          route.connectionId,
+          route.model,
+          conversationId,
+          now,
+          roundId,
+          this.ownerId
+        );
+      database
+        .prepare(`
+          UPDATE round_generation_jobs
+          SET
+            status = CASE WHEN status = 'failed' THEN 'pending' ELSE status END,
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            last_error = CASE
+              WHEN status = 'failed' THEN NULL
+              ELSE last_error
+            END,
+            updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
+
+      const detail = this.readDetail(database, roundId);
+      this.writeReceipt(
+        database,
+        "switch_round_route",
         input.requestId,
         hash,
         detail,
@@ -1184,7 +1354,7 @@ export class RoundStore {
       if (receipt) {
         this.assertReceiptMatches(receipt, hash);
         return {
-          detail: JSON.parse(receipt.result_json) as RoundDetail,
+          detail: this.parseReceiptDetail(receipt),
           replay: true
         };
       }
@@ -1419,7 +1589,7 @@ export class RoundStore {
       if (receipt) {
         this.assertReceiptMatches(receipt, hash);
         return {
-          detail: JSON.parse(receipt.result_json) as RoundDetail,
+          detail: this.parseReceiptDetail(receipt),
           replay: true
         };
       }
@@ -1645,7 +1815,7 @@ export class RoundStore {
       );
       if (receipt) {
         this.assertReceiptMatches(receipt, hash);
-        return JSON.parse(receipt.result_json) as RoundDetail;
+        return this.parseReceiptDetail(receipt);
       }
       const round = this.requireRound(database, roundId);
       if (round.status === "ended") {
@@ -1716,7 +1886,7 @@ export class RoundStore {
       if (receipt) {
         this.assertReceiptMatches(receipt, hash);
         return {
-          detail: JSON.parse(receipt.result_json) as RoundDetail,
+          detail: this.parseReceiptDetail(receipt),
           replay: true
         };
       }
@@ -1804,7 +1974,7 @@ export class RoundStore {
       );
       if (receipt) {
         this.assertReceiptMatches(receipt, hash);
-        return JSON.parse(receipt.result_json) as RoundDetail;
+        return this.parseReceiptDetail(receipt);
       }
 
       const round = this.requireRound(database, roundId);
@@ -2241,60 +2411,27 @@ export class RoundStore {
                 )
             );
 
-      return [
-        {
-          role: "system",
-          content:
-            "Plan a Chinese mock interview. Return only JSON: " +
-            '{"version":1,"topics":[{"id":string,"title":string,"objective":string}]}. ' +
-            "Use between one and six non-overlapping topics. Do not generate full questions."
-        },
-        {
-          role: "user",
-          content: JSON.stringify({
-            task: "interview_plan",
-            role: interview.role,
-            company: interview.company,
-            jd: interview.jd,
-            compensation: interview.compensation,
-            resumeVersion: detail.resumeVersion.versionNumber,
-            resume: detail.resumeVersion.markdown,
-            introAnswer: detail.answers.find(
-              (answer) => answer.topicId === null
-            )?.text,
-            history
-          })
-        }
-      ];
+      return buildInterviewPlanMessages({
+        company: interview.company,
+        compensation: interview.compensation,
+        history: history as Array<{
+          prompt_text: string;
+          answer_text: string;
+        }>,
+        introAnswer: detail.answers.find(
+          (answer) => answer.topicId === null
+        )?.text,
+        jd: interview.jd,
+        resume: detail.resumeVersion.markdown,
+        resumeVersion: detail.resumeVersion.versionNumber,
+        role: interview.role
+      });
     }
 
-    return [
-      {
-        role: "system",
-        content:
-          "Ask at most one Chinese interview prompt. Return only JSON. " +
-          'To ask use {"version":1,"action":"ask","topicId":string,' +
-          '"kind":"question"|"follow_up","followUpNumber":0..3,"text":string}. ' +
-          'If the current topic is finished use {"version":1,"action":"complete"}. ' +
-          "Use kind question with followUpNumber 0 only for a topic's first prompt. " +
-          "Use follow_up with increasing numbers 1 through 3."
-      },
-      {
-        role: "user",
-        content: JSON.stringify({
-          task: "interview_question",
-          currentTopicId: job.topic_id,
-          resume: detail.resumeVersion.markdown,
-          plan: detail.plan?.topics.map((topic) => ({
-            id: topic.id,
-            title: topic.title,
-            objective: topic.objective
-          })),
-          prompts: detail.prompts,
-          answers: detail.answers
-        })
-      }
-    ];
+    if (job.topic_id === null) {
+      throw new ModelOutputError("Question generation has no current topic");
+    }
+    return buildInterviewQuestionMessages(detail, job.topic_id);
   }
 
   private commitPlan(
