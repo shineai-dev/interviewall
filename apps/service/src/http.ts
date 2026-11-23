@@ -14,6 +14,7 @@ import {
   type InterviewListResponse,
   type ResumeListResponse,
   type RoundControlRequest,
+  type RoundListResponse,
   type SkipRequest,
   type StartRoundRequest,
   type SaveResumeVersionInput
@@ -461,7 +462,21 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
       const startRound = interviewMatch[2] === "rounds";
 
       if (startRound) {
-        assertMethod(request, "POST");
+        const method = (request.method ?? "GET").toUpperCase();
+        if (method === "GET") {
+          const payload: RoundListResponse = withServiceErrors(() =>
+            context.rounds.listRounds(interviewId)
+          );
+          sendJson(response, 200, payload);
+          return true;
+        }
+        if (method !== "POST") {
+          throw new ApiRequestError(
+            405,
+            "METHOD_NOT_ALLOWED",
+            "Only GET and POST are supported for this endpoint"
+          );
+        }
         const requestBody = readJsonObject(
           body
         ) as unknown as StartRoundRequest;

@@ -14,6 +14,7 @@ import {
   type ResumeDetail,
   type RoundControlRequest,
   type RoundDetail,
+  type RoundListResponse,
   type SkipRequest,
   type StartRoundRequest
 } from "../packages/contracts/src/index.js";
@@ -44,6 +45,7 @@ class DeterministicModel implements ModelGateway {
   constructor(
     private readonly options: {
       failPlans?: number;
+      failQuestions?: number;
       blockFirstPlan?: boolean;
     } = {}
   ) {}
@@ -88,6 +90,9 @@ class DeterministicModel implements ModelGateway {
 
     if (input.purpose === "question") {
       this.questionCalls += 1;
+      if (this.questionCalls <= (this.options.failQuestions ?? 0)) {
+        throw new Error("synthetic question failure");
+      }
       const currentCount =
         (this.questionCounts.get(input.conversationId) ?? 0) + 1;
       this.questionCounts.set(input.conversationId, currentCount);
@@ -434,6 +439,14 @@ describe("interviews and recoverable rounds", () => {
     expect(round.answers).toHaveLength(0);
     expect(model.calls).toHaveLength(0);
 
+    const roundsResponse = await callJson<RoundListResponse>(port, {
+      path: `/api/interviews/${interview.id}/rounds`
+    });
+    expect(roundsResponse.status).toBe(200);
+    expect(roundsResponse.data.rounds.map((entry) => entry.id)).toEqual([
+      round.id
+    ]);
+
     const answerResponse = await answerPrompt(
       port,
       round,
@@ -653,6 +666,42 @@ describe("interviews and recoverable rounds", () => {
     expect(replay.status).toBe(200);
     expect((JSON.parse(replay.body) as RoundDetail).answers).toHaveLength(1);
     expect(model.planCalls).toBe(1);
+  });
+
+  it("retries only the next model action after a committed plan", async () => {
+    const model = new DeterministicModel({ failQuestions: 1 });
+    const server = await startWorkspace(await createWorkspace(), {
+      modelGateway: model
+    });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await startRound(port, interview.id);
+
+    const afterIntro = JSON.parse(
+      (await answerPrompt(port, round, "岗位和经历介绍。")).body
+    ) as RoundDetail;
+    expect(afterIntro.status).toBe("needs_retry");
+    expect(afterIntro.answers).toHaveLength(1);
+    expect(afterIntro.plan?.topics).toHaveLength(2);
+    expect(model.calls.map((entry) => entry.purpose)).toEqual([
+      "plan",
+      "question"
+    ]);
+
+    const advanced = await callJson<RoundDetail>(port, {
+      method: "POST",
+      path: `/api/rounds/${round.id}/advance`
+    });
+    expect(advanced.status).toBe(200);
+    expect(advanced.data.status).toBe("awaiting_answer");
+    expect(advanced.data.answers).toHaveLength(1);
+    expect(advanced.data.plan?.topics).toHaveLength(2);
+    expect(model.calls.map((entry) => entry.purpose)).toEqual([
+      "plan",
+      "question",
+      "question"
+    ]);
   });
 
   it("uses server time, excludes explicit pauses, and separates model wait from prompt time", async () => {

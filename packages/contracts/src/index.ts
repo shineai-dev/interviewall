@@ -257,6 +257,10 @@ export interface RoundDetail {
   endedAt: number | null;
 }
 
+export interface RoundListResponse {
+  rounds: RoundDetail[];
+}
+
 export interface InterviewPlanModelOutput {
   version: 1;
   topics: Array<{

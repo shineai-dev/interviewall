@@ -12,6 +12,7 @@ import type {
   RoundControlRequest,
   RoundDetail,
   RoundGenerationState,
+  RoundListResponse,
   RoundPlan,
   RoundPrompt,
   RoundPromptKind,
@@ -1006,6 +1007,45 @@ export class RoundStore {
     return this.database.transaction((database) =>
       this.readDetail(database, roundId)
     );
+  }
+
+  listRounds(interviewId: string): RoundListResponse {
+    assertNonEmpty(interviewId, "interviewId");
+    return this.database.transaction((database) => {
+      const interview = database
+        .prepare(`
+          SELECT 1 AS found
+          FROM interviews
+          WHERE id = ? AND owner_id = ?
+        `)
+        .get(interviewId, this.ownerId);
+      if (!interview) {
+        throw new RoundServiceError(
+          404,
+          "INTERVIEW_NOT_FOUND",
+          "Interview not found in this local workspace"
+        );
+      }
+
+      const rows = database
+        .prepare(`
+          SELECT id
+          FROM interview_rounds
+          WHERE interview_id = ? AND owner_id = ?
+          ORDER BY formal_number DESC, id ASC
+        `)
+        .all(interviewId, this.ownerId) as Array<{ id: string }>;
+      const now = readClock(this.now);
+      return {
+        rounds: rows.map((row) =>
+          this.mapDetail(
+            database,
+            this.requireRound(database, row.id),
+            now
+          )
+        )
+      };
+    });
   }
 
   showPrompt(input: {
