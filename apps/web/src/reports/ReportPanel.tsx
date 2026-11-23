@@ -461,8 +461,13 @@ export function ReportPanel({
   >({ status: "loading" });
   const [settings, setSettings] = useState<ProviderSettings | null>(null);
   const [route, setRoute] = useState<Route | null>(null);
+  const [initialPendingRetest] = useState<
+    PendingMutation<RetestMutationPayload> | null
+  >(() => readPendingRetest(round.id));
   const [selectedTopics, setSelectedTopics] = useState<string[]>(() =>
-    readStoredSelection(round.id)
+    initialPendingRetest
+      ? initialPendingRetest.payload.questionIds
+      : readStoredSelection(round.id)
   );
   const [busy, setBusy] = useState("");
   const [actionError, setActionError] = useState("");
@@ -474,7 +479,7 @@ export function ReportPanel({
   const introActivationSequence = useRef(0);
   const [pendingRetest, setPendingRetest] = useState<
     PendingMutation<RetestMutationPayload> | null
-  >(() => readPendingRetest(round.id));
+  >(initialPendingRetest);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -499,6 +504,13 @@ export function ReportPanel({
           return;
         }
         setSettings(value);
+        const pending = readPendingRetest(round.id);
+        if (pending) {
+          setPendingRetest(pending);
+          setSelectedTopics(pending.payload.questionIds);
+          setRoute(pending.payload.route);
+          return;
+        }
         const initial =
           value.defaultRoute ??
           value.connections.flatMap((connection) =>
@@ -576,7 +588,14 @@ export function ReportPanel({
   }, [round.id, selectedTopics]);
 
   useEffect(() => {
-    setPendingRetest(readPendingRetest(round.id));
+    const pending = readPendingRetest(round.id);
+    setPendingRetest(pending);
+    setSelectedTopics(
+      pending?.payload.questionIds ?? readStoredSelection(round.id)
+    );
+    if (pending) {
+      setRoute(pending.payload.route);
+    }
   }, [round.id]);
 
   useEffect(() => {
@@ -614,21 +633,25 @@ export function ReportPanel({
   }
 
   async function beginRetest(): Promise<void> {
-    if (selectedTopics.length === 0 || route === null) {
+    if (
+      pendingRetest === null &&
+      (selectedTopics.length === 0 || route === null)
+    ) {
       return;
     }
     setBusy("retest");
     setActionError("");
-    const payload = {
-      parentRoundId: round.id,
-      questionIds: [...selectedTopics].sort(),
-      route
-    };
-    const mutation = ensurePendingMutation(
-      pendingRetest,
-      payload,
-      () => `retest-${crypto.randomUUID()}`
-    );
+    const mutation =
+      pendingRetest ??
+      ensurePendingMutation(
+        null,
+        {
+          parentRoundId: round.id,
+          questionIds: [...selectedTopics].sort(),
+          route: route!
+        },
+        () => `retest-${crypto.randomUUID()}`
+      );
     setPendingRetest(mutation);
     writePendingRetest(mutation);
     try {
@@ -942,40 +965,46 @@ export function ReportPanel({
                   </label>
                 ))}
               </fieldset>
-              {routeOptions.length > 0 ? (
+              {pendingRetest !== null || routeOptions.length > 0 ? (
                 <div className="report-retest-actions">
-                  <label className="field">
-                    <span>重练模型</span>
-                    <select
-                      value={route ? routeKey(route) : ""}
-                      onChange={(event) => {
-                        const [connectionId, model] =
-                          event.target.value.split("\n");
-                        if (connectionId && model) {
-                          setRoute({ connectionId, model });
-                        }
-                      }}
-                    >
-                      {routeOptions.map((option) => (
-                        <option
-                          key={`${option.connection.id}:${option.model}`}
-                          value={routeKey({
-                            connectionId: option.connection.id,
-                            model: option.model
-                          })}
-                        >
-                          {option.connection.name} · {option.model}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  {routeOptions.length > 0 ? (
+                    <label className="field">
+                      <span>重练模型</span>
+                      <select
+                        value={route ? routeKey(route) : ""}
+                        onChange={(event) => {
+                          const [connectionId, model] =
+                            event.target.value.split("\n");
+                          if (connectionId && model) {
+                            setRoute({ connectionId, model });
+                          }
+                        }}
+                      >
+                        {routeOptions.map((option) => (
+                          <option
+                            key={`${option.connection.id}:${option.model}`}
+                            value={routeKey({
+                              connectionId: option.connection.id,
+                              model: option.model
+                            })}
+                          >
+                            {option.connection.name} · {option.model}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : (
+                    <p className="report-pending-route">
+                      待确认路由：{routeLabel(pendingRetest!.payload.route)}
+                    </p>
+                  )}
                   <button
                     className="button button--primary"
                     type="button"
                     disabled={
                       busy !== "" ||
-                      route === null ||
-                      selectedTopics.length === 0
+                      (pendingRetest === null &&
+                        (route === null || selectedTopics.length === 0))
                     }
                     onClick={() => void beginRetest()}
                   >

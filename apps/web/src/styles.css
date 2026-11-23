@@ -1471,6 +1471,12 @@ select {
   line-height: 1.5;
 }
 
+.report-pending-route {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.74rem;
+}
+
 .report-stats {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

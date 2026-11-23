@@ -579,6 +579,65 @@ describe("round reports", () => {
     });
   });
 
+  it("orders and truncates six valid learning actions into priorities 1 through 3", async () => {
+    const model = new ScenarioModel();
+    const actions = Array.from({ length: 6 }, (_, index) => {
+      const priority = index + 1;
+      return {
+        id: `plan_${priority}`,
+        lookAt: `观察行动 ${priority}`,
+        practice: `练习行动 ${priority}`,
+        priority,
+        title: `行动 ${priority}`,
+        verify: `验证行动 ${priority}`,
+        wording: `复述行动 ${priority}`
+      };
+    });
+    model.reportResolver = (context) => {
+      const base = defaultReport(context) as {
+        learningPlan: unknown[];
+      };
+      base.learningPlan = [
+        actions[5],
+        actions[1],
+        actions[4],
+        actions[0],
+        actions[3],
+        actions[2]
+      ];
+      return base;
+    };
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const { round } = await createCoreRound(workspace, interview.id);
+
+    const state = await waitForReport(workspace, round.id, "ready");
+    expect(state.report?.questions).toHaveLength(6);
+    expect(state.report?.summary.averageScore).toBe(4);
+    expect(state.report?.learningPlan).toHaveLength(3);
+    expect(
+      state.report?.learningPlan.map(
+        (action: { id: string; priority: number; title: string }) => ({
+          id: action.id,
+          priority: action.priority,
+          title: action.title
+        })
+      )
+    ).toEqual([
+      { id: "plan_1", priority: 1, title: "行动 1" },
+      { id: "plan_2", priority: 2, title: "行动 2" },
+      { id: "plan_3", priority: 3, title: "行动 3" }
+    ]);
+    const reportPrompt = model.calls.find(
+      (call) => call.purpose === "report"
+    )?.messages[0]?.content;
+    expect(reportPrompt).toContain(
+      "Return between 1 and 3 learningPlan actions"
+    );
+    expect(reportPrompt).toContain("keep the output concise");
+  });
+
   it("marks coverage pending when finishing before a topic plan exists", async () => {
     const model = new ScenarioModel();
     model.reportResolver = (context) => {

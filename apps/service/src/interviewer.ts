@@ -95,6 +95,8 @@ export function buildInterviewReportMessages(
         '"gaps":[string]}],"learningPlan":[{"id":string,"priority":number,' +
         '"title":string,"lookAt":string,"practice":string,"verify":string,' +
         '"wording":string}]}. ' +
+        "Return between 1 and 3 learningPlan actions with unique priorities 1 through 3, " +
+        "ordered from 1 to 3, and keep the output concise. " +
         "Return exactly one question entry for every planned topic. Use scores from 1 to 5 only for answered main questions; " +
         "skipped, unanswered, and unasked topics must use null. Every skipped topic must include a concrete referenceAnswer and gaps. " +
         "Evidence must use an answerId from the supplied current-round answers. start and end are UTF-16 offsets into that exact raw answer, " +

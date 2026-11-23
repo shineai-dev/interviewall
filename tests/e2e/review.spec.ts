@@ -29,6 +29,29 @@ async function configureRoute(
   expect(settings.status()).toBe(200);
 }
 
+async function configureAlternateRoute(
+  request: import("@playwright/test").APIRequestContext
+): Promise<void> {
+  const settings = await request.put(
+    `${baseURL}/api/settings/connections/e2e-alt`,
+    {
+      data: {
+        apiKey: "sk-e2e-alt-never-display",
+        defaultModel: "e2e-alt-model",
+        endpoint: "http://127.0.0.1:9/v1",
+        kind: "api",
+        models: ["e2e-alt-model"],
+        name: "备用模型"
+      }
+    }
+  );
+  expect(settings.status()).toBe(200);
+}
+
+test.afterEach(async ({ request }) => {
+  await request.delete(`${baseURL}/api/settings/connections/e2e-alt`);
+});
+
 async function completeFirstTopic(
   page: import("@playwright/test").Page
 ): Promise<void> {
@@ -58,6 +81,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   request
 }) => {
   await configureRoute(request);
+  await configureAlternateRoute(request);
   const resumeResponse = await request.post(`${baseURL}/api/resumes`, {
     data: {
       markdown: "# 合成候选人\n\n- 交易系统容量治理\n- 合成告警故障处置",
@@ -172,11 +196,23 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(
     page.getByRole("checkbox", { name: "选择重练 故障处置" })
   ).toBeChecked();
-  const retestRequestIds: string[] = [];
+  await page
+    .getByLabel("重练模型")
+    .selectOption({ label: "备用模型 · e2e-alt-model" });
+  const retestRequests: Array<{
+    requestId: string;
+    route: { connectionId: string; model: string };
+  }> = [];
   let loseRetestResponse = true;
   await page.route(/\/api\/rounds\/[^/]+\/retest$/, async (route) => {
-    const payload = route.request().postDataJSON() as { requestId: string };
-    retestRequestIds.push(payload.requestId);
+    const payload = route.request().postDataJSON() as {
+      requestId: string;
+      route: { connectionId: string; model: string };
+    };
+    retestRequests.push({
+      requestId: payload.requestId,
+      route: payload.route
+    });
     if (loseRetestResponse) {
       loseRetestResponse = false;
       const response = await route.fetch();
@@ -195,10 +231,16 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   );
   expect(pendingStorage).not.toBeNull();
   const pending = JSON.parse(pendingStorage!) as {
-    payload: Record<string, unknown>;
+    payload: {
+      route: { connectionId: string; model: string };
+    } & Record<string, unknown>;
     requestId: string;
   };
-  expect(pending.requestId).toBe(retestRequestIds[0]);
+  expect(pending.requestId).toBe(retestRequests[0]!.requestId);
+  expect(pending.payload.route).toEqual({
+    connectionId: "e2e-alt",
+    model: "e2e-alt-model"
+  });
   expect(Object.keys(pending.payload).sort()).toEqual([
     "parentRoundId",
     "questionIds",
@@ -208,6 +250,9 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   expect(pendingStorage).not.toContain("复盘合成简历");
 
   await page.reload();
+  await expect(page.getByLabel("重练模型")).toHaveValue(
+    "e2e-alt\ne2e-alt-model"
+  );
   const reloadedSelection = page.getByRole("checkbox", {
     name: "选择重练 故障处置"
   });
@@ -232,8 +277,16 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   );
   expect(childRoundId).not.toBe(parentRoundId);
   await page.unroute(/\/api\/rounds\/[^/]+\/retest$/);
-  expect(retestRequestIds).toHaveLength(2);
-  expect(retestRequestIds[0]).toBe(retestRequestIds[1]);
+  expect(retestRequests).toHaveLength(2);
+  expect(retestRequests[0]!.requestId).toBe(retestRequests[1]!.requestId);
+  expect(retestRequests[0]!.route).toEqual({
+    connectionId: "e2e-alt",
+    model: "e2e-alt-model"
+  });
+  expect(retestRequests[1]!.route).toEqual({
+    connectionId: "e2e-alt",
+    model: "e2e-alt-model"
+  });
   await expect
     .poll(() =>
       page.evaluate(

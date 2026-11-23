@@ -369,45 +369,63 @@ function normalizeDimensions(
 }
 
 function normalizeLearningPlan(value: unknown): ReportLearningAction[] {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 3) {
+  if (!Array.isArray(value) || value.length < 1) {
     throw new ReportModelOutputError(
-      "learningPlan must contain between 1 and 3 actions"
+      "learningPlan must contain at least one action"
     );
   }
-  const ids = new Set<string>();
-  return value.map((entry) => {
+  const candidates = value.map((entry) => {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
       throw new ReportModelOutputError("learningPlan action must be an object");
     }
     const action = entry as Record<string, unknown>;
     const id = readRequiredText(action.id, "learningPlan.id");
-    if (ids.has(id)) {
-      throw new ReportModelOutputError("learningPlan ids must be unique");
-    }
-    ids.add(id);
     if (
       typeof action.priority !== "number" ||
       !Number.isInteger(action.priority) ||
-      action.priority < 1 ||
-      action.priority > 3
+      action.priority < 1
     ) {
       throw new ReportModelOutputError(
-        "learningPlan.priority must be an integer from 1 to 3"
+        "learningPlan.priority must be a positive integer"
       );
     }
     return {
+      action,
       id,
-      priority: action.priority,
-      title: readRequiredText(action.title, "learningPlan.title"),
-      lookAt: readRequiredText(action.lookAt, "learningPlan.lookAt"),
-      practice: readRequiredText(action.practice, "learningPlan.practice"),
-      verify: readRequiredText(action.verify, "learningPlan.verify"),
-      wording: readRequiredText(action.wording, "learningPlan.wording")
+      priority: action.priority
     };
-  }).sort(
-    (left, right) =>
-      left.priority - right.priority || left.id.localeCompare(right.id)
-  );
+  });
+  const selected = candidates
+    .sort(
+      (left, right) =>
+        left.priority - right.priority || left.id.localeCompare(right.id)
+    )
+    .slice(0, 3);
+  const ids = new Set<string>();
+  return selected.map((candidate, index) => {
+    if (ids.has(candidate.id)) {
+      throw new ReportModelOutputError("learningPlan ids must be unique");
+    }
+    ids.add(candidate.id);
+    return {
+      id: candidate.id,
+      priority: index + 1,
+      title: readRequiredText(candidate.action.title, "learningPlan.title"),
+      lookAt: readRequiredText(
+        candidate.action.lookAt,
+        "learningPlan.lookAt"
+      ),
+      practice: readRequiredText(
+        candidate.action.practice,
+        "learningPlan.practice"
+      ),
+      verify: readRequiredText(candidate.action.verify, "learningPlan.verify"),
+      wording: readRequiredText(
+        candidate.action.wording,
+        "learningPlan.wording"
+      )
+    };
+  });
 }
 
 function normalizeIntroduction(
