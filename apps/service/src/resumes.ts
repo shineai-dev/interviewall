@@ -32,7 +32,7 @@ interface ResumeVersionRow {
   version_number: number;
   base_version_id: string | null;
   markdown: string;
-  source: "manual";
+  source: ResumeVersion["source"];
   created_at: number;
 }
 
@@ -408,6 +408,92 @@ export class ResumeStore {
       }
       return version;
     });
+  }
+
+  appendOptimizationVersion(
+    database: LocalDatabase["connection"],
+    input: {
+      resumeId: string;
+      baseVersionId: string;
+      markdown: string;
+    }
+  ): { changed: boolean; version: ResumeVersion } {
+    const summary = this.readSummary(database, input.resumeId);
+    if (summary.archivedAt !== null) {
+      throw new ResumeArchivedError();
+    }
+    const currentVersion = this.readVersionRecord(
+      database,
+      input.resumeId,
+      summary.latestVersionId
+    );
+    if (!currentVersion) {
+      throw new ResumeNotFoundError();
+    }
+    if (input.baseVersionId !== currentVersion.id) {
+      throw new ResumeVersionConflictError(
+        input.baseVersionId,
+        currentVersion
+      );
+    }
+    if (input.markdown === currentVersion.markdown) {
+      return { changed: false, version: currentVersion };
+    }
+
+    const now = this.now();
+    const versionId = this.versionId();
+    try {
+      database
+        .prepare(`
+          INSERT INTO resume_versions (
+            id,
+            resume_id,
+            owner_id,
+            version_number,
+            base_version_id,
+            markdown,
+            source,
+            created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, 'optimization', ?)
+        `)
+        .run(
+          versionId,
+          input.resumeId,
+          this.ownerId,
+          currentVersion.versionNumber + 1,
+          currentVersion.id,
+          input.markdown,
+          now
+        );
+    } catch (error) {
+      if (!isUniqueConstraintError(error)) {
+        throw error;
+      }
+      const winner = this.readVersionRecord(
+        database,
+        input.resumeId,
+        this.readSummary(database, input.resumeId).latestVersionId
+      );
+      if (winner) {
+        throw new ResumeVersionConflictError(input.baseVersionId, winner);
+      }
+      throw error;
+    }
+
+    database
+      .prepare(`
+        UPDATE resumes
+        SET latest_version_id = ?, updated_at = ?
+        WHERE id = ? AND owner_id = ?
+      `)
+      .run(versionId, now, input.resumeId, this.ownerId);
+
+    const version = this.readVersionRecord(database, input.resumeId, versionId);
+    if (!version) {
+      throw new ResumeNotFoundError();
+    }
+    return { changed: true, version };
   }
 
   listResumes(): ResumeListResponse {

@@ -17,6 +17,7 @@ import {
   serveStaticFile
 } from "./http.js";
 import { createInterviewStore } from "./interviews.js";
+import { createOptimizationStore } from "./optimization.js";
 import { createResumeStore } from "./resumes.js";
 import { createRoundStore } from "./rounds.js";
 import { createReportStore } from "./reports.js";
@@ -141,6 +142,17 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     now: options.now,
     newId: options.newId
   });
+  const optimization = createOptimizationStore(
+    database,
+    resumes,
+    reports,
+    modelGateway,
+    {
+      ownerId: LOCAL_OWNER_ID,
+      now: options.now,
+      newId: options.newId
+    }
+  );
   const apiHandler = createApiHandler({
     workspaceId: workspace.id,
     database,
@@ -148,6 +160,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     interviews,
     rounds,
     reports,
+    optimization,
     providerGateway,
     providerSettings
   });
@@ -195,6 +208,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
   try {
     localPort = await listenOnLoopback(server, options.port);
   } catch (error) {
+    await optimization.close();
     await reports.close();
     await rounds.close();
     await providerGateway.close();
@@ -217,6 +231,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     },
     close() {
       closePromise ??= closeServer(server, database, async () => {
+        await optimization.close();
         await reports.close();
         await rounds.close();
         await providerGateway.close();

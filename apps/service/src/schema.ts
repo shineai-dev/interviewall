@@ -681,6 +681,144 @@ const migrations: Migration[] = [
           ON round_reports(owner_instance_id, lease_expires_at);
       `);
     }
+  },
+  {
+    version: 8,
+    name: "resume_optimization_drafts",
+    foreignKeysOff: true,
+    apply(database) {
+      database.exec(`
+        DROP INDEX resume_versions_resume_created_idx;
+        DROP INDEX resume_versions_id_owner_idx;
+
+        ALTER TABLE resume_versions RENAME TO resume_versions_legacy_8;
+
+        CREATE TABLE resume_versions (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          resume_id TEXT NOT NULL,
+          owner_id TEXT NOT NULL,
+          version_number INTEGER NOT NULL CHECK (version_number > 0),
+          base_version_id TEXT,
+          markdown TEXT NOT NULL,
+          source TEXT NOT NULL CHECK (source IN ('manual', 'optimization')),
+          created_at INTEGER NOT NULL,
+          UNIQUE (id, resume_id, owner_id),
+          UNIQUE (resume_id, version_number),
+          FOREIGN KEY (resume_id, owner_id)
+            REFERENCES resumes(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (base_version_id, resume_id, owner_id)
+            REFERENCES resume_versions(id, resume_id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        INSERT INTO resume_versions (
+          id,
+          resume_id,
+          owner_id,
+          version_number,
+          base_version_id,
+          markdown,
+          source,
+          created_at
+        )
+        SELECT
+          id,
+          resume_id,
+          owner_id,
+          version_number,
+          base_version_id,
+          markdown,
+          source,
+          created_at
+        FROM resume_versions_legacy_8;
+
+        DROP TABLE resume_versions_legacy_8;
+
+        CREATE TRIGGER resume_versions_append_only_update
+        BEFORE UPDATE ON resume_versions
+        BEGIN
+          SELECT RAISE(ABORT, 'resume versions are append-only');
+        END;
+
+        CREATE TRIGGER resume_versions_append_only_delete
+        BEFORE DELETE ON resume_versions
+        BEGIN
+          SELECT RAISE(ABORT, 'resume versions are append-only');
+        END;
+
+        CREATE UNIQUE INDEX resume_versions_id_owner_idx
+          ON resume_versions(id, owner_id);
+
+        CREATE INDEX resume_versions_resume_created_idx
+          ON resume_versions(resume_id, version_number DESC);
+
+        CREATE TABLE optimization_drafts (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          resume_id TEXT NOT NULL,
+          interview_id TEXT,
+          round_id TEXT,
+          base_version_id TEXT NOT NULL,
+          source_version_id TEXT,
+          route_connection_id TEXT NOT NULL CHECK (length(route_connection_id) > 0),
+          route_model TEXT NOT NULL CHECK (length(route_model) > 0),
+          conversation_id TEXT NOT NULL CHECK (length(conversation_id) > 0),
+          request_id TEXT NOT NULL CHECK (length(request_id) > 0),
+          status TEXT NOT NULL CHECK (
+            status IN ('generating', 'ready', 'failed', 'committed', 'discarded')
+          ),
+          revision INTEGER NOT NULL CHECK (revision > 0),
+          attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+          generated_markdown TEXT NOT NULL DEFAULT '',
+          markdown TEXT NOT NULL DEFAULT '',
+          evidence_json TEXT NOT NULL CHECK (json_valid(evidence_json)),
+          report_json TEXT CHECK (
+            report_json IS NULL OR json_valid(report_json)
+          ),
+          committed_version_id TEXT,
+          last_error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE (owner_id, request_id),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (resume_id, owner_id)
+            REFERENCES resumes(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (interview_id, owner_id)
+            REFERENCES interviews(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (base_version_id, resume_id, owner_id)
+            REFERENCES resume_versions(id, resume_id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (source_version_id, resume_id, owner_id)
+            REFERENCES resume_versions(id, resume_id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (committed_version_id, resume_id, owner_id)
+            REFERENCES resume_versions(id, resume_id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE INDEX optimization_drafts_resume_updated_idx
+          ON optimization_drafts(owner_id, resume_id, updated_at DESC, id);
+
+        CREATE INDEX optimization_drafts_round_updated_idx
+          ON optimization_drafts(owner_id, round_id, updated_at DESC, id);
+      `);
+    }
   }
 ];
 

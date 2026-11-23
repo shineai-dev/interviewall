@@ -1,0 +1,880 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+
+import type {
+  Interview,
+  InterviewReport,
+  ModelCompletionRequest,
+  ModelGateway,
+  ResumeDetail,
+  ResumeVersion,
+  RoundDetail
+} from "../packages/contracts/src/index.js";
+import { startServer, type LocalServer } from "../apps/service/src/server.js";
+
+interface OptimizationEvidence {
+  answerId: string;
+  promptId: string;
+  topicId: string | null;
+  questionTitle: string;
+  text: string;
+  quote: string;
+  start: number;
+  end: number;
+  kind: "introduction" | "question";
+}
+
+interface OptimizationDraft {
+  id: string;
+  resumeId: string;
+  roundId: string | null;
+  interviewId: string | null;
+  status: "generating" | "ready" | "failed" | "committed" | "discarded";
+  revision: number;
+  baseVersion: ResumeVersion;
+  sourceVersion: ResumeVersion | null;
+  generatedMarkdown: string;
+  markdown: string;
+  evidence: OptimizationEvidence[];
+  report: InterviewReport | null;
+  committedVersionId: string | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface ReportState {
+  roundId: string;
+  status: "pending" | "generating" | "ready" | "failed";
+  report: InterviewReport | null;
+}
+
+interface ResumeVersionResponse {
+  error?: {
+    code: string;
+    message: string;
+    currentVersion?: ResumeVersion;
+    draft?: OptimizationDraft;
+  };
+}
+
+const FIRST_ANSWER =
+  "我主导了交易系统的容量治理，把峰值错误率从 2% 降到 0.3%，并连续观察十分钟。";
+const SECOND_REFERENCE =
+  "HYPOTHETICAL_SHOULD_NOT_APPEAR 我曾虚构完成一次跨洲迁移。";
+
+const topics = [
+  {
+    id: "topic_1",
+    title: "容量治理",
+    objective: "说明个人动作、取舍和实际结果"
+  },
+  {
+    id: "topic_2",
+    title: "跨团队推进",
+    objective: "说明协调和验证"
+  }
+] as const;
+
+class OptimizationModel implements ModelGateway {
+  readonly calls: ModelCompletionRequest[] = [];
+  failResumeAttempts = 0;
+  resumeAttempts = 0;
+  generatedMarkdown:
+    | ((context: Record<string, any>, attempt: number) => string)
+    | undefined;
+
+  async complete(input: ModelCompletionRequest): Promise<string> {
+    this.calls.push(input);
+    const context = JSON.parse(
+      input.messages[1]?.content ?? "{}"
+    ) as Record<string, any>;
+
+    if (input.purpose === "plan") {
+      return JSON.stringify({ topics, version: 1 });
+    }
+
+    if (input.purpose === "question") {
+      const prompts = (context.prompts ?? []) as Array<{
+        topicId: string | null;
+      }>;
+      if (
+        prompts.some((prompt) => prompt.topicId === context.currentTopicId)
+      ) {
+        return JSON.stringify({ action: "complete", version: 1 });
+      }
+      const topic = topics.find(
+        (item) => item.id === context.currentTopicId
+      );
+      return JSON.stringify({
+        action: "ask",
+        followUpNumber: 0,
+        kind: "question",
+        text: `请说明${topic?.title ?? "该主题"}中的个人动作、取舍和结果。`,
+        topicId: context.currentTopicId,
+        version: 1
+      });
+    }
+
+    if (input.purpose === "report") {
+      return JSON.stringify({
+        learningPlan: [
+          {
+            id: "practice_1",
+            lookAt: "容量治理的原始回答",
+            practice: "重讲容量治理决策",
+            priority: 1,
+            title: "补齐验证闭环",
+            verify: "说明错误率、观测窗口和停止条件",
+            wording: "我先确认容量瓶颈，再用错误率验证恢复。"
+          }
+        ],
+        questions: (context.reportTopicStates as Array<{
+          id: string;
+          status: string;
+        }>).map((topic) => {
+          const answer = (
+            context.answers as Array<{
+              id: string;
+              text: string;
+              topicId: string | null;
+            }>
+          ).find((item) => item.topicId === topic.id);
+          const evidence =
+            topic.status === "answered" && answer
+              ? [
+                  {
+                    answerId: answer.id,
+                    end: answer.text.length,
+                    quote: answer.text,
+                    start: 0
+                  }
+                ]
+              : [];
+          return {
+            dimensions:
+              topic.status === "answered"
+                ? [
+                    {
+                      evidence,
+                      id: "technical_accuracy",
+                      reason: "回答包含可核验的个人动作和结果。",
+                      score: 4
+                    }
+                  ]
+                : [],
+            evidence,
+            gaps:
+              topic.status === "skipped"
+                ? ["缺少跨团队结果验证"]
+                : [],
+            improvements:
+              topic.status === "skipped"
+                ? ["按目标、分歧、决策和验证重讲。"]
+                : ["补上停止条件。"],
+            referenceAnswer:
+              topic.status === "skipped" ? SECOND_REFERENCE : null,
+            score: topic.status === "answered" ? 4 : null,
+            strengths:
+              topic.status === "answered"
+                ? ["给出了可核验的个人动作。"]
+                : [],
+            topicId: topic.id
+          };
+        }),
+        version: 1
+      });
+    }
+
+    if (input.purpose !== "resume") {
+      throw new Error(`Unexpected purpose: ${input.purpose}`);
+    }
+
+    this.resumeAttempts += 1;
+    if (this.resumeAttempts <= this.failResumeAttempts) {
+      throw new Error("Synthetic optimization provider failure");
+    }
+    const markdown =
+      this.generatedMarkdown?.(context, this.resumeAttempts) ??
+      `${context.baseResume.markdown}\n${
+        (context.evidence as Array<unknown> | undefined)?.length
+          ? "- 主导容量治理，将峰值错误率从 2% 降到 0.3%。"
+          : "- 优化表述：负责交易系统的可靠性与容量治理。"
+      }`;
+    return JSON.stringify({
+      citedAnswerIds:
+        (context.evidence as Array<{ answerId: string }> | undefined)?.map(
+          (item) => item.answerId
+        ) ?? [],
+      markdown
+    });
+  }
+}
+
+let requestSequence = 0;
+const servers = new Set<LocalServer>();
+const directories: string[] = [];
+
+function nextRequestId(prefix: string): string {
+  requestSequence += 1;
+  return `${prefix}-${requestSequence}`;
+}
+
+async function createWorkspace(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "interviewall-optimization-"));
+  directories.push(directory);
+  return directory;
+}
+
+async function startWorkspace(
+  dataDir: string,
+  modelGateway: ModelGateway
+): Promise<LocalServer> {
+  const server = await startServer({ dataDir, modelGateway, port: 0 });
+  servers.add(server);
+  return server;
+}
+
+async function callJson<T>(
+  server: LocalServer,
+  method: string,
+  path: string,
+  body?: unknown
+): Promise<{ data: T; status: number }> {
+  const response = await fetch(`${server.origin}${path}`, {
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers:
+      body === undefined ? undefined : { "Content-Type": "application/json" },
+    method
+  });
+  return {
+    data: (await response.json()) as T,
+    status: response.status
+  };
+}
+
+async function createResume(
+  server: LocalServer,
+  markdown = "# 合成候选人\n\n- 负责交易系统可靠性"
+): Promise<ResumeDetail> {
+  const response = await callJson<ResumeDetail>(server, "POST", "/api/resumes", {
+    markdown,
+    name: "优化用合成简历",
+    requestId: nextRequestId("optimization-resume")
+  });
+  expect(response.status).toBe(201);
+  return response.data;
+}
+
+async function saveResume(
+  server: LocalServer,
+  resumeId: string,
+  baseVersionId: string,
+  markdown: string
+): Promise<ResumeVersion> {
+  const response = await callJson<ResumeVersion>(
+    server,
+    "POST",
+    `/api/resumes/${encodeURIComponent(resumeId)}/versions`,
+    {
+      baseVersionId,
+      markdown,
+      requestId: nextRequestId("optimization-save")
+    }
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function createInterview(
+  server: LocalServer,
+  resumeId: string
+): Promise<Interview> {
+  const response = await callJson<Interview>(
+    server,
+    "POST",
+    "/api/interviews",
+    {
+      jd: "负责合成交易系统的稳定性与容量治理。",
+      requestId: nextRequestId("optimization-interview"),
+      resumeId,
+      role: "高级 SRE"
+    }
+  );
+  expect(response.status).toBe(201);
+  return response.data;
+}
+
+async function startRound(
+  server: LocalServer,
+  interviewId: string
+): Promise<RoundDetail> {
+  const response = await callJson<RoundDetail>(
+    server,
+    "POST",
+    `/api/interviews/${encodeURIComponent(interviewId)}/rounds`,
+    {
+      ignoreHistory: false,
+      requestId: nextRequestId("optimization-round"),
+      route: {
+        connectionId: "synthetic-optimization-route",
+        model: "synthetic-optimization-model"
+      }
+    }
+  );
+  expect(response.status).toBe(201);
+  return response.data;
+}
+
+async function answerCurrent(
+  server: LocalServer,
+  round: RoundDetail,
+  text: string
+): Promise<RoundDetail> {
+  const promptId = round.currentPrompt?.id;
+  if (!promptId) {
+    throw new Error("Round has no current prompt");
+  }
+  const response = await callJson<RoundDetail>(
+    server,
+    "POST",
+    `/api/rounds/${encodeURIComponent(round.id)}/prompts/${encodeURIComponent(promptId)}/answer`,
+    {
+      input: { mode: "text" },
+      requestId: nextRequestId("optimization-answer"),
+      text
+    }
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function readRound(
+  server: LocalServer,
+  roundId: string
+): Promise<RoundDetail> {
+  const response = await callJson<RoundDetail>(
+    server,
+    "GET",
+    `/api/rounds/${encodeURIComponent(roundId)}`
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function finishRound(
+  server: LocalServer,
+  roundId: string
+): Promise<RoundDetail> {
+  const response = await callJson<RoundDetail>(
+    server,
+    "POST",
+    `/api/rounds/${encodeURIComponent(roundId)}/finish`,
+    { requestId: nextRequestId("optimization-finish") }
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function waitForReadyReport(
+  server: LocalServer,
+  roundId: string
+): Promise<InterviewReport> {
+  const deadline = Date.now() + 5_000;
+  let last: ReportState | undefined;
+  while (Date.now() < deadline) {
+    const response = await callJson<ReportState>(
+      server,
+      "GET",
+      `/api/rounds/${encodeURIComponent(roundId)}/report`
+    );
+    expect(response.status).toBe(200);
+    last = response.data;
+    if (last.status === "ready" && last.report) {
+      return last.report;
+    }
+    if (last.status === "failed") {
+      throw new Error(`Synthetic report failed: ${JSON.stringify(last)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Report did not become ready: ${JSON.stringify(last)}`);
+}
+
+async function completeRoundWithReport(
+  server: LocalServer,
+  round: RoundDetail
+): Promise<RoundDetail> {
+  const afterIntro = await answerCurrent(
+    server,
+    round,
+    "八年合成交易系统 SRE 经验，负责容量和故障处置。"
+  );
+  const afterFirstAnswer = await answerCurrent(server, afterIntro, FIRST_ANSWER);
+  const secondTopic = await readRound(server, afterFirstAnswer.id);
+  const promptId = secondTopic.currentPrompt?.id;
+  if (!promptId) {
+    throw new Error("Expected the second topic prompt");
+  }
+  const skipped = await callJson<RoundDetail>(
+    server,
+    "POST",
+    `/api/rounds/${encodeURIComponent(secondTopic.id)}/prompts/${encodeURIComponent(promptId)}/skip`,
+    { requestId: nextRequestId("optimization-skip") }
+  );
+  expect(skipped.status).toBe(200);
+  const ended = await finishRound(server, skipped.data.id);
+  expect(ended.status).toBe("ended");
+  await waitForReadyReport(server, ended.id);
+  return ended;
+}
+
+async function createDraft(
+  server: LocalServer,
+  input: {
+    resumeId: string;
+    roundId?: string;
+    requestId: string;
+  }
+): Promise<OptimizationDraft> {
+  const response = await callJson<OptimizationDraft>(
+    server,
+    "POST",
+    "/api/optimization/drafts",
+    {
+      ...input,
+      route: {
+        connectionId: "synthetic-optimization-route",
+        model: "synthetic-optimization-model"
+      }
+    }
+  );
+  expect([200, 201]).toContain(response.status);
+  return response.data;
+}
+
+async function updateDraft(
+  server: LocalServer,
+  draft: OptimizationDraft,
+  markdown: string
+): Promise<OptimizationDraft> {
+  const response = await callJson<OptimizationDraft>(
+    server,
+    "PATCH",
+    `/api/optimization/drafts/${encodeURIComponent(draft.id)}`,
+    { markdown, revision: draft.revision }
+  );
+  expect(response.status).toBe(200);
+  return response.data;
+}
+
+async function commitDraft(
+  server: LocalServer,
+  draft: OptimizationDraft,
+  requestId: string
+): Promise<{ data: ResumeVersion; status: number }> {
+  return callJson<ResumeVersion>(
+    server,
+    "POST",
+    `/api/optimization/drafts/${encodeURIComponent(draft.id)}/commit`,
+    { requestId, revision: draft.revision }
+  );
+}
+
+afterEach(async () => {
+  await Promise.all([...servers].map((server) => server.close()));
+  servers.clear();
+  await Promise.all(
+    directories.splice(0).map((directory) =>
+      rm(directory, { force: true, maxRetries: 3, recursive: true, retryDelay: 50 })
+    )
+  );
+});
+
+describe("resume optimization drafts", () => {
+  it("uses v2 as the editable base while binding the v1 report and completes v1 through v4", async () => {
+    const model = new OptimizationModel();
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const round1 = await startRound(workspace, interview.id);
+    expect(round1.resumeVersion.versionNumber).toBe(1);
+
+    const v2 = await saveResume(
+      workspace,
+      resume.id,
+      round1.resumeVersion.id,
+      "# 合成候选人\n\n- 负责交易系统可靠性和容量治理"
+    );
+    const endedRound1 = await completeRoundWithReport(workspace, round1);
+    expect(endedRound1.resumeVersion.id).toBe(round1.resumeVersion.id);
+
+    const otherResume = await createResume(
+      workspace,
+      "# 另一份合成简历\n\n- 不应绑定到本轮"
+    );
+    const wrongBinding = await callJson<ResumeVersionResponse>(
+      workspace,
+      "POST",
+      "/api/optimization/drafts",
+      {
+        requestId: nextRequestId("optimization-wrong-binding"),
+        resumeId: otherResume.id,
+        roundId: endedRound1.id,
+        route: {
+          connectionId: "synthetic-optimization-route",
+          model: "synthetic-optimization-model"
+        }
+      }
+    );
+    expect(wrongBinding.status).toBe(400);
+    expect(wrongBinding.data.error?.code).toBe("INVALID_OPTIMIZATION_INPUT");
+
+    model.generatedMarkdown = () =>
+      `# 合成候选人\n\n${SECOND_REFERENCE}`;
+    const rejectedHypothetical = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-hypothetical"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    expect(rejectedHypothetical.status).toBe("failed");
+    expect(rejectedHypothetical.lastError).toBe(
+      "OPTIMIZATION_GENERATION_FAILED"
+    );
+
+    model.generatedMarkdown = (context) => context.baseResume.markdown;
+    const noChange = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-report-no-op"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    const noChangeCommit = await commitDraft(
+      workspace,
+      noChange,
+      nextRequestId("optimization-report-no-op-commit")
+    );
+    expect(noChangeCommit.status).toBe(200);
+    expect(noChangeCommit.data.id).toBe(v2.id);
+    const interviewAfterNoOp = await callJson<Interview>(
+      workspace,
+      "GET",
+      `/api/interviews/${encodeURIComponent(interview.id)}`
+    );
+    expect(interviewAfterNoOp.data.defaultResumeVersionId).toBe(
+      round1.resumeVersion.id
+    );
+    model.generatedMarkdown = undefined;
+
+    const created = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-create"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    expect(created).toMatchObject({
+      interviewId: interview.id,
+      resumeId: resume.id,
+      roundId: endedRound1.id,
+      status: "ready"
+    });
+    expect(created.baseVersion.id).toBe(v2.id);
+    expect(created.baseVersion.versionNumber).toBe(2);
+    expect(created.sourceVersion?.id).toBe(round1.resumeVersion.id);
+    expect(created.sourceVersion?.versionNumber).toBe(1);
+    expect(created.evidence).toContainEqual(
+      expect.objectContaining({
+        questionTitle: "容量治理",
+        text: FIRST_ANSWER
+      })
+    );
+    expect(created.report?.id).toBe(`report_${endedRound1.id}`);
+
+    const optimizationCall = model.calls.find(
+      (call) => call.purpose === "resume"
+    );
+    expect(optimizationCall).toBeDefined();
+    const prompt = optimizationCall!.messages
+      .map((message) => message.content)
+      .join("\n")
+      .replace(/\r\n/g, "\n");
+    expect(prompt).toContain(
+      JSON.stringify(
+        round1.resumeVersion.markdown.replace(/\r\n/g, "\n")
+      ).slice(1, -1)
+    );
+    expect(prompt).toContain(FIRST_ANSWER);
+    expect(prompt).toContain('"baseResume"');
+    expect(prompt).not.toContain("HYPOTHETICAL_SHOULD_NOT_APPEAR");
+
+    const editedMarkdown =
+      `${created.generatedMarkdown}\n- 用户补充：负责容量评审和上线检查。`;
+    const edited = await updateDraft(workspace, created, editedMarkdown);
+    expect(edited.markdown).toBe(editedMarkdown);
+    expect(edited.revision).toBe(created.revision + 1);
+
+    const committed = await commitDraft(
+      workspace,
+      edited,
+      nextRequestId("optimization-commit")
+    );
+    expect(committed.status).toBe(200);
+    expect(committed.data).toMatchObject({
+      baseVersionId: v2.id,
+      markdown: editedMarkdown,
+      resumeId: resume.id,
+      source: "optimization",
+      versionNumber: 3
+    });
+
+    const storedResume = await callJson<ResumeDetail>(
+      workspace,
+      "GET",
+      `/api/resumes/${encodeURIComponent(resume.id)}`
+    );
+    expect(storedResume.status).toBe(200);
+    expect(storedResume.data.latestVersionId).toBe(committed.data.id);
+    expect(storedResume.data.versions.map((item) => item.versionNumber)).toEqual([
+      1, 2, 3
+    ]);
+
+    const storedInterview = await callJson<Interview>(
+      workspace,
+      "GET",
+      `/api/interviews/${encodeURIComponent(interview.id)}`
+    );
+    expect(storedInterview.data.defaultResumeVersionId).toBe(committed.data.id);
+    const stableRound1 = await readRound(workspace, round1.id);
+    expect(stableRound1.resumeVersion.id).toBe(round1.resumeVersion.id);
+
+    const round2 = await startRound(workspace, interview.id);
+    expect(round2.resumeVersion.id).toBe(committed.data.id);
+    expect(round2.resumeVersion.versionNumber).toBe(3);
+
+    const v4 = await saveResume(
+      workspace,
+      resume.id,
+      committed.data.id,
+      `${editedMarkdown}\n- 新增：主导季度容量复盘。`
+    );
+    expect(v4.versionNumber).toBe(4);
+    const stableRound2 = await readRound(workspace, round2.id);
+    expect(stableRound2.resumeVersion.versionNumber).toBe(3);
+
+    const round3 = await startRound(workspace, interview.id);
+    expect(round3.resumeVersion.id).toBe(v4.id);
+    expect(round3.resumeVersion.versionNumber).toBe(4);
+    expect((await readRound(workspace, round1.id)).resumeVersion.id).toBe(
+      round1.resumeVersion.id
+    );
+    expect((await readRound(workspace, round2.id)).resumeVersion.id).toBe(
+      round2.resumeVersion.id
+    );
+  });
+
+  it("keeps a stale draft editable and commits an explicit rebase exactly once", async () => {
+    const model = new OptimizationModel();
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const base = resume.versions[0]!;
+    const first = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-concurrent-first"),
+      resumeId: resume.id
+    });
+    const second = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-concurrent-second"),
+      resumeId: resume.id
+    });
+
+    const firstEdited = await updateDraft(
+      workspace,
+      first,
+      "# 合成候选人\n\n- 客户端甲保存的容量治理结果"
+    );
+    const secondEdited = await updateDraft(
+      workspace,
+      second,
+      "# 合成候选人\n\n- 客户端乙保存的故障处置结果"
+    );
+
+    const firstCommit = await commitDraft(
+      workspace,
+      firstEdited,
+      nextRequestId("optimization-concurrent-commit-a")
+    );
+    expect(firstCommit.status).toBe(200);
+    expect(firstCommit.data.versionNumber).toBe(2);
+
+    const staleCommit = await commitDraft(
+      workspace,
+      secondEdited,
+      nextRequestId("optimization-concurrent-commit-b")
+    );
+    expect(staleCommit.status).toBe(409);
+    expect(staleCommit.data).toMatchObject({
+      error: {
+        code: "OPTIMIZATION_BASE_CONFLICT"
+      }
+    });
+    const conflict = staleCommit.data as unknown as ResumeVersionResponse;
+    expect(conflict.error?.currentVersion?.id).toBe(firstCommit.data.id);
+
+    const storedSecond = await callJson<OptimizationDraft>(
+      workspace,
+      "GET",
+      `/api/optimization/drafts/${encodeURIComponent(second.id)}`
+    );
+    expect(storedSecond.status).toBe(200);
+    expect(storedSecond.data.markdown).toBe(secondEdited.markdown);
+
+    const mergedMarkdown =
+      "# 合成候选人\n\n- 客户端甲保存的容量治理结果\n- 客户端乙保存的故障处置结果";
+    const rebase = await callJson<OptimizationDraft>(
+      workspace,
+      "PATCH",
+      `/api/optimization/drafts/${encodeURIComponent(second.id)}/rebase`,
+      {
+        baseVersionId: firstCommit.data.id,
+        markdown: mergedMarkdown,
+        revision: storedSecond.data.revision
+      }
+    );
+    expect(rebase.status).toBe(200);
+    expect(rebase.data.baseVersion.id).toBe(firstCommit.data.id);
+    expect(rebase.data.baseVersion.id).not.toBe(base.id);
+
+    const commitRequestId = nextRequestId("optimization-concurrent-commit-b2");
+    const rebasedCommit = await commitDraft(
+      workspace,
+      rebase.data,
+      commitRequestId
+    );
+    expect(rebasedCommit.status).toBe(200);
+    expect(rebasedCommit.data.versionNumber).toBe(3);
+
+    const replay = await callJson<ResumeVersion>(
+      workspace,
+      "POST",
+      `/api/optimization/drafts/${encodeURIComponent(second.id)}/commit`,
+      { requestId: commitRequestId, revision: rebase.data.revision }
+    );
+    expect(replay.status).toBe(200);
+    expect(replay.data.id).toBe(rebasedCommit.data.id);
+
+    const storedResume = await callJson<ResumeDetail>(
+      workspace,
+      "GET",
+      `/api/resumes/${encodeURIComponent(resume.id)}`
+    );
+    expect(storedResume.data.versions).toHaveLength(3);
+    expect(storedResume.data.versions[2]?.markdown).toBe(mergedMarkdown);
+  });
+
+  it("keeps the pointer unchanged for generation failure, retry, no-op, and cancel", async () => {
+    const model = new OptimizationModel();
+    model.failResumeAttempts = 1;
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const createRequestId = nextRequestId("optimization-failure");
+
+    const failed = await createDraft(workspace, {
+      requestId: createRequestId,
+      resumeId: resume.id
+    });
+    expect(failed.status).toBe("failed");
+    expect(failed.lastError).toBe("OPTIMIZATION_GENERATION_FAILED");
+    expect((await callJson<ResumeDetail>(
+      workspace,
+      "GET",
+      `/api/resumes/${encodeURIComponent(resume.id)}`
+    )).data.versions).toHaveLength(1);
+
+    const retried = await createDraft(workspace, {
+      requestId: createRequestId,
+      resumeId: resume.id
+    });
+    expect(retried.status).toBe("ready");
+    expect(model.resumeAttempts).toBe(2);
+
+    const noOp = await updateDraft(
+      workspace,
+      retried,
+      retried.baseVersion.markdown
+    );
+    const noOpCommit = await commitDraft(
+      workspace,
+      noOp,
+      nextRequestId("optimization-no-op")
+    );
+    expect(noOpCommit.status).toBe(200);
+    expect(noOpCommit.data.id).toBe(resume.versions[0]!.id);
+    expect((await callJson<ResumeDetail>(
+      workspace,
+      "GET",
+      `/api/resumes/${encodeURIComponent(resume.id)}`
+    )).data.versions).toHaveLength(1);
+
+    const abandoned = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-cancel"),
+      resumeId: resume.id
+    });
+    const discard = await callJson<OptimizationDraft>(
+      workspace,
+      "POST",
+      `/api/optimization/drafts/${encodeURIComponent(abandoned.id)}/discard`,
+      { revision: abandoned.revision }
+    );
+    expect(discard.status).toBe(200);
+    expect(discard.data.status).toBe("discarded");
+    expect((await callJson<ResumeDetail>(
+      workspace,
+      "GET",
+      `/api/resumes/${encodeURIComponent(resume.id)}`
+    )).data.versions).toHaveLength(1);
+  });
+
+  it("persists an edited draft across restart and rejects a stale revision", async () => {
+    const model = new OptimizationModel();
+    const dataDir = await createWorkspace();
+    let workspace = await startWorkspace(dataDir, model);
+    const resume = await createResume(workspace);
+    const created = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-recovery"),
+      resumeId: resume.id
+    });
+    const edited = await updateDraft(
+      workspace,
+      created,
+      "# 合成候选人\n\n- 重启后仍需恢复的用户编辑"
+    );
+
+    await workspace.close();
+    servers.delete(workspace);
+    workspace = await startWorkspace(dataDir, model);
+
+    const recovered = await callJson<OptimizationDraft>(
+      workspace,
+      "GET",
+      `/api/optimization/drafts/${encodeURIComponent(created.id)}`
+    );
+    expect(recovered.status).toBe(200);
+    expect(recovered.data.markdown).toBe(edited.markdown);
+    expect(recovered.data.revision).toBe(edited.revision);
+
+    const staleUpdate = await callJson<ResumeVersionResponse>(
+      workspace,
+      "PATCH",
+      `/api/optimization/drafts/${encodeURIComponent(created.id)}`,
+      { markdown: "# 过期客户端覆盖", revision: created.revision }
+    );
+    expect(staleUpdate.status).toBe(409);
+    expect(staleUpdate.data.error?.code).toBe("OPTIMIZATION_REVISION_CONFLICT");
+
+    const afterConflict = await callJson<OptimizationDraft>(
+      workspace,
+      "GET",
+      `/api/optimization/drafts/${encodeURIComponent(created.id)}`
+    );
+    expect(afterConflict.data.markdown).toBe(edited.markdown);
+  });
+});

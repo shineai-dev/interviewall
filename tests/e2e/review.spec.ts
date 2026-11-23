@@ -158,6 +158,28 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(modelHistory.getByText("对话路由配置")).toBeVisible();
   await expect(modelHistory.getByText("评估实际模型")).toBeVisible();
   await expect(modelHistory.getByText(/e2e-model/)).toHaveCount(2);
+  await page.getByRole("button", { name: "根据本轮优化简历" }).click();
+  const optimizationEditor = page.locator(".optimization-editor");
+  await expect(
+    optimizationEditor.getByRole("heading", { name: "AI 简历优化" })
+  ).toBeVisible();
+  await expect(
+    optimizationEditor.getByText(/将绑定.*v1/)
+  ).toBeVisible();
+  await optimizationEditor
+    .getByRole("button", { name: "开始生成优化草稿" })
+    .click();
+  await expect(
+    optimizationEditor.getByLabel("优化后的简历 Markdown")
+  ).toBeVisible();
+  await expect(optimizationEditor.getByText("证据版本 v1")).toBeVisible();
+  await expect(
+    optimizationEditor.locator(".optimization-evidence")
+  ).toContainText("最近一次变更");
+  await optimizationEditor
+    .getByRole("button", { name: "放弃草稿" })
+    .click();
+  await expect(optimizationEditor).toHaveCount(0);
   await expect(
     page.getByRole("article", { name: "容量治理" }).getByText("参考答法")
   ).toBeVisible();

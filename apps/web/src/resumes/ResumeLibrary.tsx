@@ -22,6 +22,7 @@ import {
 } from "./api.js";
 import { DiffView } from "./DiffView.js";
 import { MarkdownView } from "./MarkdownView.js";
+import { OptimizationEditor } from "./OptimizationEditor.js";
 import { selectVersionPair } from "./diff.js";
 import {
   ensurePendingMutation,
@@ -112,6 +113,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
   const [saving, setSaving] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
+  const [optimizationOpen, setOptimizationOpen] = useState(false);
   const [previewVersion, setPreviewVersion] = useState("draft");
   const [beforeVersionId, setBeforeVersionId] = useState("");
   const [afterVersionId, setAfterVersionId] = useState("");
@@ -221,6 +223,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     const selectionEpoch = ++selectionEpochRef.current;
     activeResumeIdRef.current = resumeId;
     setSelectedId(resumeId);
+    setOptimizationOpen(false);
     setErrorMessage("");
     setConflict(null);
     try {
@@ -538,6 +541,28 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     }
   }
 
+  async function handleOptimizationCommitted(
+    version: ResumeVersion
+  ): Promise<void> {
+    if (!detail) {
+      return;
+    }
+    try {
+      const refreshed = await readResume(detail.id);
+      applyDetail(refreshed, {
+        baseVersionId: version.id,
+        preferredAfterVersionId: version.id
+      });
+      setPreviewVersion(version.id);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : "优化版本已保存，但刷新简历失败。"
+      );
+    }
+  }
+
   return (
     <section className="resume-library" aria-labelledby="resume-library-title">
       <header className="library-header">
@@ -716,6 +741,20 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                     </button>
                   ) : null}
                   {detail.archivedAt === null ? (
+                    <button
+                      className="button button--quiet"
+                      type="button"
+                      onClick={() => {
+                        setOptimizationOpen(true);
+                        setMessage("");
+                        setErrorMessage("");
+                      }}
+                      disabled={saving || archiving}
+                    >
+                      AI 优化
+                    </button>
+                  ) : null}
+                  {detail.archivedAt === null ? (
                     <>
                       <button
                         className={
@@ -747,6 +786,16 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                   ) : null}
                 </div>
               </header>
+
+              {optimizationOpen && detail.archivedAt === null ? (
+                <OptimizationEditor
+                  resumeId={detail.id}
+                  onClose={() => setOptimizationOpen(false)}
+                  onCommitted={(version) =>
+                    void handleOptimizationCommitted(version)
+                  }
+                />
+              ) : null}
 
               {conflict ? (
                 <div className="conflict-panel" role="alert">
@@ -860,7 +909,11 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                         <span>v{version.versionNumber}</span>
                         <span>{formatTime(version.createdAt)}</span>
                         <span>
-                          {version.baseVersionId ? "手工修订" : "初始版本"}
+                          {version.baseVersionId
+                            ? version.source === "optimization"
+                              ? "AI 优化"
+                              : "手工修订"
+                            : "初始版本"}
                         </span>
                       </button>
                     </li>

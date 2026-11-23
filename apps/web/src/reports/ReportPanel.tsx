@@ -15,6 +15,7 @@ import {
   isAmbiguousMutationFailure,
   type PendingMutation
 } from "../resumes/pending.js";
+import { OptimizationEditor } from "../resumes/OptimizationEditor.js";
 import { generateReport, readReport, startRetest } from "./api.js";
 
 interface ReportPanelProps {
@@ -480,6 +481,7 @@ export function ReportPanel({
   const [pendingRetest, setPendingRetest] = useState<
     PendingMutation<RetestMutationPayload> | null
   >(initialPendingRetest);
+  const [optimizationOpen, setOptimizationOpen] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -809,6 +811,35 @@ export function ReportPanel({
               </dd>
             </div>
           </dl>
+
+          <section className="report-optimization">
+            <div>
+              <p className="section-kicker">简历联动</p>
+              <h4>根据本轮优化简历</h4>
+              <p>
+                以简历库当前最新版为编辑基线，绑定本轮
+                v{report.resumeVersion.versionNumber} 快照、原始回答和实际报告。
+              </p>
+            </div>
+            <button
+              className="button button--primary"
+              type="button"
+              onClick={() => setOptimizationOpen(true)}
+            >
+              {optimizationOpen ? "继续编辑优化草稿" : "根据本轮优化简历"}
+            </button>
+          </section>
+
+          {optimizationOpen ? (
+            <OptimizationEditor
+              resumeId={report.resumeVersion.resumeId}
+              roundId={round.id}
+              report={report}
+              onClose={() => setOptimizationOpen(false)}
+              onCommitted={() => undefined}
+              onOpenSettings={onOpenSettings}
+            />
+          ) : null}
 
           <section
             className="report-model-history"

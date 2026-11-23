@@ -8,11 +8,14 @@ import {
   type ApiErrorResponse,
   type ArchiveResumeRequest,
   type AnswerRequest,
+  type CommitOptimizationDraftRequest,
+  type CreateOptimizationDraftRequest,
   type CreateResumeRequest,
   type CreateInterviewRequest,
   type HealthResponse,
   type InterviewListResponse,
   type CheckProviderConnectionRequest,
+  type OptimizationDraftListResponse,
   type ResumeListResponse,
   type ReportState,
   type RoundControlRequest,
@@ -23,7 +26,8 @@ import {
   type SaveResumeVersionInput,
   type SaveProviderConnectionRequest,
   type SetDefaultRouteRequest,
-  type SwitchRoundRouteRequest
+  type SwitchRoundRouteRequest,
+  type UpdateOptimizationDraftRequest
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
 import {
@@ -42,6 +46,10 @@ import {
   ReportServiceError,
   type ReportStore
 } from "./reports.js";
+import {
+  OptimizationServiceError,
+  type OptimizationStore
+} from "./optimization.js";
 import {
   ProviderGateway,
   ProviderSettingsError,
@@ -86,6 +94,7 @@ export interface ApiHandlerContext {
   interviews: InterviewStore;
   rounds: RoundStore;
   reports: ReportStore;
+  optimization: OptimizationStore;
   providerSettings: ProviderSettingsService;
   providerGateway: ProviderGateway;
 }
@@ -332,6 +341,14 @@ function withServiceErrors<T>(operation: () => T): T {
         error.details
       );
     }
+    if (error instanceof OptimizationServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
     if (error instanceof ProviderSettingsError) {
       throw new ApiRequestError(
         error.status,
@@ -366,6 +383,22 @@ async function withServiceErrorsAsync<T>(
       );
     }
     if (error instanceof RoundServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    if (error instanceof ReportServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    if (error instanceof OptimizationServiceError) {
       throw new ApiRequestError(
         error.status,
         error.code,
@@ -487,6 +520,120 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
         405,
         "METHOD_NOT_ALLOWED",
         "Only PUT and DELETE are supported for this endpoint"
+      );
+    }
+
+    if (requestUrl.pathname === "/api/optimization/drafts") {
+      const method = (request.method ?? "GET").toUpperCase();
+      if (method === "GET") {
+        const resumeId = requestUrl.searchParams.get("resumeId");
+        if (!resumeId) {
+          throw new ApiRequestError(
+            400,
+            "INVALID_OPTIMIZATION_INPUT",
+            "resumeId is required"
+          );
+        }
+        const roundId = requestUrl.searchParams.get("roundId") ?? undefined;
+        const payload: OptimizationDraftListResponse = withServiceErrors(() =>
+          context.optimization.listDrafts(resumeId, roundId)
+        );
+        sendJson(response, 200, payload);
+        return true;
+      }
+      if (method !== "POST") {
+        throw new ApiRequestError(
+          405,
+          "METHOD_NOT_ALLOWED",
+          "Only GET and POST are supported for this endpoint"
+        );
+      }
+      const requestBody = readJsonObject(
+        body
+      ) as unknown as CreateOptimizationDraftRequest;
+      const draft = await withServiceErrorsAsync(() =>
+        context.optimization.createDraft(requestBody)
+      );
+      sendJson(response, 201, draft);
+      return true;
+    }
+
+    const optimizationMatch = requestUrl.pathname.match(
+      /^\/api\/optimization\/drafts\/([^/]+)(?:\/(rebase|commit|discard))?$/
+    );
+    if (optimizationMatch) {
+      const draftId = decodePathSegment(optimizationMatch[1]!);
+      const action = optimizationMatch[2];
+      const method = (request.method ?? "GET").toUpperCase();
+
+      if (!action && method === "GET") {
+        const draft = withServiceErrors(() =>
+          context.optimization.readDraftById(draftId)
+        );
+        sendJson(response, 200, draft);
+        return true;
+      }
+
+      if (!action && method === "PATCH") {
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as UpdateOptimizationDraftRequest;
+        const draft = withServiceErrors(() =>
+          context.optimization.updateDraft({
+            draftId,
+            markdown: requestBody.markdown,
+            revision: requestBody.revision
+          })
+        );
+        sendJson(response, 200, draft);
+        return true;
+      }
+
+      if (action === "rebase" && method === "PATCH") {
+        const requestBody = readJsonObject(body);
+        const draft = withServiceErrors(() =>
+          context.optimization.rebaseDraft({
+            baseVersionId: requestBody.baseVersionId as string,
+            draftId,
+            markdown: requestBody.markdown as string,
+            revision: requestBody.revision as number
+          })
+        );
+        sendJson(response, 200, draft);
+        return true;
+      }
+
+      if (action === "commit" && method === "POST") {
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as CommitOptimizationDraftRequest;
+        const version = withServiceErrors(() =>
+          context.optimization.commitDraft({
+            draftId,
+            requestId: requestBody.requestId,
+            revision: requestBody.revision
+          })
+        );
+        sendJson(response, 200, version);
+        return true;
+      }
+
+      if (action === "discard" && method === "POST") {
+        const requestBody = readJsonObject(body);
+        const draft = withServiceErrors(() =>
+          context.optimization.discardDraft({
+            draftId,
+            revision: requestBody.revision as number
+          })
+        );
+        sendJson(response, 200, draft);
+        return true;
+      }
+
+      throw new ApiRequestError(
+        405,
+        "METHOD_NOT_ALLOWED",
+        "Unsupported optimization draft method"
       );
     }
 

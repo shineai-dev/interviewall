@@ -143,6 +143,14 @@ const modelGateway = {
         version: 1
       });
     }
+    if (input.purpose === "resume") {
+      return JSON.stringify({
+        citedAnswerIds: (payload.evidence ?? []).map((item) => item.answerId),
+        markdown:
+          `${payload.baseResume.markdown}\n` +
+          "- 在合成项目中主导容量治理，负责可靠性评审。"
+      });
+    }
     const prompts = payload.prompts.filter(
       (prompt) => prompt.topicId === payload.currentTopicId
     );
