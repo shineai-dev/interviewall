@@ -125,6 +125,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
   const detailRevisionRef = useRef(0);
   const selectionEpochRef = useRef(0);
   const draftRef = useRef("");
+  const baseVersionIdRef = useRef("");
   const beforeVersionIdRef = useRef("");
   const afterVersionIdRef = useRef("");
   const pendingCreateRef =
@@ -190,9 +191,12 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
           (version) => version.id === options.draftVersionId
         ) ?? latest;
       updateDraft(draftVersion.markdown);
-      setBaseVersionId(options.baseVersionId ?? latest.id);
+      const nextBaseVersionId = options.baseVersionId ?? latest.id;
+      baseVersionIdRef.current = nextBaseVersionId;
+      setBaseVersionId(nextBaseVersionId);
       setPreviewVersion("draft");
     } else if (options.baseVersionId) {
+      baseVersionIdRef.current = options.baseVersionId;
       setBaseVersionId(options.baseVersionId);
     }
 
@@ -550,28 +554,40 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
     const requestedResumeId = detail.id;
     const capturedSelectionEpoch = selectionEpochRef.current;
     const capturedDetailRevision = detailRevisionRef.current;
+    const capturedBaseVersionId = baseVersionIdRef.current;
     const previousBase = detail.versions.find(
-      (item) => item.id === baseVersionId
+      (item) => item.id === capturedBaseVersionId
     );
-    const preserveManualDraft =
-      pendingSaveRef.current !== null ||
-      (previousBase !== undefined &&
-        draftRef.current !== previousBase.markdown);
+    const capturedBaselineMarkdown = previousBase?.markdown;
     try {
       const refreshed = await readResume(requestedResumeId);
       replaceSummary(refreshed);
       if (
         activeResumeIdRef.current !== requestedResumeId ||
-        selectionEpochRef.current !== capturedSelectionEpoch ||
-        detailRevisionRef.current !== capturedDetailRevision
+        selectionEpochRef.current !== capturedSelectionEpoch
       ) {
         setMessage(
           `「${refreshed.name}」已保存为 v${version.versionNumber}，当前选择保持不变。`
         );
         return;
       }
+      if (
+        detailRevisionRef.current !== capturedDetailRevision ||
+        baseVersionIdRef.current !== capturedBaseVersionId
+      ) {
+        setMessage(
+          `「${refreshed.name}」已保存为 v${version.versionNumber}，当前编辑基线已变化，未覆盖现有草稿。`
+        );
+        return;
+      }
+      const preserveManualDraft =
+        pendingSaveRef.current !== null ||
+        capturedBaselineMarkdown === undefined ||
+        draftRef.current !== capturedBaselineMarkdown;
       applyDetail(refreshed, {
-        baseVersionId: preserveManualDraft ? baseVersionId : version.id,
+        baseVersionId: preserveManualDraft
+          ? capturedBaseVersionId
+          : version.id,
         preferredAfterVersionId: version.id,
         preserveDraft: preserveManualDraft
       });

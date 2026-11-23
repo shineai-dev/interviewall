@@ -457,6 +457,13 @@ function sourceSupportsFact(fact: string, source: string): boolean {
     .toLowerCase()
     .replace(/\s+/g, " ")
     .trim();
+  if (
+    normalizedFact !== "" &&
+    normalizedSource !== "" &&
+    normalizedSource.includes(normalizedFact)
+  ) {
+    return true;
+  }
   const factNumbers = numbersIn(normalizedFact);
   if (
     factNumbers.length > 0 &&
@@ -464,26 +471,22 @@ function sourceSupportsFact(fact: string, source: string): boolean {
   ) {
     return false;
   }
-  if (
-    normalizedFact === "" ||
-    normalizedSource === "" ||
-    !normalizedSource.includes(normalizedFact)
-  ) {
-    const sourceNumbers = new Set(numbersIn(normalizedSource));
-    if (factNumbers.some((number) => !sourceNumbers.has(number))) {
-      return false;
-    }
-    const factTokens = [...lexicalTokens(normalizedFact)].filter(
-      (token) => !/^\d/.test(token)
-    );
-    if (factTokens.length === 0) {
-      return factNumbers.length > 0;
-    }
-    const sourceTokens = lexicalTokens(normalizedSource);
-    const overlap = factTokens.filter((token) => sourceTokens.has(token)).length;
-    return overlap / factTokens.length >= (factNumbers.length > 0 ? 0.6 : 0.5);
+  if (normalizedFact === "" || normalizedSource === "") {
+    return false;
   }
-  return true;
+  const sourceNumbers = new Set(numbersIn(normalizedSource));
+  if (factNumbers.some((number) => !sourceNumbers.has(number))) {
+    return false;
+  }
+  const factTokens = [...lexicalTokens(normalizedFact)].filter(
+    (token) => !/^\d/.test(token)
+  );
+  if (factTokens.length === 0) {
+    return factNumbers.length > 0;
+  }
+  const sourceTokens = lexicalTokens(normalizedSource);
+  const overlap = factTokens.filter((token) => sourceTokens.has(token)).length;
+  return overlap / factTokens.length >= (factNumbers.length > 0 ? 0.6 : 0.5);
 }
 
 function assertGroundedOutput(

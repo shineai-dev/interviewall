@@ -460,6 +460,65 @@ test("keeps a newly selected resume when an earlier optimization refresh complet
   ).toBeVisible();
 });
 
+test("keeps typing entered while a same-resume optimization refresh settles", async ({
+  page,
+  request
+}) => {
+  await configureSyntheticRoute(request);
+  const resume = await createSyntheticResume(
+    request,
+    "延迟刷新同简历验收合成简历",
+    "e2e-optimization-delayed-same-resume-refresh"
+  );
+
+  await page.goto(`${baseURL}/#/resumes`);
+  await page
+    .getByRole("button", { name: /延迟刷新同简历验收合成简历/ })
+    .click();
+  await page.getByRole("button", { name: "AI 优化", exact: true }).click();
+  await page.getByRole("button", { name: "开始生成优化草稿" }).click();
+  await expect(page.getByLabel("优化后的简历 Markdown")).toHaveValue(
+    /优化表述/
+  );
+
+  let markRefreshStarted: (() => void) | undefined;
+  let releaseRefresh: (() => void) | undefined;
+  const refreshStarted = new Promise<void>((resolve) => {
+    markRefreshStarted = resolve;
+  });
+  const refreshGate = new Promise<void>((resolve) => {
+    releaseRefresh = resolve;
+  });
+  await page.route(
+    `**/api/resumes/${encodeURIComponent(resume.id)}`,
+    async (route) => {
+      const response = await route.fetch();
+      markRefreshStarted?.();
+      await refreshGate;
+      await route.fulfill({ response });
+    }
+  );
+
+  await page
+    .locator(".optimization-editor")
+    .getByRole("button", { name: "保存为新版本" })
+    .click();
+  await refreshStarted;
+
+  const editor = page.getByLabel("简历 Markdown 正文");
+  const typedWhileRefreshing =
+    `${await editor.inputValue()}\n- 延迟刷新期间输入的本地内容`;
+  await editor.fill(typedWhileRefreshing);
+
+  releaseRefresh?.();
+  await expect(page.getByText(/已保留当前手工草稿/)).toBeVisible();
+  await expect(editor).toHaveValue(typedWhileRefreshing);
+  await expect(page.locator(".editor-panel .base-label")).toHaveText("基线 v1");
+  await expect(
+    page.getByRole("button", { name: /延迟刷新同简历验收合成简历.*v2/ })
+  ).toBeVisible();
+});
+
 test("keeps unsaved manual resume text when optimization commits a new version", async ({
   page,
   request

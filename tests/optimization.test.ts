@@ -61,7 +61,7 @@ interface ResumeVersionResponse {
 }
 
 const FIRST_ANSWER =
-  "我主导了交易系统的容量治理，把峰值错误率从 2% 降到 0.3%，并将延迟降低 20%，连续观察十分钟。Led a migration and reduced latency by 20%.";
+  "我主导了交易系统的容量治理，把峰值错误率从 2% 降到 0.3%，并将延迟降低 20%，连续观察十分钟。Led a migration and reduced latency by 20%. 20% reduction in latency.";
 const SECOND_REFERENCE =
   "HYPOTHETICAL_SHOULD_NOT_APPEAR 我曾虚构完成一次跨洲迁移。";
 
@@ -643,6 +643,16 @@ describe("resume optimization drafts", () => {
     expect(supportedRewrite.markdown).toContain(
       "主导容量治理，将峰值错误率从 2% 降到 0.3%。"
     );
+
+    model.generatedMarkdown = (context) =>
+      `${context.baseResume.markdown}\n` +
+      "- 20% reduction in latency";
+    const exactQuantityFirstSource = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-exact-quantity-first-source"),
+      resumeId: resume.id,
+      roundId: endedRound1.id
+    });
+    expect(exactQuantityFirstSource.status).toBe("ready");
 
     model.generatedMarkdown = () =>
       `# 合成候选人\n\n${SECOND_REFERENCE}`;
