@@ -1,0 +1,116 @@
+# InterviewAll 一期验收
+
+## 环境
+
+- 分支：`feature/phase-one-desktop`
+- 基线：`dce7e0e`
+- Windows x64
+- 实际验收开发运行时：Node `26.13.0`
+- 桌面运行时：Electron `45.4.1`，内嵌 Node `24.22.3`
+- 浏览器：Microsoft Edge
+
+包元数据保留 Node `>=22.22.1` 的最低版本，但本任务只实际验证了上述
+Node `26.13.0` 和 Electron 内嵌 Node `24.22.3`。其他版本未据此推断为已支持。
+
+Electron 官方 Windows x64 ZIP 的已认证 SHA-256 为
+`2BA6223AFA9121F42831FEFE92C434334907540165294FC56697449D12E7CFE9`。
+本任务未修改 Windows 应用控制、执行策略或网络策略。
+
+## 自动化场景
+
+`tests/desktop.test.ts` 覆盖：
+
+- 匹配的应用身份和工作区复用已有服务。
+- 其他应用占用端口时返回可诊断的 `SERVICE_IDENTITY_MISMATCH`。
+- InterviewAll 服务属于其他工作区时返回 `WORKSPACE_MISMATCH`。
+- 桌面关闭后，独立启动的服务继续运行。
+- 自启子进程通过 IPC 完成关闭钩子后才退出。
+- 自启子进程提前退出时返回 `SERVICE_EXITED` 和有限长度的诊断输出。
+- 并发独立服务赢得端口时，只复用该服务，不生成错误的 owned handle。
+- 麦克风只允许可信窗口、主框架、精确同源和纯音频请求。
+- 其他来源、非主框架、摄像头、混合媒体和非媒体权限均拒绝。
+- 渲染端启用 context isolation 和 sandbox，禁用 Node 集成。
+- Playwright 根进程创建并持有本次运行的工作区；worker 复用继承路径，调用方提供的
+  目录不会被测试启动器或测试服务删除。
+
+`tests/e2e/desktop.spec.ts` 使用临时工作区和合成数据覆盖：
+
+- Web 创建简历 v1、创建面试并开始第 1 轮。
+- Web 上传合成录音并形成未提交转写草稿。
+- Web 保存简历 v2；Electron 恢复第 1 轮，读取同一转写草稿。
+- Electron 实际申请合成麦克风、转写、校对并提交回答。
+- 实际应用页面可见后，从应用文档注入指向独立回环 HTTP 监听器的合成链接；可信 URL
+  保持不变，监听器收到零请求，摄像头媒体请求被拒绝。
+- 第 1 轮始终使用 v1；桌面报告生成后以 v2 为基线、v1 为证据保存 v3。
+- 关闭 Electron 后，Web 使用的独立服务仍可访问。
+- Web 看到 v3，并开始使用 v3 的第 2 轮，显示 v1 → v3 提示。
+- 第 2 轮进行中保存 v4，查看 v3 → v4 的实际版本 diff；第 2 轮继续固定 v3。
+- 从第 1 轮报告完成并打开一个故障处置重练报告；重练使用 v4、父轮为 v1。
+- 两轮正式报告显示趋势，比较区域包含重练子轮。
+- 开始第 3 轮时自动采用 v4，并显示 v3 → v4 提示。
+- 桌面启动自己持有的服务时，关闭桌面后该服务停止。
+- 其他应用占用配置端口时，桌面显示“InterviewAll 无法启动”诊断页。
+
+所有简历、面试问题、回答、录音和模型响应均为合成数据。桌面 E2E 的转写连接使用
+本地 HTTP 协议替身。模型路由、报告、优化和比较使用仓库内的合成模型网关。
+
+语音验收使用合成麦克风输入和本地转写协议替身。两种语音后端在实际转写前都会
+调用 FFmpeg；因此语音需要 FFmpeg，仅文字使用不需要。可通过
+`INTERVIEWALL_FFMPEG_PATH` 指定可执行文件路径，否则使用 `PATH` 中的
+`ffmpeg`。
+
+## 真实连接范围
+
+本任务验证了真实 Electron 运行时、真实 Edge、真实本地 HTTP 服务、SQLite
+共享存储、Electron IPC 生命周期和 Chromium 合成麦克风。没有向外部模型提供商
+发送请求，也没有使用真实个人录音或凭据。
+
+真实模型连接仍需在“设置”中由用户配置。`System.Speech` 的实际 Windows 识别器
+已在任务 8 使用合成中文样音验证；本任务的桌面端到端转写使用本地协议替身，以
+保证可重复和离线执行。
+
+## 安全验收
+
+- Electron 主进程只加载健康身份和工作区都匹配的回环服务。
+- `will-navigate`、`will-frame-navigate` 与 `will-redirect` 都使用 `event.url`
+  执行精确同源检查；会话请求过滤也取消非可信来源的 HTTP(S) 请求。
+- 新窗口和 WebView 被拒绝。
+- 请求与检查权限时，只允许可信主窗口的主框架、精确同源、纯音频媒体。
+- `contextIsolation: true`、`sandbox: true`、`nodeIntegration: false`、
+  `webSecurity: true`。
+- 服务保持 `127.0.0.1` 监听和同源写入限制。
+
+## 命令结果
+
+```text
+npm ci
+  142 packages added; 0 vulnerabilities
+
+npm run typecheck
+  passed
+
+npm test
+  11 files passed; 135 tests passed
+
+npm run test:desktop
+  1 file passed; 10 tests passed
+
+npm run build
+  service, Web and desktop builds passed
+
+npx playwright test --project=edge --workers=1 --reporter=line
+  25 passed (1.1m)
+
+npm run test:e2e:desktop
+  3 passed (20.9s), using INTERVIEWALL_E2E_PORT=4201
+
+npx playwright test --workers=1 --reporter=line
+  28 passed (1.4m), Edge and desktop projects on default port 4199
+
+Electron runtime probe
+  Electron 45.4.1; Node 24.22.3; node:sqlite DatabaseSync.isTransaction boolean;
+  AbortSignal.any function
+
+git diff --check
+  passed
+```

@@ -3,6 +3,11 @@ import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import {
+  cleanupE2eDataDirectory,
+  resolveE2eDataDirectory
+} from "./tests/e2e/data-directory.mjs";
+
 function createSyntheticAudioFixture(): string {
   const sampleRate = 16_000;
   const durationSeconds = 3;
@@ -34,6 +39,22 @@ function createSyntheticAudioFixture(): string {
 }
 
 const syntheticAudioFile = createSyntheticAudioFixture();
+const e2ePort = Number(process.env.INTERVIEWALL_E2E_PORT ?? 4199);
+const e2eDataDirectory = resolveE2eDataDirectory();
+const e2eDataDir = e2eDataDirectory.path;
+process.env.INTERVIEWALL_E2E_AUDIO_FILE = syntheticAudioFile;
+process.env.INTERVIEWALL_E2E_DATA_DIR = e2eDataDir;
+if (e2eDataDirectory.owned) {
+  process.once("exit", () => cleanupE2eDataDirectory(e2eDataDirectory));
+}
+
+const fakeMediaOptions = {
+  args: [
+    "--use-fake-device-for-media-stream",
+    "--use-fake-ui-for-media-stream",
+    `--use-file-for-fake-audio-capture=${syntheticAudioFile}`
+  ]
+};
 
 export default defineConfig({
   expect: {
@@ -43,16 +64,20 @@ export default defineConfig({
   projects: [
     {
       name: "edge",
+      testIgnore: "**/desktop.spec.ts",
       use: {
         channel: "msedge",
         headless: true,
-        launchOptions: {
-          args: [
-            "--use-fake-device-for-media-stream",
-            "--use-fake-ui-for-media-stream",
-            `--use-file-for-fake-audio-capture=${syntheticAudioFile}`
-          ]
-        }
+        launchOptions: fakeMediaOptions
+      }
+    },
+    {
+      name: "desktop",
+      testMatch: "**/desktop.spec.ts",
+      use: {
+        channel: "msedge",
+        headless: true,
+        launchOptions: fakeMediaOptions
       }
     }
   ],
@@ -60,14 +85,18 @@ export default defineConfig({
   testDir: "tests/e2e",
   timeout: 45_000,
   use: {
-    baseURL: "http://127.0.0.1:4199",
+    baseURL: `http://127.0.0.1:${e2ePort}`,
     trace: "retain-on-failure"
   },
   webServer: {
-    command: "npm run build && node tests/e2e/fixture-service.mjs",
+    command: "node tests/e2e/start-fixture.mjs",
+    env: {
+      INTERVIEWALL_E2E_DATA_DIR: e2eDataDir,
+      INTERVIEWALL_E2E_PORT: String(e2ePort)
+    },
     reuseExistingServer: false,
     timeout: 120_000,
-    url: "http://127.0.0.1:4199/api/health"
+    url: `http://127.0.0.1:${e2ePort}/api/health`
   },
   workers: 1
 });

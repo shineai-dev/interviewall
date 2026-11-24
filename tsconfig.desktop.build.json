@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noEmit": false,
+    "rootDir": ".",
+    "outDir": "dist/desktop",
+    "noEmitOnError": true,
+    "sourceMap": false
+  },
+  "include": [
+    "apps/desktop/src/**/*.ts",
+    "apps/service/src/workspace.ts",
+    "packages/contracts/src/**/*.ts"
+  ]
+}
