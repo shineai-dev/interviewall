@@ -1,0 +1,142 @@
+# InterviewAll
+
+InterviewAll 是 Windows 本地运行的面试练习工作台。浏览器和 Electron
+桌面端共用同一套 React 界面、回环 Node 服务、SQLite 数据库和模型配置。
+
+## 运行环境
+
+- Windows 10/11 x64
+- Node.js `>=22.22.1` 是包元数据中的最低版本。实际验收使用开发运行时 Node
+  `26.13.0`；其他满足下限的 Node 版本未在本任务中逐一验证。
+- npm 和 Microsoft Edge
+- Electron `45.4.1`，使用官方 Windows x64 运行时
+- 仅使用文字时不需要 FFmpeg。使用语音时，`whisper_http` 和 Windows
+  `System.Speech` 都会先调用 FFmpeg 转成标准 WAV，因此 FFmpeg 是必需依赖。
+
+Electron `45.4.1` 的官方二进制由 npm 在首次使用时下载并缓存。已验证该运行时
+内嵌 Node `24.22.3`，并可使用 `node:sqlite` 的 `DatabaseSync`。桌面自启的服务
+子进程通过 `ELECTRON_RUN_AS_NODE=1` 使用该内嵌 Node，因此服务代码不得依赖
+Node 26 专有 API。
+
+## 安装与启动
+
+```powershell
+npm ci
+```
+
+浏览器版：
+
+```powershell
+npm run serve
+```
+
+打开 `http://127.0.0.1:4185`。`serve` 会先构建服务、Web 和桌面入口，再启动本地
+服务。
+
+桌面版：
+
+```powershell
+npm run desktop
+```
+
+桌面端先读取 `/api/health` 验证应用身份和当前工作区。匹配服务已运行时直接复用。
+没有匹配服务时，桌面端启动自己持有的服务子进程。关闭桌面只关闭自启子进程，
+独立运行的 `npm run serve` 不会被关闭。
+
+已有构建产物时，也可只启动 Electron：
+
+```powershell
+npm run desktop:start
+```
+
+## 工作区与端口
+
+默认数据目录为 `%LOCALAPPDATA%\InterviewAll`，默认服务地址为
+`http://127.0.0.1:4185`。服务只监听回环地址。
+
+浏览器与桌面必须指向同一数据目录。自定义示例：
+
+```powershell
+$env:INTERVIEWALL_DATA_DIR = "C:\Users\me\InterviewAllWorkspace"
+$env:INTERVIEWALL_PORT = "4190"
+npm run serve
+```
+
+另一个终端启动桌面：
+
+```powershell
+$env:INTERVIEWALL_DATA_DIR = "C:\Users\me\InterviewAllWorkspace"
+$env:INTERVIEWALL_ORIGIN = "http://127.0.0.1:4190"
+npm run desktop:start
+```
+
+如果 `INTERVIEWALL_ORIGIN` 被其他应用占用，或服务属于另一个工作区，桌面窗口会
+显示可读的启动错误，而不是空白窗口。
+
+## 模型连接
+
+打开“设置”配置面试模型连接。支持：
+
+- OpenAI Chat Completions 兼容 API
+- Codex app-server
+- DeepSeek Harness ACP
+- CodeBuddy ACP
+
+API 密钥由本地服务保存，不会回传到浏览器或桌面渲染进程。面试连接与语音转写
+设置相互独立。每轮开始时固定模型路由，报告记录对话配置和实际评估模型。
+
+## 语音转写
+
+在“设置 > 语音转写”选择后端：
+
+- `Windows System.Speech`：使用本机 Windows 语言包，需要可用的中文识别器和
+  FFmpeg。
+- `本机 whisper.cpp HTTP`：默认目标
+  `http://127.0.0.1:8080/inference`，只允许回环 HTTP 地址。whisper.cpp 服务
+  需另行安装和启动，FFmpeg 用于转换浏览器录音格式。
+
+FFmpeg 在 `PATH` 中时直接使用。也可指定固定路径：
+
+```powershell
+$env:INTERVIEWALL_FFMPEG_PATH = "C:\tools\ffmpeg\bin\ffmpeg.exe"
+```
+
+录音上传后，音频和可编辑转写草稿保存在共享工作区中，可在另一客户端恢复。
+提交、放弃或过期后清理临时音频，已提交回答保留确认后的文字与计时。
+
+## 安全边界
+
+- 渲染进程启用 `contextIsolation` 和 `sandbox`，禁用 Node 集成。
+- 同源导航和重定向限制在已验证的 `http://127.0.0.1:<port>`。
+- 新窗口和 WebView 被拒绝。
+- 麦克风权限只允许已验证窗口的主框架、精确同源、纯音频请求；其他来源和摄像头
+  请求均拒绝。
+
+## 验证命令
+
+```powershell
+npm run typecheck
+npm test
+npm run build
+npx playwright test --project=edge --workers=1
+npm run test:e2e:desktop
+git diff --check
+```
+
+桌面测试默认使用 `4199`。并行运行其他 Playwright 验收时可指定独立端口：
+
+```powershell
+$env:INTERVIEWALL_E2E_PORT = "4201"
+npm run test:e2e:desktop
+```
+
+Playwright 根进程会在未提供 `INTERVIEWALL_E2E_DATA_DIR` 时用 `mkdtemp` 创建本次运行
+专用的临时工作区，worker 复用继承的同一目录。调用方显式提供该变量时，测试启动器和
+测试服务都不会删除该目录。
+
+完整验收说明见 [docs/verification/phase-one.md](docs/verification/phase-one.md)。
+
+## 当前范围
+
+本仓库交付从源码运行的 Windows Web 和 Electron 开发版。安装包、手机端、多用户
+账号、在线同步、PDF/Word 导入和自动排版不在当前一期范围内。

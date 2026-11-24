@@ -1,10 +1,12 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import { startServer } from "../../dist/service/apps/service/src/server.js";
+import {
+  cleanupE2eDataDirectory,
+  resolveE2eDataDirectory
+} from "./data-directory.mjs";
 
-const dataDir = await mkdtemp(join(tmpdir(), "interviewall-e2e-"));
+const dataDirectory = resolveE2eDataDirectory();
+const dataDir = dataDirectory.path;
+const port = Number(process.env.INTERVIEWALL_E2E_PORT ?? 4199);
 const topics = Array.from({ length: 6 }, (_, index) => ({
   id: `topic_${index + 1}`,
   objective: `说明主题 ${index + 1} 的背景、取舍和结果`,
@@ -189,7 +191,7 @@ const modelGateway = {
 const server = await startServer({
   dataDir,
   modelGateway,
-  port: 4199
+  port
 });
 
 let stopping = false;
@@ -198,8 +200,11 @@ async function stop() {
     return;
   }
   stopping = true;
-  await server.close();
-  await rm(dataDir, { force: true, recursive: true });
+  try {
+    await server.close();
+  } finally {
+    cleanupE2eDataDirectory(dataDirectory);
+  }
 }
 
 process.once("SIGINT", () => void stop());
