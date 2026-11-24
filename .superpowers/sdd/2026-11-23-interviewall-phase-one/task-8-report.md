@@ -245,3 +245,200 @@ audio available and the second request can retry the same draft successfully.
 - Audio file deletion follows the durable database transition. A process crash
   in the narrow interval after the transaction and before filesystem deletion
   can leave an unreferenced temporary file until workspace cleanup.
+
+## Task 8 Fix Round 1
+
+Status complete on branch `feature/phase-one`.
+
+- Review base `69ce7a1`
+- Implementation commit `c96de9a` (`fix: harden local voice answer lifecycle`)
+- Scope limited to the ten review findings below
+- No Task 9 work, progress-ledger checkmark edit, child agent, normal personal
+  workspace change, push, or external deployment
+
+This round supersedes the initial report's limitations about the absence of an
+idle audio sweep and the lack of durable retry state after a deletion failure.
+
+### Review findings addressed
+
+1. ASR claim, success, and failure now compare the active token, draft revision,
+   and status. A late result returns `409` after a manual edit, discard, submit,
+   or expiry and cannot restore an obsolete status or overwrite canonical text.
+   Concurrent requests for one draft share one in-process claim, and database
+   claim comparison prevents duplicate cross-request claims. Startup changes an
+   interrupted `transcribing` row to a retryable `failed` row.
+2. The browser recorder now carries a mount and generation guard. After
+   `getUserMedia` resolves, an obsolete, unmounted, paused, hidden, or otherwise
+   ineligible request stops every returned track and never starts
+   `MediaRecorder`. Pausing or switching to text invalidates pending permission
+   and suppresses upload from a cancelled stop event.
+3. Loopback whisper HTTP uses `redirect: "error"`. Response bodies are read as a
+   stream and rejected after 1 MiB before a larger buffer is retained. Caller
+   abort signals are propagated, and store shutdown aborts and awaits active
+   transcription work before the database closes.
+4. A voice answer's comparison `elapsedMs` is
+   `recordingStartWaitMs + recordedMs`. Upload, ASR, calibration, confirmation,
+   and explicit pause durations remain distinct timing fields. The synthetic
+   timing regression records `elapsedMs = 4_400` and the optional wall total
+   `totalMs = 9_400`, so the phases remain available without inflating answer
+   comparison time.
+5. Expiry is refreshed by upload, ASR claim/completion/failure, and explicit
+   transcript saves. An unref'd idle sweep closes with the server lifecycle and
+   retries pending audio deletion. A failed unlink leaves
+   `audio_delete_pending = 1` and the file name intact for restart retry. Expiry
+   removes only audio and preserves the editable transcript.
+6. Upload writes audio first, then rechecks the current shown prompt, round
+   state, and pause state inside the storage commit transaction. Any losing new
+   file is unlinked. The browser exposes voice mode and recording only after the
+   prompt is shown, and disables recording while paused.
+7. Loading an existing `transcribing` draft follows its server state instead of
+   creating another claim. Poll failures in the 5xx/transient class recover
+   within a bounded retry loop. A restarted interrupted job appears as a
+   retryable failure with its original audio, while expired audio preserves the
+   transcript without offering an impossible ASR retry.
+8. Explicit transcript saves preserve the canonical text exactly, including
+   leading, trailing, and newline characters. Voice submission compares that
+   exact canonical text and stores it in the answer. `confirmationMs` is now a
+   duration from the latest saved/transcribed point to submission, rather than a
+   server timestamp.
+9. Upload validation checks the declared MIME against structural WAV, WebM, OGG,
+   MP4, and MP3 container data. WAV chunk bounds and format fields, WebM document
+   and audio-codec identifiers, and OGG page bounds are checked. FFmpeg uses a
+   fixed argument list, a bounded process timeout, a ten-minute extraction cap,
+   mono 16 kHz signed PCM WAV output, output-byte checks, and duration/header
+   validation. Browser WebM/OGG input is converted before the WAV-only
+   whisper.cpp request. A real FFmpeg-generated WebM regression verifies the
+   fixture sent as `recording.wav` starts with `RIFF` and identifies `WAVE`.
+10. Removed `-ExecutionPolicy Bypass` from both the System.Speech script runner
+    and the DPAPI PowerShell runner. A repository search reports no remaining
+    `ExecutionPolicy` or `Bypass` invocation. The effective host policy is
+    `RemoteSigned`; the local generated recognizer script runs without an
+    override.
+
+### RED evidence
+
+The original review regressions were written before this fix round's production
+changes.
+
+```text
+Command: npm test -- tests/voice.test.ts
+Result: 14 tests, 9 failed | 5 passed
+Examples: stale ASR returned 200 instead of 409; redirect followed; token and
+pending-delete columns missing; expiry did not refresh; idle sweep timed out;
+voice whitespace mismatch returned 200; prompt recheck hook ignored; WAV bytes
+declared as WebM returned 201 instead of 415.
+```
+
+```text
+Command: npx playwright test tests/e2e/voice.spec.ts --project=edge --workers=1 --reporter=line
+Result: 2 passed | 3 failed
+Failures: late microphone permission started recording; existing transcribing
+draft was not followed; voice mode was enabled before show and while paused.
+```
+
+Additional fix-round regressions were also watched fail before their production
+changes.
+
+```text
+Command: npm test -- tests/voice.test.ts
+Result: 17 tests, 2 failed | 15 passed
+Failures: an already-aborted HTTP request still reached the fixture, and the
+saved canonical transcript lost its leading/trailing whitespace.
+```
+
+```text
+Command: npm test -- tests/voice.test.ts -t "rejects mismatched draft ownership and unsupported audio formats"
+Result: 1 failed | 16 skipped
+Failure: a forged RIFF/WAVE header without valid chunks returned 201 instead of
+415.
+```
+
+### GREEN evidence
+
+```text
+Command: npm test -- tests/voice.test.ts
+Result: Test Files 1 passed (1), Tests 17 passed (17)
+Duration: 5.49s
+```
+
+```text
+Command: npm test -- tests/comparison.test.ts
+Result: Test Files 1 passed (1), Tests 5 passed (5)
+Duration: 1.25s
+```
+
+```text
+Command: npx playwright test tests/e2e/voice.spec.ts --project=edge --workers=1 --reporter=line
+Result: 5 passed (15.9s)
+```
+
+```text
+Command: npm test
+Result: Test Files 9 passed (9), Tests 120 passed (120)
+Duration: 19.47s
+```
+
+```text
+Command: npm run typecheck
+Result: exit 0
+```
+
+```text
+Command: npm run build
+Result: service TypeScript build passed
+Vite: 194 modules transformed
+dist/web/index.html                    0.44 kB
+dist/web/assets/index-CbjnPkdi.css    40.26 kB
+dist/web/assets/index-D5EBDg1f.js    456.62 kB
+Vite build: passed in 288ms
+```
+
+```text
+Command: npx playwright test --project=edge --reporter=line
+Result: 22 passed (1.1m)
+```
+
+```text
+Command: git diff --check
+Result: exit 0; only expected LF-to-CRLF working-copy notices
+```
+
+### Actual local Windows runtime evidence
+
+The existing synthetic sample at
+`C:/Users/developer/AppData/Local/Temp/interviewall-asr-example/sample-16k.wav`
+was passed through the built `transcribeSystemSpeechFile` implementation with
+language `zh-CN` and a 60-second bound. FFmpeg converted it to the fixed
+mono/16 kHz/signed-16-bit WAV form before recognition.
+
+```text
+Backend: installed Windows System.Speech zh-CN recognizer
+Transcript: 裹在面试中介绍了缓存系统 我们用监控看研制并在故障时优先回滚
+Has Han characters: true
+Contains U+FFFD: false
+```
+
+Observed execution-policy scopes:
+
+```text
+Get-ExecutionPolicy                         -> RemoteSigned
+Get-ExecutionPolicy -Scope CurrentUser      -> Undefined
+Get-ExecutionPolicy -Scope LocalMachine     -> RemoteSigned
+```
+
+The actual effective policy is `RemoteSigned`. The recognizer ran without
+`-ExecutionPolicy Bypass`.
+
+### whisper.cpp and data status
+
+The official downloaded `whisper-server.exe` remains blocked by Windows
+application control. No policy, allowlist, signature rule, or application
+control was changed or bypassed. whisper.cpp HTTP behavior was verified with a
+loopback protocol fixture, including redirect rejection, the streamed response
+cap, caller cancellation, bounded timeout, retry of the same audio, and real
+WebM-to-WAV conversion.
+
+All resumes, prompts, answers, fixtures, browser microphone input, and ASR
+responses used in this round were synthetic. The only actual local recognizer
+input was the supplied generated Chinese practice sample. No private microphone
+audio or personal workspace data was used.
