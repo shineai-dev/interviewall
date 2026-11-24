@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   REPORT_DIMENSIONS,
   REPORT_RUBRIC_VERSION,
+  type AnswerTiming,
   type ComparisonChildRound,
   type ComparisonChildTopic,
   type ComparisonFormalRound,
@@ -10,6 +11,7 @@ import {
   type ComparisonInputTiming,
   type ComparisonRecurringGap,
   type ComparisonTopicSnapshot,
+  type ComparisonVoiceTiming,
   type InterviewReport,
   type ModelCompletionRequest,
   type ModelGateway,
@@ -187,19 +189,44 @@ export function summarizeInputTimings(
   answers: readonly {
     inputMode: ComparisonInputMode;
     elapsedMs: number;
+    timing?: AnswerTiming;
   }[]
 ): ComparisonInputTiming[] {
   const grouped = new Map<
     ComparisonInputMode,
-    { answerCount: number; elapsedMs: number }
+    {
+      answerCount: number;
+      elapsedMs: number;
+      voiceTiming: ComparisonVoiceTiming | null;
+    }
   >();
   for (const answer of answers) {
     const current = grouped.get(answer.inputMode) ?? {
       answerCount: 0,
-      elapsedMs: 0
+      elapsedMs: 0,
+      voiceTiming: null
     };
     current.answerCount += 1;
     current.elapsedMs += answer.elapsedMs;
+    if (answer.timing?.mode === "voice") {
+      const voice = current.voiceTiming ?? {
+        recordingStartWaitMs: 0,
+        recordedMs: 0,
+        uploadMs: 0,
+        transcriptionMs: 0,
+        calibrationMs: 0,
+        confirmationMs: 0,
+        pausedMs: 0
+      };
+      voice.recordingStartWaitMs += answer.timing.recordingStartWaitMs;
+      voice.recordedMs += answer.timing.recordedMs;
+      voice.uploadMs += answer.timing.uploadMs;
+      voice.transcriptionMs += answer.timing.transcriptionMs;
+      voice.calibrationMs += answer.timing.calibrationMs;
+      voice.confirmationMs += answer.timing.confirmationMs;
+      voice.pausedMs += answer.timing.pausedMs;
+      current.voiceTiming = voice;
+    }
     grouped.set(answer.inputMode, current);
   }
   return (["text", "voice"] as const).flatMap((inputMode) => {
@@ -208,8 +235,12 @@ export function summarizeInputTimings(
       ? [
           {
             inputMode,
-            ...value,
-            averageMs: value.elapsedMs / value.answerCount
+            answerCount: value.answerCount,
+            elapsedMs: value.elapsedMs,
+            averageMs: value.elapsedMs / value.answerCount,
+            ...(value.voiceTiming
+              ? { voiceTiming: value.voiceTiming }
+              : {})
           }
         ]
       : [];

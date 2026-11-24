@@ -2,7 +2,9 @@ import type {
   ProviderConnectionCheck,
   ProviderSettings,
   SaveProviderConnectionRequest,
-  SetDefaultRouteRequest
+  SaveVoiceSettingsRequest,
+  SetDefaultRouteRequest,
+  VoiceSettings
 } from "../../../../packages/contracts/src/index.js";
 
 export class WorkspaceApiError extends Error {
@@ -85,6 +87,19 @@ export function setDefaultRoute(
   input: SetDefaultRouteRequest
 ): Promise<ProviderSettings> {
   return requestJson<ProviderSettings>("/api/settings/default", {
+    body: JSON.stringify(input),
+    method: "PUT"
+  });
+}
+
+export function readVoiceSettings(): Promise<VoiceSettings> {
+  return requestJson<VoiceSettings>("/api/settings/voice");
+}
+
+export function saveVoiceSettings(
+  input: SaveVoiceSettingsRequest
+): Promise<VoiceSettings> {
+  return requestJson<VoiceSettings>("/api/settings/voice", {
     body: JSON.stringify(input),
     method: "PUT"
   });

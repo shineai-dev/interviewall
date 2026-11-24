@@ -22,6 +22,11 @@ import { createResumeStore } from "./resumes.js";
 import { createRoundStore } from "./rounds.js";
 import { createReportStore } from "./reports.js";
 import {
+  createVoiceDraftStore,
+  createVoiceSettingsStore,
+  MAX_AUDIO_BYTES
+} from "./transcription.js";
+import {
   openProviderSettings,
   ProviderGateway,
   type CredentialVault
@@ -123,6 +128,18 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     now: options.now,
     newId: options.newId
   });
+  const voiceSettings = createVoiceSettingsStore(database, {
+    ownerId: LOCAL_OWNER_ID,
+    now: options.now
+  });
+  const voiceDrafts = createVoiceDraftStore(database, {
+    dataDir: options.dataDir,
+    newId: options.newId,
+    now: options.now,
+    ownerId: LOCAL_OWNER_ID,
+    settings: voiceSettings
+  });
+  await voiceDrafts.cleanupExpired();
   const providerGateway = new ProviderGateway({
     commandResolver: options.commandResolver,
     dataDir: options.dataDir,
@@ -135,7 +152,8 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     ownerId: LOCAL_OWNER_ID,
     modelGateway,
     now: options.now,
-    newId: options.newId
+    newId: options.newId,
+    voiceDrafts
   });
   const reports = createReportStore(database, rounds, modelGateway, {
     ownerId: LOCAL_OWNER_ID,
@@ -161,6 +179,8 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     rounds,
     reports,
     optimization,
+    voiceDrafts,
+    voiceSettings,
     providerGateway,
     providerSettings
   });
@@ -169,7 +189,18 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
   const server = createServer(async (request, response) => {
     try {
       assertLocalRequest(request, localPort);
-      const body = await readRequestBody(request);
+      const requestPath = new URL(
+        request.url ?? "/",
+        `http://${request.headers.host ?? "127.0.0.1"}`
+      ).pathname;
+      const maxBodyBytes =
+        request.method?.toUpperCase() === "POST" &&
+        /^\/api\/rounds\/[^/]+\/prompts\/[^/]+\/recordings$/.test(
+          requestPath
+        )
+          ? MAX_AUDIO_BYTES + 64 * 1024
+          : undefined;
+      const body = await readRequestBody(request, maxBodyBytes);
 
       const handledByApi = await apiHandler(request, response, body);
       if (handledByApi) {

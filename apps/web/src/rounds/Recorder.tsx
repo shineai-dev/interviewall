@@ -1,0 +1,520 @@
+import { useEffect, useRef, useState } from "react";
+
+import type {
+  RoundDetail,
+  VoiceDraft
+} from "../../../../packages/contracts/src/index.js";
+import { answerPrompt } from "../interviews/api.js";
+import {
+  discardVoiceDraft,
+  listVoiceDrafts,
+  readVoiceDraft,
+  saveVoiceTranscript,
+  transcribeVoiceDraft,
+  uploadRecording
+} from "./api.js";
+
+const MIME_CANDIDATES = [
+  "audio/webm;codecs=opus",
+  "audio/webm",
+  "audio/ogg;codecs=opus",
+  "audio/ogg",
+  "audio/mp4",
+  "audio/wav"
+] as const;
+
+type RecorderPhase =
+  | "idle"
+  | "requesting"
+  | "recording"
+  | "uploading"
+  | "transcribing"
+  | "ready"
+  | "failed";
+
+interface PendingRecording {
+  blob: Blob;
+  recordingDurationMs: number;
+  recordingStartedAt: number;
+  recordingStoppedAt: number;
+  uploadStartedAt: number;
+  requestId: string;
+}
+
+interface RecorderProps {
+  roundId: string;
+  promptId: string;
+  disabled: boolean;
+  onAnswered: (detail: RoundDetail) => void;
+  onSwitchToText: () => void;
+  onOpenSettings: () => void;
+}
+
+export function selectRecordingMimeType(
+  supported: (mimeType: string) => boolean = (mimeType) =>
+    typeof MediaRecorder !== "undefined" &&
+    typeof MediaRecorder.isTypeSupported === "function" &&
+    MediaRecorder.isTypeSupported(mimeType)
+): string | null {
+  return MIME_CANDIDATES.find(supported) ?? null;
+}
+
+function requestId(prefix: string): string {
+  return `${prefix}-${crypto.randomUUID()}`;
+}
+
+function formatDuration(milliseconds: number): string {
+  const totalSeconds = Math.max(0, Math.floor(milliseconds / 1_000));
+  return `${String(Math.floor(totalSeconds / 60)).padStart(2, "0")}:${String(
+    totalSeconds % 60
+  ).padStart(2, "0")}`;
+}
+
+export function Recorder({
+  roundId,
+  promptId,
+  disabled,
+  onAnswered,
+  onSwitchToText,
+  onOpenSettings
+}: RecorderProps) {
+  const [draft, setDraft] = useState<VoiceDraft | null>(null);
+  const [transcript, setTranscript] = useState("");
+  const [savedTranscript, setSavedTranscript] = useState("");
+  const [phase, setPhase] = useState<RecorderPhase>("idle");
+  const [error, setError] = useState("");
+  const [recordingStartedAt, setRecordingStartedAt] = useState<number | null>(
+    null
+  );
+  const [pending, setPending] = useState<PendingRecording | null>(null);
+  const recorder = useRef<MediaRecorder | null>(null);
+  const stream = useRef<MediaStream | null>(null);
+  const chunks = useRef<Blob[]>([]);
+  const startedAt = useRef(0);
+  const suppressStopUpload = useRef(false);
+  const answerRequestIds = useRef(new Map<string, string>());
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void listVoiceDrafts(roundId, promptId)
+      .then(({ drafts }) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+        const latest = drafts.find(
+          (item) =>
+            item.status !== "submitted" && item.status !== "discarded"
+        );
+        if (!latest) {
+          return;
+        }
+        setDraft(latest);
+        setTranscript(latest.transcript);
+        setSavedTranscript(latest.transcript);
+        if (latest.status === "uploaded" && latest.audioAvailable) {
+          void runTranscription(latest);
+        } else {
+          setPhase(latest.status === "failed" ? "failed" : "ready");
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      controller.abort();
+      suppressStopUpload.current = true;
+      if (recorder.current?.state !== "inactive") {
+        recorder.current?.stop();
+      }
+      stream.current?.getTracks().forEach((track) => track.stop());
+    };
+  }, [roundId, promptId]);
+
+  async function startRecording(): Promise<void> {
+    setError("");
+    setPhase("requesting");
+    try {
+      if (
+        typeof MediaRecorder === "undefined" ||
+        !navigator.mediaDevices?.getUserMedia
+      ) {
+        throw new Error("RECORDING_UNSUPPORTED");
+      }
+      const media = await navigator.mediaDevices.getUserMedia({
+        audio: true
+      });
+      stream.current = media;
+      const mimeType = selectRecordingMimeType();
+      const recorderInstance = mimeType
+        ? new MediaRecorder(media, { mimeType })
+        : new MediaRecorder(media);
+      suppressStopUpload.current = false;
+      chunks.current = [];
+      startedAt.current = Date.now();
+      setRecordingStartedAt(startedAt.current);
+      recorderInstance.addEventListener("dataavailable", (event) => {
+        if (event.data.size > 0) {
+          chunks.current.push(event.data);
+        }
+      });
+      recorderInstance.addEventListener(
+        "stop",
+        () => {
+          const stoppedAt = Date.now();
+          const duration = Math.max(1, stoppedAt - startedAt.current);
+          const contentType =
+            recorderInstance.mimeType || mimeType || "audio/webm";
+          const blob = new Blob(chunks.current, { type: contentType });
+          media.getTracks().forEach((track) => track.stop());
+          stream.current = null;
+          if (suppressStopUpload.current) {
+            return;
+          }
+          const recording: PendingRecording = {
+            blob,
+            recordingDurationMs: duration,
+            recordingStartedAt: startedAt.current,
+            recordingStoppedAt: stoppedAt,
+            uploadStartedAt: stoppedAt,
+            requestId: requestId("recording-upload")
+          };
+          setPending(recording);
+          void uploadPending(recording);
+        },
+        { once: true }
+      );
+      recorder.current = recorderInstance;
+      recorderInstance.start(250);
+      setPhase("recording");
+    } catch (caught) {
+      stream.current?.getTracks().forEach((track) => track.stop());
+      stream.current = null;
+      setPhase("failed");
+      if (
+        caught instanceof DOMException &&
+        (caught.name === "NotAllowedError" ||
+          caught.name === "PermissionDeniedError")
+      ) {
+        setError(
+          "无法使用麦克风。请在浏览器中允许麦克风权限，或改用文字回答。"
+        );
+      } else if (
+        caught instanceof Error &&
+        caught.message === "RECORDING_UNSUPPORTED"
+      ) {
+        setError("当前浏览器不支持录音，请改用文字回答。");
+      } else {
+        setError("无法开始录音，请检查本机麦克风后重试。");
+      }
+    }
+  }
+
+  function stopRecording(): void {
+    if (recorder.current?.state === "recording") {
+      setPhase("uploading");
+      recorder.current.stop();
+    }
+  }
+
+  async function uploadPending(recording: PendingRecording): Promise<void> {
+    setPhase("uploading");
+    setError("");
+    try {
+      const uploaded = await uploadRecording({
+        blob: recording.blob,
+        promptId,
+        recordingDurationMs: recording.recordingDurationMs,
+        recordingStartedAt: recording.recordingStartedAt,
+        recordingStoppedAt: recording.recordingStoppedAt,
+        roundId,
+        uploadStartedAt: recording.uploadStartedAt,
+        requestId: recording.requestId
+      });
+      setPending(null);
+      setDraft(uploaded);
+      setTranscript(uploaded.transcript);
+      setSavedTranscript(uploaded.transcript);
+      await runTranscription(uploaded);
+    } catch (caught) {
+      setPhase("failed");
+      setError(
+        caught instanceof Error
+          ? `录音已保存在当前页面，上传失败。${caught.message}`
+          : "录音上传失败，可以在当前页面重试。"
+      );
+    }
+  }
+
+  async function runTranscription(current: VoiceDraft): Promise<void> {
+    setPhase("transcribing");
+    setError("");
+    try {
+      const transcribed = await transcribeVoiceDraft(current.id);
+      setDraft(transcribed);
+      setTranscript(transcribed.transcript);
+      setSavedTranscript(transcribed.transcript);
+      setPhase("ready");
+    } catch (caught) {
+      let latest = current;
+      try {
+        latest = await readVoiceDraft(current.id);
+      } catch {
+        // Keep the last known draft if the refresh also fails.
+      }
+      setDraft(latest);
+      setTranscript(latest.transcript);
+      setSavedTranscript(latest.transcript);
+      setPhase("failed");
+      setError(
+        caught instanceof Error
+          ? `转写失败。录音仍可重试。${caught.message}`
+          : "转写失败。录音仍可重试。"
+      );
+    }
+  }
+
+  async function saveTranscript(): Promise<VoiceDraft | null> {
+    if (!draft) {
+      return null;
+    }
+    if (transcript === savedTranscript) {
+      return draft;
+    }
+    setError("");
+    try {
+      const saved = await saveVoiceTranscript(draft.id, {
+        revision: draft.revision,
+        text: transcript
+      });
+      setDraft(saved);
+      setTranscript(saved.transcript);
+      setSavedTranscript(saved.transcript);
+      setPhase("ready");
+      return saved;
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "无法保存转写文字。"
+      );
+      return null;
+    }
+  }
+
+  async function submitAnswer(): Promise<void> {
+    if (!draft || transcript.trim().length === 0) {
+      setError("请先确认一段非空的回答文字。");
+      return;
+    }
+    setError("");
+    setPhase("uploading");
+    const saved = await saveTranscript();
+    if (!saved) {
+      setPhase("ready");
+      return;
+    }
+    const text = transcript.trim();
+    const key = `${saved.id}:${text}`;
+    const stableRequestId =
+      answerRequestIds.current.get(key) ?? requestId("voice-answer");
+    answerRequestIds.current.set(key, stableRequestId);
+    try {
+      const detail = await answerPrompt(roundId, promptId, {
+        input: { mode: "voice" },
+        requestId: stableRequestId,
+        text,
+        voiceDraftId: saved.id
+      });
+      answerRequestIds.current.delete(key);
+      onAnswered(detail);
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "语音回答提交失败。"
+      );
+      setPhase("ready");
+    }
+  }
+
+  async function discardAndSwitchToText(): Promise<void> {
+    if (draft && draft.status !== "submitted" && draft.status !== "discarded") {
+      try {
+        await discardVoiceDraft(draft.id);
+      } catch {
+        // The text answer path also discards prompt drafts transactionally.
+      }
+    }
+    setDraft(null);
+    setTranscript("");
+    setSavedTranscript("");
+    setPending(null);
+    setPhase("idle");
+    onSwitchToText();
+  }
+
+  async function discardDraft(): Promise<void> {
+    if (!draft || !window.confirm("放弃这段录音及其音频？")) {
+      return;
+    }
+    try {
+      await discardVoiceDraft(draft.id);
+      setDraft(null);
+      setTranscript("");
+      setSavedTranscript("");
+      setPhase("idle");
+      setError("");
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "无法放弃录音。"
+      );
+    }
+  }
+
+  const recordingElapsed =
+    phase === "recording" && recordingStartedAt !== null
+      ? Math.max(0, Date.now() - recordingStartedAt)
+      : draft?.recordingDurationMs ?? 0;
+  const editable =
+    draft !== null &&
+    (phase === "ready" || draft.status === "ready" || draft.status === "expired");
+
+  return (
+    <section className="voice-recorder" aria-label="语音回答">
+      {error ? (
+        <p className="notice notice--error" role="alert">{error}</p>
+      ) : null}
+
+      <div className="voice-recorder-heading">
+        <div>
+          <p className="section-kicker">本机录音</p>
+          <h4>
+            {phase === "recording"
+              ? "录音中"
+              : phase === "uploading"
+                ? "正在上传"
+                : phase === "transcribing"
+                  ? "正在转写"
+                  : draft
+                    ? "校对转写"
+                    : "准备录音"}
+          </h4>
+        </div>
+        <time className="recording-duration">
+          {formatDuration(recordingElapsed)}
+        </time>
+      </div>
+
+      {phase === "recording" ? (
+        <button
+          className="button button--danger"
+          type="button"
+          onClick={stopRecording}
+        >
+          停止并转写
+        </button>
+      ) : phase === "requesting" ? (
+        <button className="button button--quiet" type="button" disabled>
+          正在请求麦克风…
+        </button>
+      ) : phase === "uploading" ? (
+        <button className="button button--quiet" type="button" disabled>
+          正在保存录音…
+        </button>
+      ) : phase === "transcribing" ? (
+        <button className="button button--quiet" type="button" disabled>
+          正在本机转写…
+        </button>
+      ) : phase === "failed" && pending ? (
+        <button
+          className="button button--primary"
+          type="button"
+          onClick={() => void uploadPending(pending)}
+        >
+          重试上传
+        </button>
+      ) : phase === "failed" && draft?.audioAvailable ? (
+        <button
+          className="button button--primary"
+          type="button"
+          onClick={() => void runTranscription(draft)}
+        >
+          重试同一录音
+        </button>
+      ) : (
+        <button
+          className="button button--primary"
+          type="button"
+          onClick={() => void startRecording()}
+          disabled={disabled}
+        >
+          {draft ? "重新录音" : "开始录音"}
+        </button>
+      )}
+
+      {editable ? (
+        <>
+          <label className="field voice-transcript">
+            <span>转写文字</span>
+            <textarea
+              aria-label="转写文字"
+              value={transcript}
+              onChange={(event) => setTranscript(event.target.value)}
+              rows={7}
+              disabled={disabled}
+              placeholder="本地识别结果可能不准确，请校对后提交。"
+            />
+          </label>
+          <p className="voice-draft-note">
+            {draft.audioAvailable
+              ? "录音将在提交、放弃或 24 小时无活动后清理。"
+              : "音频已清理，转写文字仍可编辑和提交。"}
+          </p>
+          <div className="voice-actions">
+            <button
+              className="button button--quiet"
+              type="button"
+              onClick={() => void saveTranscript()}
+              disabled={disabled || transcript === savedTranscript}
+            >
+              {transcript === savedTranscript ? "校对已保存" : "保存校对"}
+            </button>
+            <button
+              className="button button--primary"
+              type="button"
+              onClick={() => void submitAnswer()}
+              disabled={
+                disabled ||
+                transcript.trim().length === 0 ||
+                phase === "uploading"
+              }
+            >
+              确认并提交语音回答
+            </button>
+          </div>
+        </>
+      ) : null}
+
+      <div className="voice-secondary-actions">
+        <button
+          className="text-button"
+          type="button"
+          onClick={() => void discardAndSwitchToText()}
+          disabled={disabled && phase !== "failed"}
+        >
+          改用文字回答
+        </button>
+        {draft && draft.status !== "submitted" ? (
+          <button
+            className="text-button text-button--danger"
+            type="button"
+            onClick={() => void discardDraft()}
+          >
+            放弃录音
+          </button>
+        ) : null}
+        <button
+          className="text-button"
+          type="button"
+          onClick={onOpenSettings}
+        >
+          转写设置
+        </button>
+      </div>
+    </section>
+  );
+}

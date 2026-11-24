@@ -833,6 +833,218 @@ const migrations: Migration[] = [
           ON optimization_drafts(owner_instance_id, lease_expires_at);
       `);
     }
+  },
+  {
+    version: 10,
+    name: "voice_drafts_and_answer_timing",
+    foreignKeysOff: true,
+    apply(database) {
+      database.exec(`
+        CREATE TABLE voice_settings (
+          owner_id TEXT PRIMARY KEY,
+          backend TEXT NOT NULL CHECK (
+            backend IN ('whisper_http', 'system_speech')
+          ),
+          endpoint TEXT,
+          language TEXT NOT NULL CHECK (length(trim(language)) > 0),
+          timeout_ms INTEGER NOT NULL CHECK (
+            timeout_ms >= 50 AND timeout_ms <= 120000
+          ),
+          updated_at INTEGER NOT NULL,
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE TABLE round_prompt_pauses (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          round_id TEXT NOT NULL,
+          prompt_id TEXT NOT NULL,
+          started_at INTEGER NOT NULL,
+          ended_at INTEGER,
+          created_at INTEGER NOT NULL,
+          CHECK (ended_at IS NULL OR ended_at >= started_at),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (prompt_id, round_id)
+            REFERENCES round_prompts(id, round_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE INDEX round_prompt_pauses_prompt_started_idx
+          ON round_prompt_pauses(prompt_id, started_at);
+
+        CREATE TABLE voice_drafts (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          round_id TEXT NOT NULL,
+          prompt_id TEXT NOT NULL,
+          request_id TEXT NOT NULL CHECK (length(request_id) > 0),
+          request_hash TEXT NOT NULL CHECK (length(request_hash) > 0),
+          status TEXT NOT NULL CHECK (
+            status IN (
+              'uploaded',
+              'transcribing',
+              'ready',
+              'failed',
+              'expired',
+              'submitted',
+              'discarded'
+            )
+          ),
+          revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
+          content_type TEXT NOT NULL CHECK (length(content_type) > 0),
+          audio_bytes INTEGER NOT NULL CHECK (audio_bytes > 0),
+          recording_duration_ms INTEGER NOT NULL
+            CHECK (recording_duration_ms > 0),
+          audio_available INTEGER NOT NULL DEFAULT 1
+            CHECK (audio_available IN (0, 1)),
+          audio_file_name TEXT,
+          transcript TEXT NOT NULL DEFAULT '',
+          recording_start_wait_ms INTEGER NOT NULL DEFAULT 0
+            CHECK (recording_start_wait_ms >= 0),
+          upload_ms INTEGER NOT NULL DEFAULT 0 CHECK (upload_ms >= 0),
+          transcription_ms INTEGER NOT NULL DEFAULT 0
+            CHECK (transcription_ms >= 0),
+          calibration_ms INTEGER NOT NULL DEFAULT 0
+            CHECK (calibration_ms >= 0),
+          confirmation_ms INTEGER NOT NULL DEFAULT 0
+            CHECK (confirmation_ms >= 0),
+          last_error TEXT,
+          recording_started_at INTEGER,
+          recording_stopped_at INTEGER,
+          upload_started_at INTEGER,
+          uploaded_at INTEGER NOT NULL,
+          transcribed_at INTEGER,
+          last_saved_at INTEGER,
+          expires_at INTEGER NOT NULL,
+          submitted_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE (id, owner_id),
+          UNIQUE (owner_id, request_id),
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (prompt_id, round_id)
+            REFERENCES round_prompts(id, round_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        CREATE INDEX voice_drafts_prompt_created_idx
+          ON voice_drafts(round_id, prompt_id, created_at DESC, id);
+
+        CREATE INDEX voice_drafts_expiry_idx
+          ON voice_drafts(owner_id, expires_at)
+          WHERE audio_available = 1;
+
+        DROP TRIGGER round_answers_append_only_update;
+        DROP TRIGGER round_answers_append_only_delete;
+
+        ALTER TABLE round_answers RENAME TO round_answers_legacy_10;
+
+        CREATE TABLE round_answers (
+          id TEXT PRIMARY KEY CHECK (length(id) > 0),
+          owner_id TEXT NOT NULL,
+          round_id TEXT NOT NULL,
+          prompt_id TEXT NOT NULL UNIQUE,
+          topic_id TEXT,
+          text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+          input_mode TEXT NOT NULL CHECK (input_mode IN ('text', 'voice')),
+          voice_draft_id TEXT,
+          shown_at INTEGER NOT NULL,
+          submitted_at INTEGER NOT NULL,
+          elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0),
+          timing_json TEXT CHECK (
+            timing_json IS NULL OR json_valid(timing_json)
+          ),
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (owner_id) REFERENCES owners(id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (round_id, owner_id)
+            REFERENCES interview_rounds(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (prompt_id, round_id)
+            REFERENCES round_prompts(id, round_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (topic_id, round_id)
+            REFERENCES round_topics(id, round_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT,
+          FOREIGN KEY (voice_draft_id, owner_id)
+            REFERENCES voice_drafts(id, owner_id)
+            ON UPDATE RESTRICT
+            ON DELETE RESTRICT
+        );
+
+        INSERT INTO round_answers (
+          id,
+          owner_id,
+          round_id,
+          prompt_id,
+          topic_id,
+          text,
+          input_mode,
+          voice_draft_id,
+          shown_at,
+          submitted_at,
+          elapsed_ms,
+          timing_json,
+          created_at
+        )
+        SELECT
+          id,
+          owner_id,
+          round_id,
+          prompt_id,
+          topic_id,
+          text,
+          input_mode,
+          NULL,
+          shown_at,
+          submitted_at,
+          elapsed_ms,
+          json_object(
+            'mode',
+            'text',
+            'totalMs',
+            elapsed_ms,
+            'pausedMs',
+            0
+          ),
+          created_at
+        FROM round_answers_legacy_10;
+
+        DROP TABLE round_answers_legacy_10;
+
+        CREATE TRIGGER round_answers_append_only_update
+        BEFORE UPDATE ON round_answers
+        BEGIN
+          SELECT RAISE(ABORT, 'round answers are append-only');
+        END;
+
+        CREATE TRIGGER round_answers_append_only_delete
+        BEFORE DELETE ON round_answers
+        BEGIN
+          SELECT RAISE(ABORT, 'round answers are append-only');
+        END;
+      `);
+    }
   }
 ];
 

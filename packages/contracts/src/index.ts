@@ -261,13 +261,18 @@ export interface SwitchRoundRouteRequest {
   requestId: string;
 }
 
-export interface AnswerInput {
-  mode: "text";
-}
+export type AnswerInput =
+  | {
+      mode: "text";
+    }
+  | {
+      mode: "voice";
+    };
 
 export interface AnswerRequest {
   text: string;
   input: AnswerInput;
+  voiceDraftId?: string;
   requestId: string;
 }
 
@@ -279,6 +284,82 @@ export interface RoundControlRequest {
   requestId: string;
 }
 
+export type TranscriptionBackendKind = "whisper_http" | "system_speech";
+
+export interface VoiceSettings {
+  backend: TranscriptionBackendKind;
+  endpoint: string | null;
+  language: string;
+  timeoutMs: number;
+  available: boolean;
+  message: string;
+}
+
+export interface SaveVoiceSettingsRequest {
+  backend: TranscriptionBackendKind;
+  endpoint?: string | null;
+  language: string;
+  timeoutMs: number;
+}
+
+export type VoiceDraftStatus =
+  | "uploaded"
+  | "transcribing"
+  | "ready"
+  | "failed"
+  | "expired"
+  | "submitted"
+  | "discarded";
+
+export interface VoiceDraftTimings {
+  recordingStartWaitMs: number;
+  recordedMs: number;
+  uploadMs: number;
+  transcriptionMs: number;
+  calibrationMs: number;
+  confirmationMs: number;
+}
+
+export interface VoiceDraft {
+  id: string;
+  roundId: string;
+  promptId: string;
+  requestId: string;
+  status: VoiceDraftStatus;
+  revision: number;
+  contentType: string;
+  audioBytes: number;
+  recordingDurationMs: number;
+  audioAvailable: boolean;
+  transcript: string;
+  timings: VoiceDraftTimings;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+export interface UploadRecordingInput {
+  roundId: string;
+  promptId: string;
+  contentType: string;
+  bytes: Uint8Array;
+  recordingDurationMs: number;
+  requestId: string;
+  recordingStartedAt?: number;
+  recordingStoppedAt?: number;
+  uploadStartedAt?: number;
+}
+
+export interface SaveTranscriptRequest {
+  text: string;
+  revision: number;
+}
+
+export interface VoiceDraftListResponse {
+  drafts: VoiceDraft[];
+}
+
 export type RoundPromptKind = "intro" | "question" | "follow_up";
 export type RoundPromptStatus =
   | "awaiting"
@@ -286,15 +367,37 @@ export type RoundPromptStatus =
   | "skipped"
   | "unanswered";
 
+export interface TextAnswerTiming {
+  mode: "text";
+  totalMs: number;
+  pausedMs: number;
+}
+
+export interface VoiceAnswerTiming {
+  mode: "voice";
+  recordingStartWaitMs: number;
+  recordedMs: number;
+  uploadMs: number;
+  transcriptionMs: number;
+  calibrationMs: number;
+  confirmationMs: number;
+  pausedMs: number;
+  totalMs: number;
+}
+
+export type AnswerTiming = TextAnswerTiming | VoiceAnswerTiming;
+
 export interface RoundAnswer {
   id: string;
   promptId: string;
   topicId: string | null;
   text: string;
-  inputMode: "text";
+  inputMode: "text" | "voice";
+  voiceDraftId: string | null;
   shownAt: number;
   submittedAt: number;
   elapsedMs: number;
+  timing: AnswerTiming;
 }
 
 export interface RoundPrompt {
@@ -559,6 +662,17 @@ export interface ComparisonInputTiming {
   answerCount: number;
   elapsedMs: number;
   averageMs: number;
+  voiceTiming?: ComparisonVoiceTiming;
+}
+
+export interface ComparisonVoiceTiming {
+  recordingStartWaitMs: number;
+  recordedMs: number;
+  uploadMs: number;
+  transcriptionMs: number;
+  calibrationMs: number;
+  confirmationMs: number;
+  pausedMs: number;
 }
 
 export interface ComparisonResumeVersion {

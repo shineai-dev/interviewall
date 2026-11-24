@@ -575,11 +575,61 @@ describe("interview comparisons", () => {
   it("aggregates exact count, total, and average for text and voice timings", () => {
     expect(
       summarizeInputTimings([
-        { elapsedMs: 1_000, inputMode: "text" },
-        { elapsedMs: 3_000, inputMode: "text" },
-        { elapsedMs: 2_000, inputMode: "voice" },
-        { elapsedMs: 5_000, inputMode: "voice" },
-        { elapsedMs: 8_000, inputMode: "voice" }
+        {
+          elapsedMs: 1_000,
+          inputMode: "text",
+          timing: { mode: "text", pausedMs: 0, totalMs: 1_000 }
+        },
+        {
+          elapsedMs: 3_000,
+          inputMode: "text",
+          timing: { mode: "text", pausedMs: 500, totalMs: 3_000 }
+        },
+        {
+          elapsedMs: 2_000,
+          inputMode: "voice",
+          timing: {
+            calibrationMs: 100,
+            confirmationMs: 100,
+            mode: "voice",
+            pausedMs: 0,
+            recordedMs: 1_000,
+            recordingStartWaitMs: 500,
+            totalMs: 2_000,
+            transcriptionMs: 200,
+            uploadMs: 100
+          }
+        },
+        {
+          elapsedMs: 5_000,
+          inputMode: "voice",
+          timing: {
+            calibrationMs: 300,
+            confirmationMs: 200,
+            mode: "voice",
+            pausedMs: 400,
+            recordedMs: 2_000,
+            recordingStartWaitMs: 1_500,
+            totalMs: 5_000,
+            transcriptionMs: 600,
+            uploadMs: 200
+          }
+        },
+        {
+          elapsedMs: 8_000,
+          inputMode: "voice",
+          timing: {
+            calibrationMs: 500,
+            confirmationMs: 300,
+            mode: "voice",
+            pausedMs: 600,
+            recordedMs: 3_000,
+            recordingStartWaitMs: 2_500,
+            totalMs: 8_000,
+            transcriptionMs: 900,
+            uploadMs: 300
+          }
+        }
       ])
     ).toEqual([
       {
@@ -592,7 +642,16 @@ describe("interview comparisons", () => {
         answerCount: 3,
         averageMs: 5_000,
         elapsedMs: 15_000,
-        inputMode: "voice"
+        inputMode: "voice",
+        voiceTiming: {
+          calibrationMs: 900,
+          confirmationMs: 600,
+          pausedMs: 1_000,
+          recordedMs: 6_000,
+          recordingStartWaitMs: 4_500,
+          transcriptionMs: 1_700,
+          uploadMs: 600
+        }
       }
     ]);
   });

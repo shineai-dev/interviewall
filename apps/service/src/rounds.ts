@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type {
+  AnswerTiming,
   AnswerRequest,
   InterviewQuestionModelOutput,
   InterviewPlanModelOutput,
@@ -43,6 +44,7 @@ import {
   roundElapsedMs,
   type Clock
 } from "./timing.js";
+import type { VoiceDraftStore } from "./transcription.js";
 
 const GENERATION_LEASE_MS = 120_000;
 
@@ -105,10 +107,12 @@ interface AnswerRow {
   prompt_id: string;
   topic_id: string | null;
   text: string;
-  input_mode: "text";
+  input_mode: "text" | "voice";
+  voice_draft_id: string | null;
   shown_at: number;
   submitted_at: number;
   elapsed_ms: number;
+  timing_json: string | null;
 }
 
 interface TopicRow {
@@ -165,6 +169,7 @@ interface RouteChangeRow {
 export interface RoundStoreOptions {
   ownerId: string;
   modelGateway?: ModelGateway;
+  voiceDrafts?: VoiceDraftStore;
   now?: Clock;
   newId?: () => string;
 }
@@ -458,11 +463,111 @@ function topicStatus(
   return prompts.length > 0 ? "asked" : "planned";
 }
 
+function parseAnswerTiming(
+  raw: string | null,
+  elapsedMs: number,
+  inputMode: "text" | "voice"
+): AnswerTiming {
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<AnswerTiming>;
+      if (
+        parsed.mode === "text" &&
+        typeof parsed.totalMs === "number" &&
+        typeof parsed.pausedMs === "number"
+      ) {
+        return {
+          mode: "text",
+          totalMs: parsed.totalMs,
+          pausedMs: parsed.pausedMs
+        };
+      }
+      if (
+        parsed.mode === "voice" &&
+        typeof parsed.recordingStartWaitMs === "number" &&
+        typeof parsed.recordedMs === "number" &&
+        typeof parsed.uploadMs === "number" &&
+        typeof parsed.transcriptionMs === "number" &&
+        typeof parsed.calibrationMs === "number" &&
+        typeof parsed.confirmationMs === "number" &&
+        typeof parsed.pausedMs === "number" &&
+        typeof parsed.totalMs === "number"
+      ) {
+        return {
+          mode: "voice",
+          recordingStartWaitMs: parsed.recordingStartWaitMs,
+          recordedMs: parsed.recordedMs,
+          uploadMs: parsed.uploadMs,
+          transcriptionMs: parsed.transcriptionMs,
+          calibrationMs: parsed.calibrationMs,
+          confirmationMs: parsed.confirmationMs,
+          pausedMs: parsed.pausedMs,
+          totalMs: parsed.totalMs
+        };
+      }
+    } catch {
+      // Older or incomplete timing data falls back to the saved total.
+    }
+  }
+  return inputMode === "voice"
+    ? {
+        mode: "voice",
+        recordingStartWaitMs: 0,
+        recordedMs: 0,
+        uploadMs: 0,
+        transcriptionMs: 0,
+        calibrationMs: 0,
+        confirmationMs: 0,
+        pausedMs: 0,
+        totalMs: elapsedMs
+      }
+    : {
+        mode: "text",
+        totalMs: elapsedMs,
+        pausedMs: 0
+      };
+}
+
+function pausedBetween(
+  database: LocalDatabase["connection"],
+  promptId: string,
+  ownerId: string,
+  start: number,
+  end: number
+): number {
+  if (end <= start) {
+    return 0;
+  }
+  const pauses = database
+    .prepare(`
+      SELECT started_at, ended_at
+      FROM round_prompt_pauses
+      WHERE prompt_id = ? AND owner_id = ?
+        AND started_at < ?
+        AND (ended_at IS NULL OR ended_at > ?)
+    `)
+    .all(promptId, ownerId, end, start) as Array<{
+    started_at: number;
+    ended_at: number | null;
+  }>;
+  return pauses.reduce(
+    (total, pause) =>
+      total +
+      Math.max(
+        0,
+        Math.min(end, pause.ended_at ?? end) -
+          Math.max(start, pause.started_at)
+      ),
+    0
+  );
+}
+
 export class RoundStore {
   private readonly now: Clock;
   private readonly newId: () => string;
   private readonly activeGenerations = new Map<string, Promise<void>>();
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly voiceDrafts: VoiceDraftStore | undefined;
   private readonly instanceId: string;
   private closed = false;
   private closePromise: Promise<void> | undefined;
@@ -475,6 +580,7 @@ export class RoundStore {
   ) {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
+    this.voiceDrafts = options.voiceDrafts;
     this.instanceId = `service_${this.newId()}`;
     const now = readClock(this.now);
     this.database.transaction((database) => {
@@ -530,6 +636,15 @@ export class RoundStore {
       ...detail,
       roundKind: detail.roundKind === "retest" ? "retest" : "formal",
       parentRoundId: detail.parentRoundId ?? null,
+      answers: (detail.answers ?? []).map((answer) => ({
+        ...answer,
+        inputMode:
+          answer.inputMode === "voice" ? ("voice" as const) : ("text" as const),
+        voiceDraftId: answer.voiceDraftId ?? null,
+        timing:
+          answer.timing ??
+          parseAnswerTiming(null, answer.elapsedMs, answer.inputMode)
+      })),
       routeHistory: Array.isArray(detail.routeHistory)
         ? detail.routeHistory
         : []
@@ -700,9 +815,11 @@ export class RoundStore {
           topic_id,
           text,
           input_mode,
+          voice_draft_id,
           shown_at,
           submitted_at,
-          elapsed_ms
+          elapsed_ms,
+          timing_json
         FROM round_answers
         WHERE round_id = ? AND owner_id = ?
         ORDER BY submitted_at ASC, id ASC
@@ -755,9 +872,15 @@ export class RoundStore {
       topicId: answer.topic_id,
       text: answer.text,
       inputMode: answer.input_mode,
+      voiceDraftId: answer.voice_draft_id,
       shownAt: answer.shown_at,
       submittedAt: answer.submitted_at,
-      elapsedMs: answer.elapsed_ms
+      elapsedMs: answer.elapsed_ms,
+      timing: parseAnswerTiming(
+        answer.timing_json,
+        answer.elapsed_ms,
+        answer.input_mode
+      )
     }));
     const answerByPrompt = new Map(
       answers.map((answer) => [answer.promptId, answer])
@@ -1611,19 +1734,24 @@ export class RoundStore {
     if (
       typeof input.input !== "object" ||
       input.input === null ||
-      input.input.mode !== "text"
+      (input.input.mode !== "text" && input.input.mode !== "voice")
     ) {
       throw new RoundServiceError(
         400,
         "INVALID_ROUND_INPUT",
-        "Only text input is available in this milestone"
+        "input.mode must be text or voice"
       );
+    }
+    if (input.input.mode === "voice") {
+      assertNonEmpty(input.voiceDraftId, "voiceDraftId");
     }
     const normalized = {
       roundId,
       promptId,
       text: input.text,
-      input: { mode: "text" as const }
+      input: { mode: input.input.mode },
+      voiceDraftId:
+        input.input.mode === "voice" ? input.voiceDraftId : null
     };
     const hash = hashRequest(normalized);
 
@@ -1637,7 +1765,8 @@ export class RoundStore {
         this.assertReceiptMatches(receipt, hash);
         return {
           detail: this.parseReceiptDetail(receipt),
-          replay: true
+          replay: true,
+          audioFileNames: []
         };
       }
 
@@ -1741,6 +1870,52 @@ export class RoundStore {
           "Prompt timing could not be established"
         );
       }
+      let timing: AnswerTiming;
+      let voiceDraftId: string | null = null;
+      let audioFileNames: string[] = [];
+      if (input.input.mode === "voice") {
+        if (!this.voiceDrafts) {
+          throw new RoundServiceError(
+            409,
+            "ROUND_STATE_CONFLICT",
+            "Voice input is not configured"
+          );
+        }
+        const prepared = this.voiceDrafts.prepareVoiceAnswer(database, {
+          draftId: input.voiceDraftId!,
+          roundId,
+          promptId,
+          text: input.text,
+          now
+        });
+        timing = prepared.timing;
+        voiceDraftId = input.voiceDraftId!;
+        audioFileNames = prepared.audioFileNames;
+      } else {
+        const pausedMs =
+          prompt.shown_at === null
+            ? 0
+            : pausedBetween(
+                database,
+                promptId,
+                this.ownerId,
+                shownAt,
+                now
+              );
+        timing = {
+          mode: "text",
+          totalMs: elapsed,
+          pausedMs
+        };
+        if (this.voiceDrafts) {
+          audioFileNames = this.voiceDrafts.discardPromptDrafts(
+            database,
+            roundId,
+            promptId,
+            now
+          );
+        }
+      }
 
       database
         .prepare(`
@@ -1752,12 +1927,14 @@ export class RoundStore {
             topic_id,
             text,
             input_mode,
+            voice_draft_id,
             shown_at,
             submitted_at,
             elapsed_ms,
+            timing_json,
             created_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, 'text', ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           `answer_${this.newId()}`,
@@ -1766,9 +1943,12 @@ export class RoundStore {
           promptId,
           prompt.topic_id,
           input.text,
+          input.input.mode,
+          voiceDraftId,
           shownAt,
           now,
           elapsed,
+          JSON.stringify(timing),
           now
         );
 
@@ -1846,11 +2026,14 @@ export class RoundStore {
         detail,
         now
       );
-      return { detail, replay: false };
+      return { detail, replay: false, audioFileNames };
     });
 
     if (initial.replay) {
       return initial.detail;
+    }
+    if (this.voiceDrafts && initial.audioFileNames.length > 0) {
+      await this.voiceDrafts.finalizeAudioDeletion(initial.audioFileNames);
     }
     await this.driveRound(roundId);
     return this.readRound(roundId);
@@ -2136,6 +2319,36 @@ export class RoundStore {
             roundId,
             this.ownerId
           );
+        if (round.current_prompt_id) {
+          database
+            .prepare(`
+              INSERT INTO round_prompt_pauses (
+                id,
+                owner_id,
+                round_id,
+                prompt_id,
+                started_at,
+                ended_at,
+                created_at
+              )
+              SELECT ?, ?, ?, ?, ?, NULL, ?
+              WHERE NOT EXISTS (
+                SELECT 1
+                FROM round_prompt_pauses
+                WHERE prompt_id = ? AND owner_id = ? AND ended_at IS NULL
+              )
+            `)
+            .run(
+              `pause_${this.newId()}`,
+              this.ownerId,
+              roundId,
+              round.current_prompt_id,
+              now,
+              now,
+              round.current_prompt_id,
+              this.ownerId
+            );
+        }
       }
 
       const detail = this.readDetail(database, roundId);
@@ -2218,6 +2431,15 @@ export class RoundStore {
           roundId,
           this.ownerId
         );
+      if (round.current_prompt_id) {
+        database
+          .prepare(`
+            UPDATE round_prompt_pauses
+            SET ended_at = ?
+            WHERE prompt_id = ? AND owner_id = ? AND ended_at IS NULL
+          `)
+          .run(now, round.current_prompt_id, this.ownerId);
+      }
 
       const detail = this.readDetail(database, roundId);
       this.writeReceipt(
@@ -2288,6 +2510,15 @@ export class RoundStore {
               AND status IN ('pending', 'in_flight', 'failed')
           `)
           .run(now, roundId, this.ownerId);
+        if (round.current_prompt_id) {
+          database
+            .prepare(`
+              UPDATE round_prompt_pauses
+              SET ended_at = ?
+              WHERE prompt_id = ? AND owner_id = ? AND ended_at IS NULL
+            `)
+            .run(now, round.current_prompt_id, this.ownerId);
+        }
         database
           .prepare(`
             UPDATE interview_rounds
@@ -3118,7 +3349,8 @@ export function createRoundStore(
     options.modelGateway ?? new UnconfiguredModelGateway(),
     {
       now: options.now,
-      newId: options.newId
+      newId: options.newId,
+      voiceDrafts: options.voiceDrafts
     }
   );
 }

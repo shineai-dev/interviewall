@@ -462,6 +462,11 @@ select {
   background: #eff1ee;
 }
 
+.badge--warning {
+  color: #725520;
+  background: var(--amber-soft);
+}
+
 .resume-subtitle {
   margin: 0.4rem 0 0;
   color: var(--muted);
@@ -856,6 +861,31 @@ select {
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 0.95rem;
+}
+
+.voice-settings-panel {
+  display: grid;
+  gap: 1rem;
+  margin-top: 1rem;
+  padding: 1.2rem;
+  border: 1px solid var(--line);
+  border-radius: 0.95rem;
+  background: #fff;
+}
+
+.voice-settings-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(12rem, 1fr));
+  gap: 1rem;
+}
+
+.voice-settings-form .form-actions {
+  grid-column: 1 / -1;
+  align-items: center;
+}
+
+.voice-settings-form .setup-note {
+  margin: 0;
 }
 
 .connection-list {
@@ -1281,11 +1311,91 @@ select {
 }
 
 .answer-actions,
+.answer-secondary-actions,
+.voice-actions,
 .retry-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.7rem;
+}
+
+.answer-mode-switch {
+  display: inline-flex;
+  width: fit-content;
+  padding: 0.2rem;
+  border: 1px solid #cad6cd;
+  border-radius: 0.65rem;
+  background: #f4f7f4;
+}
+
+.answer-mode {
+  min-height: 2.2rem;
+  padding: 0.45rem 0.85rem;
+  border: 0;
+  border-radius: 0.48rem;
+  color: #526359;
+  background: transparent;
+  font-weight: 700;
+}
+
+.answer-mode--active {
+  color: #173b2a;
+  background: #fff;
+  box-shadow: 0 1px 5px rgba(31, 61, 44, 0.12);
+}
+
+.answer-mode:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.voice-recorder {
+  display: grid;
+  gap: 0.9rem;
+  padding: 1rem;
+  border: 1px solid #cbd8cf;
+  border-radius: 0.75rem;
+  background:
+    linear-gradient(150deg, rgba(241, 247, 242, 0.8), rgba(255, 255, 255, 0.96));
+}
+
+.voice-recorder-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.voice-recorder-heading h4 {
+  margin: 0.2rem 0 0;
+  color: #21372a;
+  font-size: 1.05rem;
+}
+
+.recording-duration {
+  color: #345a44;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 1.05rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.voice-transcript textarea {
+  min-height: 9rem;
+}
+
+.voice-draft-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.voice-secondary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  padding-top: 0.25rem;
 }
 
 .retry-panel {
@@ -2617,6 +2727,13 @@ select {
 .comparison-input-timings time {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.comparison-voice-phases {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.5;
 }
 
 .comparison-table td small {

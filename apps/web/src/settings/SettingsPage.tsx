@@ -3,13 +3,17 @@ import { type FormEvent, useEffect, useState } from "react";
 import type {
   ProviderConnection,
   ProviderKind,
-  ProviderSettings
+  ProviderSettings,
+  SaveVoiceSettingsRequest,
+  VoiceSettings
 } from "../../../../packages/contracts/src/index.js";
 import {
   checkConnection,
   deleteConnection,
   readSettings,
+  readVoiceSettings,
   saveConnection,
+  saveVoiceSettings,
   setDefaultRoute
 } from "./api.js";
 
@@ -55,6 +59,14 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
   const [checking, setChecking] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
+  const [voiceSettings, setVoiceSettings] = useState<VoiceSettings | null>(
+    null
+  );
+  const [voiceDraft, setVoiceDraft] =
+    useState<SaveVoiceSettingsRequest | null>(null);
+  const [voiceSaving, setVoiceSaving] = useState(false);
+  const [voiceMessage, setVoiceMessage] = useState("");
+  const [voiceError, setVoiceError] = useState("");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -71,6 +83,25 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
               error instanceof Error ? error.message : "无法读取连接设置。",
             status: "error"
           });
+        }
+      });
+    void readVoiceSettings()
+      .then((settings) => {
+        if (!controller.signal.aborted) {
+          setVoiceSettings(settings);
+          setVoiceDraft({
+            backend: settings.backend,
+            endpoint: settings.endpoint,
+            language: settings.language,
+            timeoutMs: settings.timeoutMs
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setVoiceError(
+            error instanceof Error ? error.message : "无法读取语音转写设置。"
+          );
         }
       });
     return () => controller.abort();
@@ -170,6 +201,41 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
     }
   }
 
+  async function handleVoiceSave(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    if (!voiceDraft) {
+      return;
+    }
+    setVoiceSaving(true);
+    setVoiceMessage("");
+    setVoiceError("");
+    try {
+      const saved = await saveVoiceSettings({
+        backend: voiceDraft.backend,
+        endpoint:
+          voiceDraft.backend === "whisper_http"
+            ? voiceDraft.endpoint
+            : null,
+        language: voiceDraft.language,
+        timeoutMs: voiceDraft.timeoutMs
+      });
+      setVoiceSettings(saved);
+      setVoiceDraft({
+        backend: saved.backend,
+        endpoint: saved.endpoint,
+        language: saved.language,
+        timeoutMs: saved.timeoutMs
+      });
+      setVoiceMessage("语音转写设置已保存。");
+    } catch (error) {
+      setVoiceError(
+        error instanceof Error ? error.message : "无法保存语音转写设置。"
+      );
+    } finally {
+      setVoiceSaving(false);
+    }
+  }
+
   function edit(connection: ProviderConnection): void {
     setDraft({
       apiKey: "",
@@ -226,193 +292,337 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
       ) : null}
 
       {state.status === "ready" ? (
-        <div className="settings-grid">
-          <aside className="connection-list" aria-label="已保存的连接">
-            <div className="panel-heading panel-heading--compact">
-              <div>
-                <p className="section-kicker">本地工作区</p>
-                <h3>连接</h3>
+        <>
+          <div className="settings-grid">
+            <aside className="connection-list" aria-label="已保存的连接">
+              <div className="panel-heading panel-heading--compact">
+                <div>
+                  <p className="section-kicker">本地工作区</p>
+                  <h3>连接</h3>
+                </div>
+                <span className="base-label">{connections.length} 个</span>
               </div>
-              <span className="base-label">{connections.length} 个</span>
-            </div>
-            {connections.length === 0 ? (
-              <p className="empty-note">
-                添加接口或本机 Agent 后即可开始模拟。
-              </p>
-            ) : (
-              <ul className="connection-list-items">
-                {connections.map((connection) => {
-                  const selected =
-                    defaultRoute?.connectionId === connection.id &&
-                    defaultRoute.model === connection.defaultModel;
-                  return (
-                    <li
-                      className={
-                        selected
-                          ? "connection-card connection-card--default"
-                          : "connection-card"
-                      }
-                      key={connection.id}
-                    >
-                      <div className="connection-card-heading">
-                        <div>
-                          <strong>{connection.name}</strong>
-                          <p>{KIND_LABELS[connection.kind]}</p>
-                        </div>
-                        {selected ? <span className="badge">面试默认</span> : null}
-                      </div>
-                      <p className="connection-model">
-                        {connection.defaultModel}
-                      </p>
-                      <div className="connection-actions">
-                        <button
-                          className="text-button"
-                          type="button"
-                          onClick={() => edit(connection)}
-                        >
-                          编辑
-                        </button>
-                        <button
-                          className="text-button"
-                          type="button"
-                          onClick={() => void handleCheck(connection)}
-                          disabled={checking !== null}
-                        >
-                          {checking === connection.id ? "检测中…" : "检测"}
-                        </button>
-                        <button
-                          className="text-button"
-                          type="button"
-                          onClick={() =>
-                            void handleDefault(
-                              connection.id,
-                              connection.defaultModel
-                            )
-                          }
-                          disabled={selected}
-                        >
-                          设为默认
-                        </button>
-                        <button
-                          className="text-button text-button--danger"
-                          type="button"
-                          onClick={() => void handleDelete(connection)}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </aside>
-
-          <form className="connection-form" onSubmit={(event) => void handleSave(event)}>
-            <div className="panel-heading panel-heading--compact">
-              <div>
-                <p className="section-kicker">
-                  {editingExisting ? "编辑连接" : "添加连接"}
+              {connections.length === 0 ? (
+                <p className="empty-note">
+                  添加接口或本机 Agent 后即可开始模拟。
                 </p>
-                <h3>{draft.name || "新连接"}</h3>
+              ) : (
+                <ul className="connection-list-items">
+                  {connections.map((connection) => {
+                    const selected =
+                      defaultRoute?.connectionId === connection.id &&
+                      defaultRoute.model === connection.defaultModel;
+                    return (
+                      <li
+                        className={
+                          selected
+                            ? "connection-card connection-card--default"
+                            : "connection-card"
+                        }
+                        key={connection.id}
+                      >
+                        <div className="connection-card-heading">
+                          <div>
+                            <strong>{connection.name}</strong>
+                            <p>{KIND_LABELS[connection.kind]}</p>
+                          </div>
+                          {selected ? (
+                            <span className="badge">面试默认</span>
+                          ) : null}
+                        </div>
+                        <p className="connection-model">
+                          {connection.defaultModel}
+                        </p>
+                        <div className="connection-actions">
+                          <button
+                            className="text-button"
+                            type="button"
+                            onClick={() => edit(connection)}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            className="text-button"
+                            type="button"
+                            onClick={() => void handleCheck(connection)}
+                            disabled={checking !== null}
+                          >
+                            {checking === connection.id ? "检测中…" : "检测"}
+                          </button>
+                          <button
+                            className="text-button"
+                            type="button"
+                            onClick={() =>
+                              void handleDefault(
+                                connection.id,
+                                connection.defaultModel
+                              )
+                            }
+                            disabled={selected}
+                          >
+                            设为默认
+                          </button>
+                          <button
+                            className="text-button text-button--danger"
+                            type="button"
+                            onClick={() => void handleDelete(connection)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </aside>
+
+            <form
+              className="connection-form"
+              onSubmit={(event) => void handleSave(event)}
+            >
+              <div className="panel-heading panel-heading--compact">
+                <div>
+                  <p className="section-kicker">
+                    {editingExisting ? "编辑连接" : "添加连接"}
+                  </p>
+                  <h3>{draft.name || "新连接"}</h3>
+                </div>
               </div>
+              <label className="field">
+                <span>连接类型</span>
+                <select
+                  value={draft.kind}
+                  disabled={editingExisting}
+                  onChange={(event) =>
+                    update("kind", event.target.value as ProviderKind)
+                  }
+                >
+                  {Object.entries(KIND_LABELS).map(([kind, label]) => (
+                    <option value={kind} key={kind}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>连接名称</span>
+                <input
+                  value={draft.name}
+                  onChange={(event) => update("name", event.target.value)}
+                  placeholder="例如：本机 Codex"
+                  required
+                />
+              </label>
+              <label className="field">
+                <span>连接标识</span>
+                <input
+                  value={draft.id}
+                  onChange={(event) => update("id", event.target.value)}
+                  pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+                  required
+                  readOnly={editingExisting}
+                />
+              </label>
+              {editingExisting ? (
+                <p className="setup-note">
+                  连接目标已固定。需要更换连接类型或接口地址时，请新建连接。
+                </p>
+              ) : null}
+              {draft.kind === "api" ? (
+                <>
+                  <label className="field">
+                    <span>接口地址</span>
+                    <input
+                      type="url"
+                      value={draft.endpoint}
+                      onChange={(event) =>
+                        update("endpoint", event.target.value)
+                      }
+                      placeholder="https://provider.example/v1"
+                      readOnly={editingExisting}
+                      required
+                    />
+                  </label>
+                  <label className="field">
+                    <span>API 密钥</span>
+                    <input
+                      type="password"
+                      value={draft.apiKey}
+                      onChange={(event) =>
+                        update("apiKey", event.target.value)
+                      }
+                      placeholder={
+                        editingExisting
+                          ? "已保存，留空保持不变"
+                          : "仅保存到本机受保护凭据"
+                      }
+                      autoComplete="new-password"
+                    />
+                  </label>
+                </>
+              ) : null}
+              <label className="field">
+                <span>模型</span>
+                <input
+                  value={draft.defaultModel}
+                  onChange={(event) =>
+                    update("defaultModel", event.target.value)
+                  }
+                  placeholder="保存后可检测并发现模型"
+                  required
+                />
+              </label>
+              <div className="form-actions">
+                <button
+                  className="button button--primary"
+                  type="submit"
+                  disabled={saving}
+                >
+                  {saving ? "正在保存…" : "保存连接"}
+                </button>
+                <button
+                  className="button button--quiet"
+                  type="button"
+                  onClick={onOpenInterviews}
+                >
+                  查看面试
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <section
+            className="voice-settings-panel"
+            aria-labelledby="voice-settings-title"
+          >
+            <div className="panel-heading panel-heading--compact">
+              <div>
+                <p className="section-kicker">独立连接</p>
+                <h3 id="voice-settings-title">语音转写</h3>
+              </div>
+              {voiceSettings ? (
+                <span
+                  className={
+                    voiceSettings.available
+                      ? "badge"
+                      : "badge badge--warning"
+                  }
+                >
+                  {voiceSettings.available ? "可用" : "待配置"}
+                </span>
+              ) : null}
             </div>
-            <label className="field">
-              <span>连接类型</span>
-              <select
-                value={draft.kind}
-                disabled={editingExisting}
-                onChange={(event) =>
-                  update("kind", event.target.value as ProviderKind)
-                }
-              >
-                {Object.entries(KIND_LABELS).map(([kind, label]) => (
-                  <option value={kind} key={kind}>{label}</option>
-                ))}
-              </select>
-            </label>
-            <label className="field">
-              <span>连接名称</span>
-              <input
-                value={draft.name}
-                onChange={(event) => update("name", event.target.value)}
-                placeholder="例如：本机 Codex"
-                required
-              />
-            </label>
-            <label className="field">
-              <span>连接标识</span>
-              <input
-                value={draft.id}
-                onChange={(event) => update("id", event.target.value)}
-                pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
-                required
-                readOnly={editingExisting}
-              />
-            </label>
-            {editingExisting ? (
-              <p className="setup-note">
-                连接目标已固定。需要更换连接类型或接口地址时，请新建连接。
+            {voiceMessage ? (
+              <p className="notice notice--success" role="status">
+                {voiceMessage}
               </p>
             ) : null}
-            {draft.kind === "api" ? (
-              <>
+            {voiceError ? (
+              <p className="notice notice--error" role="alert">
+                {voiceError}
+              </p>
+            ) : null}
+            {voiceDraft ? (
+              <form
+                className="voice-settings-form"
+                onSubmit={(event) => void handleVoiceSave(event)}
+              >
                 <label className="field">
-                  <span>接口地址</span>
+                  <span>转写后端</span>
+                  <select
+                    value={voiceDraft.backend}
+                    onChange={(event) =>
+                      setVoiceDraft((current) =>
+                        current
+                          ? {
+                              ...current,
+                              backend: event.target.value as
+                                | "whisper_http"
+                                | "system_speech"
+                            }
+                          : current
+                      )
+                    }
+                  >
+                    <option value="whisper_http">
+                      本机 whisper.cpp HTTP
+                    </option>
+                    <option value="system_speech">
+                      Windows System.Speech
+                    </option>
+                  </select>
+                </label>
+                {voiceDraft.backend === "whisper_http" ? (
+                  <label className="field">
+                    <span>回环推理地址</span>
+                    <input
+                      type="url"
+                      value={voiceDraft.endpoint ?? ""}
+                      onChange={(event) =>
+                        setVoiceDraft((current) =>
+                          current
+                            ? { ...current, endpoint: event.target.value }
+                            : current
+                        )
+                      }
+                      placeholder="http://127.0.0.1:8080/inference"
+                      required
+                    />
+                  </label>
+                ) : null}
+                <label className="field">
+                  <span>语言</span>
                   <input
-                    type="url"
-                    value={draft.endpoint}
-                    onChange={(event) => update("endpoint", event.target.value)}
-                    placeholder="https://provider.example/v1"
-                    readOnly={editingExisting}
+                    value={voiceDraft.language}
+                    onChange={(event) =>
+                      setVoiceDraft((current) =>
+                        current
+                          ? { ...current, language: event.target.value }
+                          : current
+                      )
+                    }
+                    placeholder="zh-CN"
                     required
                   />
                 </label>
                 <label className="field">
-                  <span>API 密钥</span>
+                  <span>超时毫秒</span>
                   <input
-                    type="password"
-                    value={draft.apiKey}
-                    onChange={(event) => update("apiKey", event.target.value)}
-                    placeholder={
-                      editingExisting
-                        ? "已保存，留空保持不变"
-                        : "仅保存到本机受保护凭据"
+                    type="number"
+                    min={50}
+                    max={120000}
+                    value={voiceDraft.timeoutMs}
+                    onChange={(event) =>
+                      setVoiceDraft((current) =>
+                        current
+                          ? {
+                              ...current,
+                              timeoutMs: Number(event.target.value)
+                            }
+                          : current
+                      )
                     }
-                    autoComplete="new-password"
+                    required
                   />
                 </label>
-              </>
+                <div className="form-actions">
+                  <button
+                    className="button button--primary"
+                    type="submit"
+                    disabled={voiceSaving}
+                  >
+                    {voiceSaving ? "正在保存…" : "保存转写设置"}
+                  </button>
+                  <p className="setup-note">
+                    {voiceSettings?.message ??
+                      "转写只调用本机回环服务或 Windows 语言包。"}
+                  </p>
+                </div>
+              </form>
             ) : null}
-            <label className="field">
-              <span>模型</span>
-              <input
-                value={draft.defaultModel}
-                onChange={(event) =>
-                  update("defaultModel", event.target.value)
-                }
-                placeholder="保存后可检测并发现模型"
-                required
-              />
-            </label>
-            <div className="form-actions">
-              <button
-                className="button button--primary"
-                type="submit"
-                disabled={saving}
-              >
-                {saving ? "正在保存…" : "保存连接"}
-              </button>
-              <button
-                className="button button--quiet"
-                type="button"
-                onClick={onOpenInterviews}
-              >
-                查看面试
-              </button>
-            </div>
-          </form>
-        </div>
+          </section>
+        </>
       ) : null}
     </section>
   );

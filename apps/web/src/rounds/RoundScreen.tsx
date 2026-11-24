@@ -16,6 +16,7 @@ import {
   skipPrompt,
   switchRoundRoute
 } from "../interviews/api.js";
+import { Recorder } from "./Recorder.js";
 
 interface RoundScreenProps {
   roundId: string;
@@ -48,6 +49,7 @@ export function RoundScreen({
   const [actionError, setActionError] = useState("");
   const [busyAction, setBusyAction] = useState("");
   const [answer, setAnswer] = useState("");
+  const [answerMode, setAnswerMode] = useState<"text" | "voice">("text");
   const [settings, setSettings] = useState<ProviderSettings | null>(null);
   const [switchRoute, setSwitchRoute] = useState<Route | null>(null);
   const [clock, setClock] = useState(Date.now());
@@ -129,6 +131,11 @@ export function RoundScreen({
         );
       });
   }, [round?.currentPrompt?.id, round?.currentPrompt?.shownAt]);
+
+  useEffect(() => {
+    setAnswer("");
+    setAnswerMode("text");
+  }, [round?.currentPrompt?.id]);
 
   useEffect(() => {
     if (
@@ -430,27 +437,76 @@ export function RoundScreen({
           </article>
 
           <div className="answer-panel">
-            <label className="field">
-              <span>回答</span>
-              <textarea
-                value={answer}
-                onChange={(event) => setAnswer(event.target.value)}
-                placeholder="按真实经历作答，提交后原文会保留。"
-                disabled={!canAnswer}
-                rows={8}
-              />
-            </label>
-            <div className="answer-actions">
+            <div
+              className="answer-mode-switch"
+              role="group"
+              aria-label="输入方式"
+            >
               <button
-                className="button button--primary"
+                className={
+                  answerMode === "text"
+                    ? "answer-mode answer-mode--active"
+                    : "answer-mode"
+                }
                 type="button"
-                onClick={() => void submitAnswer()}
-                disabled={!canAnswer || !answer.trim() || busyAction !== ""}
+                aria-pressed={answerMode === "text"}
+                onClick={() => setAnswerMode("text")}
               >
-                {busyAction.startsWith("answer:")
-                  ? "正在提交…"
-                  : "提交回答"}
+                文字回答
               </button>
+              <button
+                className={
+                  answerMode === "voice"
+                    ? "answer-mode answer-mode--active"
+                    : "answer-mode"
+                }
+                type="button"
+                aria-pressed={answerMode === "voice"}
+                onClick={() => setAnswerMode("voice")}
+                disabled={!canAnswer}
+              >
+                语音回答
+              </button>
+            </div>
+            {answerMode === "text" ? (
+              <>
+                <label className="field">
+                  <span>回答</span>
+                  <textarea
+                    value={answer}
+                    onChange={(event) => setAnswer(event.target.value)}
+                    placeholder="按真实经历作答，提交后原文会保留。"
+                    disabled={!canAnswer}
+                    rows={8}
+                  />
+                </label>
+                <div className="answer-actions">
+                  <button
+                    className="button button--primary"
+                    type="button"
+                    onClick={() => void submitAnswer()}
+                    disabled={!canAnswer || !answer.trim() || busyAction !== ""}
+                  >
+                    {busyAction.startsWith("answer:")
+                      ? "正在提交…"
+                      : "提交回答"}
+                  </button>
+                </div>
+              </>
+            ) : currentPrompt ? (
+              <Recorder
+                key={currentPrompt.id}
+                roundId={round.id}
+                promptId={currentPrompt.id}
+                disabled={!canAnswer || busyAction !== ""}
+                onAnswered={(detail) => {
+                  applyRound(detail);
+                }}
+                onSwitchToText={() => setAnswerMode("text")}
+                onOpenSettings={onOpenSettings}
+              />
+            ) : null}
+            <div className="answer-secondary-actions">
               {currentPrompt && !isIntro ? (
                 <button
                   className="button button--quiet"

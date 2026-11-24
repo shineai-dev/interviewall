@@ -26,9 +26,12 @@ import {
   type StartRoundRequest,
   type SaveResumeVersionInput,
   type SaveProviderConnectionRequest,
+  type SaveTranscriptRequest,
+  type SaveVoiceSettingsRequest,
   type SetDefaultRouteRequest,
   type SwitchRoundRouteRequest,
-  type UpdateOptimizationDraftRequest
+  type UpdateOptimizationDraftRequest,
+  type VoiceDraftListResponse
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
 import {
@@ -56,6 +59,11 @@ import {
   ProviderSettingsError,
   type ProviderSettingsService
 } from "./providers.js";
+import {
+  TranscriptionServiceError,
+  type VoiceDraftStore,
+  type VoiceSettingsStore
+} from "./transcription.js";
 
 export const MAX_REQUEST_BYTES = 64 * 1024;
 
@@ -96,6 +104,8 @@ export interface ApiHandlerContext {
   rounds: RoundStore;
   reports: ReportStore;
   optimization: OptimizationStore;
+  voiceDrafts: VoiceDraftStore;
+  voiceSettings: VoiceSettingsStore;
   providerSettings: ProviderSettingsService;
   providerGateway: ProviderGateway;
 }
@@ -177,14 +187,17 @@ export function assertLocalRequest(
   }
 }
 
-export async function readRequestBody(request: IncomingMessage): Promise<Buffer> {
+export async function readRequestBody(
+  request: IncomingMessage,
+  maxBytes = MAX_REQUEST_BYTES
+): Promise<Buffer> {
   const declaredLength = Number(request.headers["content-length"]);
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES) {
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     request.pause();
     throw new ApiRequestError(
       413,
       "REQUEST_TOO_LARGE",
-      `Request body must not exceed ${MAX_REQUEST_BYTES} bytes`
+      `Request body must not exceed ${maxBytes} bytes`
     );
   }
 
@@ -203,7 +216,7 @@ export async function readRequestBody(request: IncomingMessage): Promise<Buffer>
         new ApiRequestError(
           413,
           "REQUEST_TOO_LARGE",
-          `Request body must not exceed ${MAX_REQUEST_BYTES} bytes`
+          `Request body must not exceed ${maxBytes} bytes`
         )
       );
     };
@@ -214,7 +227,7 @@ export async function readRequestBody(request: IncomingMessage): Promise<Buffer>
       }
 
       totalBytes += chunk.length;
-      if (totalBytes > MAX_REQUEST_BYTES) {
+      if (totalBytes > maxBytes) {
         chunks.length = 0;
         rejectTooLarge();
         return;
@@ -306,6 +319,14 @@ function decodePathSegment(segment: string): string {
   }
 }
 
+function headerValue(
+  request: IncomingMessage,
+  name: string
+): string | undefined {
+  const value = request.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
 function withServiceErrors<T>(operation: () => T): T {
   try {
     return operation();
@@ -343,6 +364,14 @@ function withServiceErrors<T>(operation: () => T): T {
       );
     }
     if (error instanceof OptimizationServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    if (error instanceof TranscriptionServiceError) {
       throw new ApiRequestError(
         error.status,
         error.code,
@@ -400,6 +429,14 @@ async function withServiceErrorsAsync<T>(
       );
     }
     if (error instanceof OptimizationServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message,
+        error.details
+      );
+    }
+    if (error instanceof TranscriptionServiceError) {
       throw new ApiRequestError(
         error.status,
         error.code,
@@ -469,6 +506,29 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
       ) as unknown as SetDefaultRouteRequest;
       const settings = await withServiceErrorsAsync(() =>
         context.providerSettings.setDefaultRoute(requestBody.route)
+      );
+      sendJson(response, 200, settings);
+      return true;
+    }
+
+    if (requestUrl.pathname === "/api/settings/voice") {
+      const method = (request.method ?? "GET").toUpperCase();
+      if (method === "GET") {
+        sendJson(response, 200, context.voiceSettings.read());
+        return true;
+      }
+      if (method !== "PUT") {
+        throw new ApiRequestError(
+          405,
+          "METHOD_NOT_ALLOWED",
+          "Only GET and PUT are supported for this endpoint"
+        );
+      }
+      const requestBody = readJsonObject(
+        body
+      ) as unknown as SaveVoiceSettingsRequest;
+      const settings = withServiceErrors(() =>
+        context.voiceSettings.save(requestBody)
       );
       sendJson(response, 200, settings);
       return true;
@@ -778,6 +838,106 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
         context.interviews.readInterview(interviewId)
       );
       sendJson(response, 200, interview);
+      return true;
+    }
+
+    const recordingMatch = requestUrl.pathname.match(
+      /^\/api\/rounds\/([^/]+)\/prompts\/([^/]+)\/recordings$/
+    );
+    if (recordingMatch) {
+      const roundId = decodePathSegment(recordingMatch[1]!);
+      const promptId = decodePathSegment(recordingMatch[2]!);
+      const method = (request.method ?? "GET").toUpperCase();
+      if (method === "GET") {
+        const payload: VoiceDraftListResponse = {
+          drafts: await withServiceErrorsAsync(() =>
+            context.voiceDrafts.listForPrompt(roundId, promptId)
+          )
+        };
+        sendJson(response, 200, payload);
+        return true;
+      }
+      if (method !== "POST") {
+        throw new ApiRequestError(
+          405,
+          "METHOD_NOT_ALLOWED",
+          "Only GET and POST are supported for this endpoint"
+        );
+      }
+      const result = await withServiceErrorsAsync(() =>
+        context.voiceDrafts.uploadRecording({
+          bytes: body,
+          contentType: headerValue(request, "content-type") ?? "",
+          promptId,
+          recordingDurationMs: Number(
+            headerValue(
+              request,
+              "x-interviewall-recording-duration-ms"
+            )
+          ),
+          recordingStartedAt: Number(
+            headerValue(request, "x-interviewall-recording-started-at")
+          ),
+          recordingStoppedAt: Number(
+            headerValue(request, "x-interviewall-recording-stopped-at")
+          ),
+          requestId:
+            headerValue(request, "x-interviewall-request-id") ?? "",
+          roundId,
+          uploadStartedAt: Number(
+            headerValue(request, "x-interviewall-upload-started-at")
+          )
+        })
+      );
+      sendJson(response, result.replayed ? 200 : 201, result.draft);
+      return true;
+    }
+
+    const voiceDraftMatch = requestUrl.pathname.match(
+      /^\/api\/voice-drafts\/([^/]+)(?:\/(transcribe|transcript|discard))?$/
+    );
+    if (voiceDraftMatch) {
+      const draftId = decodePathSegment(voiceDraftMatch[1]!);
+      const action = voiceDraftMatch[2];
+      const method = (request.method ?? "GET").toUpperCase();
+      if (!action) {
+        assertMethod(request, "GET");
+        const draft = await withServiceErrorsAsync(() =>
+          context.voiceDrafts.readDraft(draftId)
+        );
+        sendJson(response, 200, draft);
+        return true;
+      }
+      if (action === "transcribe") {
+        assertMethod(request, "POST");
+        const draft = await withServiceErrorsAsync(() =>
+          context.voiceDrafts.transcribe(draftId)
+        );
+        sendJson(response, 200, draft);
+        return true;
+      }
+      if (action === "transcript") {
+        if (method !== "PUT") {
+          throw new ApiRequestError(
+            405,
+            "METHOD_NOT_ALLOWED",
+            "Only PUT is supported for this endpoint"
+          );
+        }
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as SaveTranscriptRequest;
+        const draft = await withServiceErrorsAsync(() =>
+          context.voiceDrafts.saveTranscript(draftId, requestBody)
+        );
+        sendJson(response, 200, draft);
+        return true;
+      }
+      assertMethod(request, "POST");
+      const draft = await withServiceErrorsAsync(() =>
+        context.voiceDrafts.discard(draftId)
+      );
+      sendJson(response, 200, draft);
       return true;
     }
 

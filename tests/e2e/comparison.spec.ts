@@ -471,7 +471,16 @@ test("distinguishes a ready empty plan and an unfinished child retest", async ({
       answerCount: 3,
       averageMs: 5_000,
       elapsedMs: 15_000,
-      inputMode: "voice"
+      inputMode: "voice",
+      voiceTiming: {
+        calibrationMs: 3_000,
+        confirmationMs: 1_000,
+        pausedMs: 0,
+        recordedMs: 6_000,
+        recordingStartWaitMs: 4_000,
+        transcriptionMs: 2_000,
+        uploadMs: 1_000
+      }
     }
   ];
 
@@ -507,6 +516,9 @@ test("distinguishes a ready empty plan and an unfinished child retest", async ({
   await expect(modelTable.getByText("3 题")).toBeVisible();
   await expect(modelTable.getByText("总 00:15")).toBeVisible();
   await expect(modelTable.getByText("均 00:05")).toBeVisible();
+  await expect(modelTable.getByLabel("语音用时")).toContainText(
+    "等待 00:04 · 录音 00:06 · 上传 00:01 · 转写 00:02 · 校对 00:03 · 确认 00:01"
+  );
   await expect(
     comparison.getByText("报告未就绪，暂不展示题目、分数或证据。")
   ).toHaveCount(0);

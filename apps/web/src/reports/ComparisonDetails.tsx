@@ -98,6 +98,16 @@ export function ComparisonInputTimings({
             </time>
           </span>
           <span>均 {formatDuration(timing.averageMs)}</span>
+          {timing.voiceTiming ? (
+            <span className="comparison-voice-phases">
+              等待 {formatDuration(timing.voiceTiming.recordingStartWaitMs)}
+              {" · "}录音 {formatDuration(timing.voiceTiming.recordedMs)}
+              {" · "}上传 {formatDuration(timing.voiceTiming.uploadMs)}
+              {" · "}转写 {formatDuration(timing.voiceTiming.transcriptionMs)}
+              {" · "}校对 {formatDuration(timing.voiceTiming.calibrationMs)}
+              {" · "}确认 {formatDuration(timing.voiceTiming.confirmationMs)}
+            </span>
+          ) : null}
         </div>
       ))}
     </div>
