@@ -867,6 +867,44 @@ for (const action of ["save", "discard", "switch to text"] as const) {
   });
 }
 
+test("recovers the current prompt after Skip conflicts with a committed voice answer", async ({
+  page,
+  request,
+  baseURL
+}) => {
+  await configureVoice(request, baseURL!, await startAsrFixture());
+  const { roundId, promptId: introId } = await createVoiceRound(request, baseURL!, "late-voice-skip");
+  const roundPath = `/api/rounds/${roundId}`;
+  const intro = await request.post(`${roundPath}/prompts/${introId}/answer`, {
+    data: {
+      requestId: "e2e-late-voice-skip-intro",
+      input: { mode: "text" },
+      text: "用于开始主问题的合成自我介绍。"
+    }
+  });
+  expect(intro.ok()).toBeTruthy();
+  const promptId = ((await intro.json()) as RoundDetail).currentPrompt!.id;
+  const promptPath = `${roundPath}/prompts/${promptId}`;
+  const heldAnswer = await holdResponse(page, `**${promptPath}/answer`);
+  await openReadyVoiceDraft(page, roundId);
+  const question = page.getByTestId("interview-question");
+  await expect(question).toContainText("容量治理");
+
+  await page.getByRole("button", { name: "确认并提交语音回答" }).click();
+  await heldAnswer.captured;
+  const conflict = page.waitForResponse(`**${promptPath}/skip`);
+  await page.getByRole("button", { name: "跳过本题" }).click();
+  const skipped = await conflict;
+  expect(skipped.status()).toBe(409);
+  expect(await skipped.json()).toMatchObject({ error: { code: "PROMPT_NOT_CURRENT" } });
+  const alert = page.getByRole("alert");
+  await expect(alert).toHaveText("Only the current topic prompt can be skipped");
+  await heldAnswer.release();
+
+  await expect(question).toHaveText("你如何验证结果，而不只是完成动作？");
+  await expect(alert).toHaveText("Only the current topic prompt can be skipped");
+});
+
 test("keeps the recorder busy after saving a correction for a pending voice answer", async ({
   page,
   request,

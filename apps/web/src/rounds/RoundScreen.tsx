@@ -219,21 +219,43 @@ function RoundSession({
     if (round === null || busyAction !== "") {
       return false;
     }
-    roundTransition.current += 1;
+    const transition = ++roundTransition.current;
     setBusyAction(key);
     setActionError("");
+    let mutationError: string | undefined;
     try {
-      await operation();
-      applyRound(await readRound(round.id));
+      try {
+        await operation();
+      } catch (error) {
+        mutationError = error instanceof Error ? error.message : `${label}失败。`;
+      }
+      if (transition !== roundTransition.current) {
+        return false;
+      }
+      if (mutationError !== undefined) {
+        setActionError(mutationError);
+      }
+      const detail = await readRound(round.id);
+      if (transition !== roundTransition.current) {
+        return false;
+      }
+      applyRound(detail);
+      if (mutationError !== undefined) {
+        return false;
+      }
       requestIds.current.delete(key);
       return true;
     } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : `${label}失败。`
-      );
+      if (transition === roundTransition.current && mutationError === undefined) {
+        setActionError(
+          error instanceof Error ? error.message : `${label}失败。`
+        );
+      }
       return false;
     } finally {
-      setBusyAction("");
+      if (transition === roundTransition.current) {
+        setBusyAction("");
+      }
     }
   }
 
