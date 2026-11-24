@@ -47,7 +47,7 @@ interface RecorderProps {
   roundId: string;
   promptId: string;
   disabled: boolean;
-  onAnswered: (detail: RoundDetail) => void;
+  onAnswered: (detail: RoundDetail) => boolean;
   onSwitchToText: () => void;
   onOpenSettings: () => void;
 }
@@ -110,9 +110,6 @@ export function Recorder({
   const [pending, setPending] = useState<PendingRecording | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
   const stream = useRef<MediaStream | null>(null);
-  const chunks = useRef<Blob[]>([]);
-  const startedAt = useRef(0);
-  const suppressStopUpload = useRef(false);
   const answerRequestIds = useRef(new Map<string, string>());
   const mounted = useRef(false);
   const eligible = useRef(!disabled);
@@ -121,9 +118,12 @@ export function Recorder({
 
   eligible.current = !disabled;
 
+  function ownsDraft(epoch: number): boolean {
+    return mounted.current && draftEpoch.current === epoch;
+  }
+
   function cancelRecorder(): void {
     generation.current += 1;
-    suppressStopUpload.current = true;
     if (recorder.current?.state !== "inactive") {
       recorder.current?.stop();
     }
@@ -226,28 +226,27 @@ export function Recorder({
       const recorderInstance = mimeType
         ? new MediaRecorder(media, { mimeType })
         : new MediaRecorder(media);
-      suppressStopUpload.current = false;
-      chunks.current = [];
-      startedAt.current = Date.now();
-      setRecordingStartedAt(startedAt.current);
+      const chunks: Blob[] = [];
+      const captureStartedAt = Date.now();
+      setRecordingStartedAt(captureStartedAt);
       recorderInstance.addEventListener("dataavailable", (event) => {
         if (event.data.size > 0) {
-          chunks.current.push(event.data);
+          chunks.push(event.data);
         }
       });
       recorderInstance.addEventListener(
         "stop",
         () => {
           const stoppedAt = Date.now();
-          const duration = Math.max(1, stoppedAt - startedAt.current);
+          const duration = Math.max(1, stoppedAt - captureStartedAt);
           const contentType =
             recorderInstance.mimeType || mimeType || "audio/webm";
-          const blob = new Blob(chunks.current, { type: contentType });
           media.getTracks().forEach((track) => track.stop());
-          stream.current = null;
-          recorder.current = null;
+          if (recorder.current === recorderInstance) {
+            stream.current = null;
+            recorder.current = null;
+          }
           if (
-            suppressStopUpload.current ||
             !mounted.current ||
             !eligible.current ||
             operationGeneration !== generation.current
@@ -255,10 +254,10 @@ export function Recorder({
             return;
           }
           const recording: PendingRecording = {
-            blob,
+            blob: new Blob(chunks, { type: contentType }),
             draftEpoch: draftEpoch.current,
             recordingDurationMs: duration,
-            recordingStartedAt: startedAt.current,
+            recordingStartedAt: captureStartedAt,
             recordingStoppedAt: stoppedAt,
             uploadStartedAt: stoppedAt,
             requestId: requestId("recording-upload")
@@ -280,6 +279,7 @@ export function Recorder({
       }
       stream.current?.getTracks().forEach((track) => track.stop());
       stream.current = null;
+      recorder.current = null;
       setPhase("failed");
       if (
         caught instanceof DOMException &&
@@ -520,21 +520,28 @@ export function Recorder({
     if (transcript === savedTranscript) {
       return draft;
     }
+    const epoch = draftEpoch.current;
     setError("");
     try {
       const saved = await saveVoiceTranscript(draft.id, {
         revision: draft.revision,
         text: transcript
       });
+      if (!ownsDraft(epoch)) {
+        return null;
+      }
       setDraft(saved);
-      setTranscript(saved.transcript);
+      setTranscript((current) =>
+        current === transcript ? saved.transcript : current
+      );
       setSavedTranscript(saved.transcript);
-      setPhase("ready");
       return saved;
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "无法保存转写文字。"
-      );
+      if (ownsDraft(epoch)) {
+        setError(
+          caught instanceof Error ? caught.message : "无法保存转写文字。"
+        );
+      }
       return null;
     }
   }
@@ -544,39 +551,56 @@ export function Recorder({
       setError("请先确认一段非空的回答文字。");
       return;
     }
+    const epoch = draftEpoch.current;
+    const controlGeneration = generation.current;
     setError("");
     setPhase("uploading");
-    const saved = await saveTranscript();
-    if (!saved) {
-      setPhase("ready");
-      return;
-    }
-    const text = saved.transcript;
-    const key = `${saved.id}:${text}`;
-    const stableRequestId =
-      answerRequestIds.current.get(key) ?? requestId("voice-answer");
-    answerRequestIds.current.set(key, stableRequestId);
     try {
+      const saved = await saveTranscript();
+      if (
+        !saved ||
+        !ownsDraft(epoch) ||
+        !eligible.current ||
+        controlGeneration !== generation.current
+      ) {
+        return;
+      }
+      const text = saved.transcript;
+      const key = `${saved.id}:${text}`;
+      const stableRequestId =
+        answerRequestIds.current.get(key) ?? requestId("voice-answer");
+      answerRequestIds.current.set(key, stableRequestId);
       const detail = await answerPrompt(roundId, promptId, {
         input: { mode: "voice" },
         requestId: stableRequestId,
         text,
         voiceDraftId: saved.id
       });
-      answerRequestIds.current.delete(key);
-      onAnswered(detail);
+      // The round owns the accepted answer even if the user switched input modes.
+      if (onAnswered(detail) && ownsDraft(epoch)) {
+        answerRequestIds.current.delete(key);
+      }
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "语音回答提交失败。"
-      );
-      setPhase("ready");
+      if (
+        ownsDraft(epoch) &&
+        controlGeneration === generation.current &&
+        eligible.current
+      ) {
+        setError(
+          caught instanceof Error ? caught.message : "语音回答提交失败。"
+        );
+      }
+    } finally {
+      if (ownsDraft(epoch)) {
+        setPhase("ready");
+      }
     }
   }
 
   async function discardAndSwitchToText(): Promise<void> {
-    generation.current += 1;
-    draftEpoch.current += 1;
+    const epoch = ++draftEpoch.current;
     cancelRecorder();
+    const controlGeneration = generation.current;
     setPending(null);
     if (draft && draft.status !== "submitted" && draft.status !== "discarded") {
       try {
@@ -585,32 +609,40 @@ export function Recorder({
         // The text answer path also discards prompt drafts transactionally.
       }
     }
+    if (!ownsDraft(epoch)) {
+      return;
+    }
     setDraft(null);
     setTranscript("");
     setSavedTranscript("");
-    setPending(null);
     setPhase("idle");
-    onSwitchToText();
+    if (controlGeneration === generation.current) {
+      onSwitchToText();
+    }
   }
 
   async function discardDraft(): Promise<void> {
     if (!draft || !window.confirm("放弃这段录音及其音频？")) {
       return;
     }
-    generation.current += 1;
-    draftEpoch.current += 1;
+    const epoch = ++draftEpoch.current;
     cancelRecorder();
     try {
       await discardVoiceDraft(draft.id);
+      if (!ownsDraft(epoch)) {
+        return;
+      }
       setDraft(null);
       setTranscript("");
       setSavedTranscript("");
       setPhase("idle");
       setError("");
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "无法放弃录音。"
-      );
+      if (ownsDraft(epoch)) {
+        setError(
+          caught instanceof Error ? caught.message : "无法放弃录音。"
+        );
+      }
     }
   }
 
@@ -621,6 +653,9 @@ export function Recorder({
   const editable =
     draft !== null &&
     (phase === "ready" || draft.status === "ready" || draft.status === "expired");
+  const captureActive = phase === "requesting" || phase === "recording";
+  const canEdit =
+    !disabled && !captureActive && phase !== "uploading" && phase !== "transcribing";
 
   return (
     <section className="voice-recorder" aria-label="语音回答">
@@ -704,7 +739,7 @@ export function Recorder({
               value={transcript}
               onChange={(event) => setTranscript(event.target.value)}
               rows={7}
-              disabled={disabled}
+              disabled={!canEdit}
               placeholder="本地识别结果可能不准确，请校对后提交。"
             />
           </label>
@@ -718,7 +753,7 @@ export function Recorder({
               className="button button--quiet"
               type="button"
               onClick={() => void saveTranscript()}
-              disabled={disabled || transcript === savedTranscript}
+              disabled={!canEdit || transcript === savedTranscript}
             >
               {transcript === savedTranscript ? "校对已保存" : "保存校对"}
             </button>
@@ -726,11 +761,7 @@ export function Recorder({
               className="button button--primary"
               type="button"
               onClick={() => void submitAnswer()}
-              disabled={
-                disabled ||
-                transcript.trim().length === 0 ||
-                phase === "uploading"
-              }
+              disabled={!canEdit || transcript.trim().length === 0}
             >
               确认并提交语音回答
             </button>
@@ -752,6 +783,7 @@ export function Recorder({
             className="text-button text-button--danger"
             type="button"
             onClick={() => void discardDraft()}
+            disabled={captureActive || phase === "uploading"}
           >
             放弃录音
           </button>

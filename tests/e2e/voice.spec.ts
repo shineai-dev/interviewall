@@ -1,9 +1,17 @@
 import { createServer, type Server } from "node:http";
-import { expect, test, type APIRequestContext } from "@playwright/test";
+import {
+  expect,
+  test,
+  type APIRequestContext,
+  type Page
+} from "@playwright/test";
+
+import type { RoundDetail, VoiceDraft } from "../../packages/contracts/src/index.js";
 
 interface VoiceRound {
   roundId: string;
   interviewId: string;
+  promptId: string;
 }
 
 const asrServers: Server[] = [];
@@ -87,10 +95,73 @@ async function createVoiceRound(
     }
   );
   expect(round.status()).toBe(201);
-  const roundPayload = (await round.json()) as { id: string };
+  const roundPayload = (await round.json()) as RoundDetail;
   return {
     roundId: roundPayload.id,
-    interviewId: interviewPayload.id
+    interviewId: interviewPayload.id,
+    promptId: roundPayload.currentPrompt!.id
+  };
+}
+
+async function holdResponse(
+  page: Page,
+  url: string | ((url: URL) => boolean),
+  errorMessage?: string
+) {
+  const marker = `data-held-${crypto.randomUUID()}`;
+  await page.addInitScript((attribute) => {
+    const json = Response.prototype.json;
+    Response.prototype.json = async function () {
+      const value: unknown = await json.call(this);
+      if (this.headers.get("x-fixture-response") === attribute) {
+        // Wait for the route's JSON consumers and their React updates to run.
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            document.documentElement.setAttribute(attribute, "");
+          });
+        });
+      }
+      return value;
+    };
+  }, marker);
+
+  let markCaptured!: () => void;
+  const captured = new Promise<void>((resolve) => {
+    markCaptured = resolve;
+  });
+  let releaseResponse!: () => void;
+  const released = new Promise<void>((resolve) => {
+    releaseResponse = resolve;
+  });
+  let held = false;
+  await page.route(url, async (route) => {
+    // Keep interception enabled while a different handler has a route on hold.
+    if (held) {
+      await route.fallback();
+      return;
+    }
+    held = true;
+    const response = errorMessage ? undefined : await route.fetch();
+    markCaptured();
+    await released;
+    const headers = { ...response?.headers(), "x-fixture-response": marker };
+    if (response) {
+      await route.fulfill({ response, headers });
+    } else {
+      await route.fulfill({
+        status: 503,
+        headers,
+        json: { error: { code: "FIXTURE_FAILURE", message: errorMessage } }
+      });
+    }
+  });
+
+  return {
+    captured,
+    async release() {
+      releaseResponse();
+      await expect(page.locator(`html[${marker}]`)).toHaveCount(1);
+    }
   };
 }
 
@@ -585,4 +656,231 @@ test("disables voice recording before the prompt is shown and while paused", asy
 
   await page.getByRole("button", { name: "暂停计时" }).click();
   await expect(start).toBeDisabled();
+});
+
+for (const action of ["answer", "skip"] as const) {
+  test(`keeps the next prompt and its draft after a delayed show and ${action}`, async ({
+    page,
+    request,
+    baseURL
+  }) => {
+    const { roundId, promptId: introId } = await createVoiceRound(request, baseURL!, `late-show-${action}`);
+    let promptId = introId;
+    if (action === "skip") {
+      const intro = await request.post(`/api/rounds/${roundId}/prompts/${introId}/answer`, {
+        data: {
+          requestId: "e2e-late-show-skip-intro",
+          input: { mode: "text" },
+          text: "用于开始主问题的合成自我介绍。"
+        }
+      });
+      expect(intro.ok()).toBeTruthy();
+      promptId = ((await intro.json()) as RoundDetail).currentPrompt!.id;
+    }
+    const heldShow = await holdResponse(page, `**/api/rounds/${roundId}/prompts/${promptId}/show`);
+    await page.goto(`/#/rounds/${roundId}`);
+    await heldShow.captured;
+
+    const answer = page.getByRole("textbox", { name: "回答", exact: true });
+    const voiceMode = page.getByRole("button", { name: "语音回答" });
+    await expect(voiceMode).toBeDisabled();
+    if (action === "answer") {
+      await answer.fill("已提交的合成自我介绍。");
+      await page.getByRole("button", { name: "提交回答" }).click();
+    } else {
+      await page.getByRole("button", { name: "跳过本题" }).click();
+    }
+
+    const nextPrompt = page.getByTestId("interview-question");
+    const expectedTopic = action === "answer" ? "容量治理" : "故障处置";
+    await expect(nextPrompt).toContainText(expectedTopic);
+    await expect(voiceMode).toBeEnabled();
+    await answer.fill("下一题尚未提交的合成草稿。");
+    await heldShow.release();
+
+    await expect(nextPrompt).toContainText(expectedTopic, { timeout: 2_000 });
+    await expect(answer).toHaveValue("下一题尚未提交的合成草稿。");
+  });
+}
+
+test("keeps paused controls disabled when a prior show completes", async ({
+  page,
+  request,
+  baseURL
+}) => {
+  const { roundId, promptId } = await createVoiceRound(request, baseURL!, "late-show-pause");
+  const heldShow = await holdResponse(page, `**/api/rounds/${roundId}/prompts/${promptId}/show`);
+  await page.goto(`/#/rounds/${roundId}`);
+  await heldShow.captured;
+  await page.getByRole("button", { name: "暂停计时" }).click();
+  const resume = page.getByRole("button", { name: "继续计时" });
+  await expect(resume).toBeEnabled();
+
+  await heldShow.release();
+
+  await expect(resume).toBeEnabled({ timeout: 2_000 });
+  await expect(page.getByRole("textbox", { name: "回答", exact: true })).toBeDisabled();
+  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  await expect(voiceMode).toBeDisabled();
+  await resume.click();
+  await expect(voiceMode).toBeEnabled();
+});
+
+test("ignores a show while pause is pending and recovers the voice gate if pause fails", async ({
+  page,
+  request,
+  baseURL
+}) => {
+  const { roundId, promptId } = await createVoiceRound(request, baseURL!, "late-show-pause-request");
+  const heldShow = await holdResponse(page, `**/api/rounds/${roundId}/prompts/${promptId}/show`);
+  const heldPause = await holdResponse(page, `**/api/rounds/${roundId}/pause`, "synthetic pause failure");
+  await page.goto(`/#/rounds/${roundId}`);
+  await heldShow.captured;
+  await page.getByRole("button", { name: "暂停计时" }).click();
+  await heldPause.captured;
+
+  await heldShow.release();
+  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  await expect(voiceMode).toBeDisabled({ timeout: 2_000 });
+  await heldPause.release();
+  await expect(page.getByRole("alert")).toHaveText("synthetic pause failure");
+  await expect(voiceMode).toBeEnabled();
+});
+
+test("keeps a newer unshown prompt free of an older show error", async ({
+  page,
+  request,
+  baseURL
+}) => {
+  const { roundId, promptId } = await createVoiceRound(request, baseURL!, "late-show-failure");
+  const oldPath = `/api/rounds/${roundId}/prompts/${promptId}/show`;
+  const oldShow = await holdResponse(page, `**${oldPath}`, "synthetic stale show failure");
+  const newShow = await holdResponse(page, (url) =>
+    url.pathname.startsWith(`/api/rounds/${roundId}/prompts/`) &&
+    url.pathname.endsWith("/show") && url.pathname !== oldPath
+  );
+  await page.goto(`/#/rounds/${roundId}`);
+  await oldShow.captured;
+  const answer = page.getByRole("textbox", { name: "回答", exact: true });
+  await answer.fill("展示失败响应到达前提交的合成回答。");
+  await page.getByRole("button", { name: "提交回答" }).click();
+  await newShow.captured;
+  await expect(page.getByTestId("interview-question")).toContainText("容量治理");
+  await answer.fill("第二题合成草稿。");
+
+  await oldShow.release();
+  await expect(page.getByRole("button", { name: "重试记录题目展示" })).toHaveCount(0, { timeout: 2_000 });
+  await expect(answer).toHaveValue("第二题合成草稿。");
+  await newShow.release();
+  await expect(page.getByRole("button", { name: "语音回答" })).toBeEnabled();
+});
+
+test("keeps the voice gate open when a stale generation poll arrives after show", async ({
+  page,
+  request,
+  baseURL
+}) => {
+  const { roundId } = await createVoiceRound(request, baseURL!, "late-round-poll");
+  const roundURL = `**/api/rounds/${roundId}`;
+  const heldPoll = await holdResponse(page, roundURL);
+  await page.route(roundURL, async (route) => {
+    const response = await route.fetch();
+    const detail = (await response.json()) as RoundDetail;
+    await route.fulfill({
+      response,
+      json: {
+        ...detail,
+        currentPrompt: null,
+        status: "generating",
+        generation: { ...detail.generation, stage: "question", status: "in_flight" }
+      }
+    });
+  }, { times: 1 });
+
+  await page.goto(`/#/rounds/${roundId}`);
+  await expect(page.getByText("正在准备下一问…")).toBeVisible();
+  await heldPoll.captured;
+  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  await expect(voiceMode).toBeEnabled();
+
+  await heldPoll.release();
+  await expect(voiceMode).toBeEnabled({ timeout: 2_000 });
+});
+
+const asrText = "这是由本地转写替身返回的合成回答。";
+
+async function openReadyVoiceDraft(page: Page, roundId: string) {
+  await page.goto(`/#/rounds/${roundId}`);
+  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "开始录音" }).click();
+  const stop = page.getByRole("button", { name: "停止并转写" });
+  await expect(stop).toBeVisible();
+  await page.waitForTimeout(350); // Give the fake microphone time to produce a sample.
+  await stop.click();
+  await expect(page.getByLabel("转写文字")).toHaveValue(asrText);
+}
+
+for (const action of ["save", "discard", "switch to text"] as const) {
+  test(`keeps Stop available when a delayed ${action} completes during Re-record`, async ({
+    page,
+    request,
+    baseURL
+  }) => {
+    await configureVoice(request, baseURL!, await startAsrFixture());
+    const { roundId, promptId } = await createVoiceRound(request, baseURL!, `late-draft-${action}`);
+    const draftPath = `/api/rounds/${roundId}/prompts/${promptId}/recordings`;
+    const heldDraft = await holdResponse(page, `**/api/voice-drafts/*/${action === "save" ? "transcript" : "discard"}`);
+    await openReadyVoiceDraft(page, roundId);
+    const stop = page.getByRole("button", { name: "停止并转写" });
+    const transcript = page.getByLabel("转写文字");
+    const list = await request.get(draftPath);
+    const original = ((await list.json()) as { drafts: VoiceDraft[] }).drafts[0]!;
+
+    if (action === "save") {
+      await transcript.fill("正在保存的合成校对文字。");
+      await page.getByRole("button", { name: "保存校对" }).click();
+    } else if (action === "discard") {
+      page.once("dialog", (dialog) => void dialog.accept());
+      await page.getByRole("button", { name: "放弃录音" }).click();
+    } else {
+      await page.getByRole("button", { name: "改用文字回答" }).click();
+    }
+    await heldDraft.captured;
+    const persisted = await request.get(`/api/voice-drafts/${original.id}`);
+    expect(persisted.ok()).toBeTruthy();
+    expect(await persisted.json()).toMatchObject(action === "save"
+      ? { status: "ready", transcript: "正在保存的合成校对文字。" }
+      : { status: "discarded", audioAvailable: false });
+
+    await page.getByRole("button", { name: "重新录音" }).click();
+    await expect(stop).toBeVisible();
+    await heldDraft.release();
+
+    await expect(stop).toBeVisible({ timeout: 2_000 });
+    await page.waitForTimeout(350);
+    await stop.click();
+    await expect(page.getByRole("button", { name: "重新录音" })).toBeEnabled();
+    await expect(transcript).toHaveValue(asrText);
+    const replacement = await request.get(draftPath);
+    const { drafts } = (await replacement.json()) as { drafts: VoiceDraft[] };
+    expect(drafts.some((draft) => draft.id !== original.id && draft.status === "ready")).toBe(true);
+  });
+}
+
+test("keeps the recorder busy after saving a correction for a pending voice answer", async ({
+  page,
+  request,
+  baseURL
+}) => {
+  await configureVoice(request, baseURL!, await startAsrFixture());
+  const { roundId, promptId } = await createVoiceRound(request, baseURL!, "late-voice-submit");
+  const heldAnswer = await holdResponse(page, `**/api/rounds/${roundId}/prompts/${promptId}/answer`);
+  await openReadyVoiceDraft(page, roundId);
+  await page.getByLabel("转写文字").fill("提交前校对的合成语音回答。");
+  await page.getByRole("button", { name: "确认并提交语音回答" }).click();
+  await heldAnswer.captured;
+
+  await expect(page.getByRole("button", { name: "重新录音" })).toHaveCount(0, { timeout: 2_000 });
+  await heldAnswer.release();
+  await expect(page.getByTestId("interview-question")).toContainText("容量治理");
 });

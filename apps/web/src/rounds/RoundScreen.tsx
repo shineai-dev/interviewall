@@ -37,7 +37,17 @@ function nextId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
-export function RoundScreen({
+function isPollingGeneration(round: RoundDetail): boolean {
+  return (
+    round.status === "generating" && round.generation.status === "in_flight"
+  );
+}
+
+export function RoundScreen(props: RoundScreenProps) {
+  return <RoundSession key={props.roundId} {...props} />;
+}
+
+function RoundSession({
   roundId,
   focusTopicId,
   onOpenRound,
@@ -55,7 +65,7 @@ export function RoundScreen({
   const [clock, setClock] = useState(Date.now());
   const [showError, setShowError] = useState("");
   const [showRetryKey, setShowRetryKey] = useState(0);
-  const shownPromptIds = useRef(new Set<string>());
+  const roundTransition = useRef(0);
   const requestIds = useRef(new Map<string, string>());
   const anchor = useRef({ elapsedMs: 0, at: Date.now() });
 
@@ -101,7 +111,10 @@ export function RoundScreen({
         }
       })
       .catch(() => undefined);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      roundTransition.current += 1;
+    };
   }, [roundId]);
 
   useEffect(() => {
@@ -112,33 +125,38 @@ export function RoundScreen({
     return () => window.clearInterval(timer);
   }, [round?.status]);
 
+  const promptToShow =
+    round?.currentPrompt?.status === "awaiting" &&
+    round.currentPrompt.shownAt === null &&
+    (round.status === "awaiting_intro" ||
+      round.status === "awaiting_answer" || round.status === "paused")
+      ? round.currentPrompt.id
+      : null;
+
   useEffect(() => {
-    const prompt = round?.currentPrompt;
-    if (prompt === null || prompt === undefined || prompt.shownAt !== null) {
+    if (promptToShow === null || busyAction !== "") {
       return;
     }
-    const key = `${round!.id}:${prompt.id}`;
-    if (shownPromptIds.current.has(key)) {
-      return;
-    }
-    shownPromptIds.current.add(key);
+    const requestTransition = roundTransition.current;
+    let active = true;
     setShowError("");
-    void showPrompt(round!.id, prompt.id)
+    void showPrompt(roundId, promptToShow)
       .then((detail) => {
-        applyRound(detail);
-        setShowError("");
+        if (active && requestTransition === roundTransition.current) {
+          applyRound(detail);
+        }
       })
       .catch((error: unknown) => {
-        shownPromptIds.current.delete(key);
-        setShowError(
-          error instanceof Error ? error.message : "无法记录题目展示时间。"
-        );
+        if (active && requestTransition === roundTransition.current) {
+          setShowError(
+            error instanceof Error ? error.message : "无法记录题目展示时间。"
+          );
+        }
       });
-  }, [
-    round?.currentPrompt?.id,
-    round?.currentPrompt?.shownAt,
-    showRetryKey
-  ]);
+    return () => {
+      active = false;
+    };
+  }, [roundId, promptToShow, busyAction, showRetryKey]);
 
   useEffect(() => {
     setAnswer("");
@@ -146,20 +164,41 @@ export function RoundScreen({
     setShowError("");
   }, [round?.currentPrompt?.id]);
 
+  const pollingGeneration = round !== null && isPollingGeneration(round);
   useEffect(() => {
-    if (
-      round?.status !== "generating" ||
-      round.generation.status !== "in_flight"
-    ) {
+    if (!pollingGeneration || busyAction !== "") {
       return;
     }
+    const requestTransition = roundTransition.current;
+    let active = true;
+    let nextRead = 0;
+    let lastApplied = 0;
     const timer = window.setInterval(() => {
-      void readRound(round.id)
-        .then(applyRound)
+      const read = ++nextRead;
+      void readRound(roundId)
+        .then((detail) => {
+          if (
+            !active ||
+            requestTransition !== roundTransition.current ||
+            read <= lastApplied
+          ) {
+            return;
+          }
+          lastApplied = read;
+          if (!isPollingGeneration(detail)) {
+            // A poll that leaves generation supersedes all outstanding reads.
+            active = false;
+            window.clearInterval(timer);
+          }
+          applyRound(detail);
+        })
         .catch(() => undefined);
     }, 1_500);
-    return () => window.clearInterval(timer);
-  }, [round?.generation.status, round?.status]);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [roundId, pollingGeneration, busyAction]);
 
   const routeChoices = useMemo(
     () =>
@@ -177,9 +216,10 @@ export function RoundScreen({
     label: string,
     operation: () => Promise<RoundDetail>
   ): Promise<boolean> {
-    if (round === null) {
+    if (round === null || busyAction !== "") {
       return false;
     }
+    roundTransition.current += 1;
     setBusyAction(key);
     setActionError("");
     try {
@@ -252,6 +292,7 @@ export function RoundScreen({
     round.status !== "needs_retry" &&
     round.status !== "ended";
   const canRecord = canRespond && currentPrompt.shownAt !== null;
+  const recorderTransition = roundTransition.current;
 
   return (
     <section className="round-page" aria-labelledby="round-title">
@@ -526,9 +567,18 @@ export function RoundScreen({
                 promptId={currentPrompt.id}
                 disabled={!canRecord || busyAction !== ""}
                 onAnswered={(detail) => {
+                  if (recorderTransition !== roundTransition.current) {
+                    return false;
+                  }
+                  roundTransition.current += 1;
                   applyRound(detail);
+                  return true;
                 }}
-                onSwitchToText={() => setAnswerMode("text")}
+                onSwitchToText={() => {
+                  if (recorderTransition === roundTransition.current) {
+                    setAnswerMode("text");
+                  }
+                }}
                 onOpenSettings={onOpenSettings}
               />
             ) : null}
