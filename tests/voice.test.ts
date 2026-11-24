@@ -1231,6 +1231,107 @@ describe("voice drafts and local transcription", () => {
     expect(unselected.audioAvailable).toBe(false);
   });
 
+  it("derives historical voice answer read time from stored speech phases", async () => {
+    const dataDir = await createWorkspace();
+    const first = await startWorkspace(dataDir);
+    const firstPort = Number(new URL(first.origin).port);
+    const resume = await createResume(firstPort);
+    const interview = await createInterview(firstPort, resume.id);
+    const round = await showCurrentPrompt(
+      firstPort,
+      await startRound(firstPort, interview.id)
+    );
+    const prompt = round.currentPrompt!;
+    const submittedAt = (prompt.shownAt ?? Date.now()) + 15_000;
+    await stopWorkspace(first);
+
+    const database = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    database
+      .prepare(`
+        INSERT INTO round_answers (
+          id,
+          owner_id,
+          round_id,
+          prompt_id,
+          topic_id,
+          text,
+          input_mode,
+          voice_draft_id,
+          shown_at,
+          submitted_at,
+          elapsed_ms,
+          timing_json,
+          created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, 'voice', NULL, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        "answer_historical_voice_time",
+        "local-owner",
+        round.id,
+        prompt.id,
+        prompt.topicId,
+        "历史语音计时仍应保留原文。",
+        prompt.shownAt,
+        submittedAt,
+        15_000,
+        JSON.stringify({
+          mode: "voice",
+          recordingStartWaitMs: 4_000,
+          recordedMs: 6_000,
+          uploadMs: 1_000,
+          transcriptionMs: 2_000,
+          calibrationMs: 3_000,
+          confirmationMs: 1_000,
+          pausedMs: 0,
+          totalMs: 15_000
+        }),
+        submittedAt
+      );
+    database
+      .prepare(`
+        UPDATE round_prompts
+        SET
+          status = 'answered',
+          submitted_at = ?,
+          elapsed_ms = ?
+        WHERE id = ?
+      `)
+      .run(submittedAt, 15_000, prompt.id);
+    database
+      .prepare(`
+        UPDATE interview_rounds
+        SET
+          status = 'ended',
+          current_prompt_id = NULL,
+          ended_at = ?,
+          updated_at = ?
+        WHERE id = ?
+      `)
+      .run(submittedAt, submittedAt, round.id);
+    database.close();
+
+    const restarted = await startWorkspace(dataDir);
+    const restartedPort = Number(new URL(restarted.origin).port);
+    const restored = await callJson<RoundDetail>(restartedPort, {
+      path: `/api/rounds/${round.id}`
+    });
+    expect(restored.status).toBe(200);
+    expect(restored.data.answers[0]).toMatchObject({
+      elapsedMs: 10_000,
+      text: "历史语音计时仍应保留原文。",
+      timing: {
+        mode: "voice",
+        recordingStartWaitMs: 4_000,
+        recordedMs: 6_000,
+        uploadMs: 1_000,
+        transcriptionMs: 2_000,
+        calibrationMs: 3_000,
+        confirmationMs: 1_000
+      }
+    });
+  });
+
   it("lets the same prompt fall back to text and cleans the unsubmitted audio", async () => {
     const server = await startWorkspace(await createWorkspace());
     const port = Number(new URL(server.origin).port);
@@ -1338,6 +1439,85 @@ describe("voice drafts and local transcription", () => {
       status: "submitted",
       transcript: "删除失败时仍保留的合成文字。"
     });
+  });
+
+  it("migrates unavailable v10 retained audio into pending cleanup at v11", async () => {
+    const dataDir = await createWorkspace();
+    const server = await startWorkspace(dataDir);
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const uploaded = await uploadDraft(port, round);
+    const editedResponse = await saveTranscript(
+      port,
+      uploaded,
+      "迁移后必须保留的合成转写。"
+    );
+    expect(editedResponse.status).toBe(200);
+    const edited = JSON.parse(
+      editedResponse.body.toString("utf8")
+    ) as VoiceDraft;
+    await stopWorkspace(server);
+
+    const database = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    const row = database
+      .prepare("SELECT audio_file_name FROM voice_drafts WHERE id = ?")
+      .get(uploaded.id) as { audio_file_name: string };
+    database
+      .prepare("DELETE FROM schema_migrations WHERE version = 12")
+      .run();
+    database
+      .prepare(`
+        UPDATE voice_drafts
+        SET
+          audio_available = 0,
+          audio_delete_pending = 0,
+          status = 'ready',
+          transcript = ?
+        WHERE id = ?
+      `)
+      .run(edited.transcript, uploaded.id);
+    const appliedVersions = database
+      .prepare("SELECT version FROM schema_migrations ORDER BY version")
+      .all() as Array<{ version: number }>;
+    expect(appliedVersions.map((item) => item.version)).toContain(11);
+    database.close();
+
+    const audioPath = join(dataDir, "voice-audio", row.audio_file_name);
+    expect(existsSync(audioPath)).toBe(true);
+    const restarted = await startWorkspace(dataDir);
+    const restartedPort = Number(new URL(restarted.origin).port);
+    expect(await readDraft(restartedPort, uploaded.id)).toMatchObject({
+      audioAvailable: false,
+      status: "ready",
+      transcript: "迁移后必须保留的合成转写。"
+    });
+    expect(existsSync(audioPath)).toBe(false);
+
+    const migrated = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    expect(
+      migrated
+        .prepare(`
+          SELECT audio_delete_pending, audio_file_name, transcript
+          FROM voice_drafts
+          WHERE id = ?
+        `)
+        .get(uploaded.id)
+    ).toMatchObject({
+      audio_delete_pending: 0,
+      audio_file_name: null,
+      transcript: "迁移后必须保留的合成转写。"
+    });
+    expect(
+      migrated
+        .prepare("SELECT 1 AS found FROM schema_migrations WHERE version = 12")
+        .get()
+    ).toMatchObject({ found: 1 });
+    migrated.close();
   });
 
   it("rechecks prompt eligibility after writing audio and removes the losing file", async () => {

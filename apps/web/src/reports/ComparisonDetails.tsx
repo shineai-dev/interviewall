@@ -84,32 +84,51 @@ export function ComparisonInputTimings({
   }
   return (
     <div className="comparison-input-timings">
-      {timings.map((timing) => (
-        <div
-          aria-label={`${INPUT_MODE_LABELS[timing.inputMode]}用时`}
-          key={timing.inputMode}
-        >
-          <span>{INPUT_MODE_LABELS[timing.inputMode]}</span>
-          <span>{timing.answerCount} 题</span>
-          <span>
-            总{" "}
-            <time dateTime={`PT${Math.floor(timing.elapsedMs / 1_000)}S`}>
-              {formatDuration(timing.elapsedMs)}
-            </time>
-          </span>
-          <span>均 {formatDuration(timing.averageMs)}</span>
-          {timing.voiceTiming ? (
-            <span className="comparison-voice-phases">
-              等待 {formatDuration(timing.voiceTiming.recordingStartWaitMs)}
-              {" · "}录音 {formatDuration(timing.voiceTiming.recordedMs)}
-              {" · "}上传 {formatDuration(timing.voiceTiming.uploadMs)}
-              {" · "}转写 {formatDuration(timing.voiceTiming.transcriptionMs)}
-              {" · "}校对 {formatDuration(timing.voiceTiming.calibrationMs)}
-              {" · "}确认 {formatDuration(timing.voiceTiming.confirmationMs)}
+      {timings.map((timing) => {
+        const candidateElapsedMs = timing.voiceTiming
+          ? timing.voiceTiming.recordingStartWaitMs +
+            timing.voiceTiming.recordedMs
+          : timing.elapsedMs;
+        const candidateAverageMs =
+          timing.voiceTiming && timing.answerCount > 0
+            ? candidateElapsedMs / timing.answerCount
+            : timing.averageMs;
+        return (
+          <div
+            aria-label={`${INPUT_MODE_LABELS[timing.inputMode]}用时`}
+            key={timing.inputMode}
+          >
+            <span>{INPUT_MODE_LABELS[timing.inputMode]}</span>
+            <span>{timing.answerCount} 题</span>
+            <span>
+              总{" "}
+              <time
+                dateTime={`PT${Math.floor(candidateElapsedMs / 1_000)}S`}
+              >
+                {formatDuration(candidateElapsedMs)}
+              </time>
             </span>
-          ) : null}
-        </div>
-      ))}
+            <span>均 {formatDuration(candidateAverageMs)}</span>
+            {timing.voiceTiming ? (
+              <span className="comparison-voice-phases">
+                等待{" "}
+                {formatDuration(
+                  timing.voiceTiming.recordingStartWaitMs
+                )}
+                {" · "}录音{" "}
+                {formatDuration(timing.voiceTiming.recordedMs)}
+                {" · "}上传 {formatDuration(timing.voiceTiming.uploadMs)}
+                {" · "}转写{" "}
+                {formatDuration(timing.voiceTiming.transcriptionMs)}
+                {" · "}校对{" "}
+                {formatDuration(timing.voiceTiming.calibrationMs)}
+                {" · "}确认{" "}
+                {formatDuration(timing.voiceTiming.confirmationMs)}
+              </span>
+            ) : null}
+          </div>
+        );
+      })}
     </div>
   );
 }

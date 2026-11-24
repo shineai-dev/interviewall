@@ -38,6 +38,7 @@ import {
   type InterviewReportContext
 } from "./interviewer.js";
 import {
+  candidateAnswerElapsedMs,
   normalizeQuestionIds,
   type RoundStore
 } from "./rounds.js";
@@ -207,7 +208,9 @@ export function summarizeInputTimings(
       voiceTiming: null
     };
     current.answerCount += 1;
-    current.elapsedMs += answer.elapsedMs;
+    current.elapsedMs += answer.timing
+      ? candidateAnswerElapsedMs(answer.timing, answer.elapsedMs)
+      : answer.elapsedMs;
     if (answer.timing?.mode === "voice") {
       const voice = current.voiceTiming ?? {
         recordingStartWaitMs: 0,

@@ -640,8 +640,8 @@ describe("interview comparisons", () => {
       },
       {
         answerCount: 3,
-        averageMs: 5_000,
-        elapsedMs: 15_000,
+        averageMs: 3_500,
+        elapsedMs: 10_500,
         inputMode: "voice",
         voiceTiming: {
           calibrationMs: 900,
@@ -651,6 +651,55 @@ describe("interview comparisons", () => {
           recordingStartWaitMs: 4_500,
           transcriptionMs: 1_700,
           uploadMs: 600
+        }
+      }
+    ]);
+  });
+
+  it("derives historical voice comparison time from stored speech phases", () => {
+    expect(
+      summarizeInputTimings([
+        {
+          elapsedMs: 4_000,
+          inputMode: "text",
+          timing: { mode: "text", pausedMs: 0, totalMs: 4_000 }
+        },
+        {
+          elapsedMs: 15_000,
+          inputMode: "voice",
+          timing: {
+            calibrationMs: 3_000,
+            confirmationMs: 1_000,
+            mode: "voice",
+            pausedMs: 0,
+            recordedMs: 6_000,
+            recordingStartWaitMs: 4_000,
+            totalMs: 15_000,
+            transcriptionMs: 2_000,
+            uploadMs: 1_000
+          }
+        }
+      ])
+    ).toEqual([
+      {
+        answerCount: 1,
+        averageMs: 4_000,
+        elapsedMs: 4_000,
+        inputMode: "text"
+      },
+      {
+        answerCount: 1,
+        averageMs: 10_000,
+        elapsedMs: 10_000,
+        inputMode: "voice",
+        voiceTiming: {
+          calibrationMs: 3_000,
+          confirmationMs: 1_000,
+          pausedMs: 0,
+          recordedMs: 6_000,
+          recordingStartWaitMs: 4_000,
+          transcriptionMs: 2_000,
+          uploadMs: 1_000
         }
       }
     ]);

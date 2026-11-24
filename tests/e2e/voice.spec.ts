@@ -374,6 +374,191 @@ test("follows an existing transcription and recovers one transient poll failure"
   expect(reads).toBeGreaterThanOrEqual(2);
 });
 
+test("invalidates a resumed transcription poll when a new recording replaces the draft", async ({
+  page,
+  request
+}) => {
+  const baseURL = "http://127.0.0.1:4199";
+  const created = await createVoiceRound(request, baseURL, "stale-follow");
+  const draft = {
+    audioAvailable: true,
+    audioBytes: 32_000,
+    contentType: "audio/wav",
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 86_400_000,
+    id: "voice-stale-follow",
+    lastError: null,
+    promptId: "",
+    recordingDurationMs: 1_000,
+    requestId: "stale-follow",
+    revision: 2,
+    roundId: created.roundId,
+    status: "transcribing",
+    timings: {
+      calibrationMs: 0,
+      confirmationMs: 0,
+      recordedMs: 1_000,
+      recordingStartWaitMs: 500,
+      transcriptionMs: 0,
+      uploadMs: 100
+    },
+    transcript: "",
+    updatedAt: Date.now()
+  };
+  const roundResponse = await request.get(
+    `${baseURL}/api/rounds/${encodeURIComponent(created.roundId)}`
+  );
+  expect(roundResponse.status()).toBe(200);
+  const round = (await roundResponse.json()) as {
+    currentPrompt: { id: string };
+  };
+  draft.promptId = round.currentPrompt.id;
+
+  let releaseHeldRead: (() => void) | undefined;
+  const heldRead = new Promise<void>((resolve) => {
+    releaseHeldRead = resolve;
+  });
+  await page.route(
+    `**/api/rounds/${created.roundId}/prompts/${round.currentPrompt.id}/recordings`,
+    async (route) => {
+      await route.fulfill({
+        body: JSON.stringify({ drafts: [draft] }),
+        contentType: "application/json",
+        status: 200
+      });
+    }
+  );
+  await page.route("**/api/voice-drafts/voice-stale-follow", async (route) => {
+    await heldRead;
+    await route.fulfill({
+      body: JSON.stringify({
+        ...draft,
+        revision: 3,
+        status: "ready",
+        transcript: "不应恢复的陈旧转写。"
+      }),
+      contentType: "application/json",
+      status: 200
+    });
+  });
+  await page.route(
+    "**/api/voice-drafts/voice-stale-follow/discard",
+    async (route) => {
+      await route.fulfill({
+        body: JSON.stringify({
+          ...draft,
+          audioAvailable: false,
+          revision: 3,
+          status: "discarded",
+          transcript: ""
+        }),
+        contentType: "application/json",
+        status: 200
+      });
+    }
+  );
+
+  await page.goto(
+    `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
+  );
+  await page.getByRole("button", { name: "语音回答" }).click();
+  await expect(page.getByText("正在本机转写…")).toBeVisible();
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByRole("button", { name: "放弃录音" }).click();
+  await page.getByRole("button", { name: "开始录音" }).click();
+  await expect(page.getByText("录音中")).toBeVisible();
+
+  releaseHeldRead?.();
+  await page.waitForTimeout(750);
+  await expect(
+    page.getByRole("button", { name: "停止并转写" })
+  ).toBeVisible();
+  await expect(page.getByText("不应恢复的陈旧转写。")).toHaveCount(0);
+});
+
+test("uses text fallback when the first prompt-show request fails", async ({
+  page,
+  request
+}) => {
+  const baseURL = "http://127.0.0.1:4199";
+  const created = await createVoiceRound(request, baseURL, "show-text-fallback");
+  await page.route(
+    `**/api/rounds/${created.roundId}/prompts/*/show`,
+    async (route) => {
+      await route.fulfill({
+        body: JSON.stringify({
+          error: {
+            code: "SHOW_RETRY",
+            message: "synthetic prompt-show failure"
+          }
+        }),
+        contentType: "application/json",
+        status: 503
+      });
+    }
+  );
+
+  await page.goto(
+    `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
+  );
+  const answer = page.getByLabel("回答");
+  await expect(answer).toBeEnabled({ timeout: 5_000 });
+  await expect(
+    page.getByRole("button", { name: "语音回答" })
+  ).toBeDisabled();
+  await answer.fill("首次展示失败后仍可通过文字提交的合成回答。");
+  await expect(
+    page.getByRole("button", { name: "提交回答" })
+  ).toBeEnabled();
+  await page.getByRole("button", { name: "提交回答" }).click();
+  await expect(page.getByTestId("interview-question")).toContainText(
+    "容量治理"
+  );
+});
+
+test("retries prompt show and keeps paused controls disabled", async ({
+  page,
+  request
+}) => {
+  const baseURL = "http://127.0.0.1:4199";
+  const created = await createVoiceRound(request, baseURL, "show-retry");
+  let showAttempts = 0;
+  await page.route(
+    `**/api/rounds/${created.roundId}/prompts/*/show`,
+    async (route) => {
+      showAttempts += 1;
+      if (showAttempts === 1) {
+        await route.fulfill({
+          body: JSON.stringify({
+            error: {
+              code: "SHOW_RETRY",
+              message: "synthetic first prompt-show failure"
+            }
+          }),
+          contentType: "application/json",
+          status: 503
+        });
+        return;
+      }
+      await route.continue();
+    }
+  );
+
+  await page.goto(
+    `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
+  );
+  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  await expect(voiceMode).toBeDisabled();
+  const retry = page.getByRole("button", { name: "重试记录题目展示" });
+  await expect(retry).toBeVisible();
+  await retry.click();
+  await expect(voiceMode).toBeEnabled();
+
+  await page.getByRole("button", { name: "暂停计时" }).click();
+  await expect(page.getByLabel("回答")).toBeDisabled();
+  await expect(voiceMode).toBeDisabled();
+});
+
 test("disables voice recording before the prompt is shown and while paused", async ({
   page,
   request

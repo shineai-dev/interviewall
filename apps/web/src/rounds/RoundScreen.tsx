@@ -53,6 +53,8 @@ export function RoundScreen({
   const [settings, setSettings] = useState<ProviderSettings | null>(null);
   const [switchRoute, setSwitchRoute] = useState<Route | null>(null);
   const [clock, setClock] = useState(Date.now());
+  const [showError, setShowError] = useState("");
+  const [showRetryKey, setShowRetryKey] = useState(0);
   const shownPromptIds = useRef(new Set<string>());
   const requestIds = useRef(new Map<string, string>());
   const anchor = useRef({ elapsedMs: 0, at: Date.now() });
@@ -120,21 +122,28 @@ export function RoundScreen({
       return;
     }
     shownPromptIds.current.add(key);
+    setShowError("");
     void showPrompt(round!.id, prompt.id)
       .then((detail) => {
         applyRound(detail);
+        setShowError("");
       })
       .catch((error: unknown) => {
         shownPromptIds.current.delete(key);
-        setActionError(
+        setShowError(
           error instanceof Error ? error.message : "无法记录题目展示时间。"
         );
       });
-  }, [round?.currentPrompt?.id, round?.currentPrompt?.shownAt]);
+  }, [
+    round?.currentPrompt?.id,
+    round?.currentPrompt?.shownAt,
+    showRetryKey
+  ]);
 
   useEffect(() => {
     setAnswer("");
     setAnswerMode("text");
+    setShowError("");
   }, [round?.currentPrompt?.id]);
 
   useEffect(() => {
@@ -235,14 +244,14 @@ export function RoundScreen({
       : round.timing.roundElapsedMs + (clock - anchor.current.at);
   const currentPrompt = round.currentPrompt;
   const isIntro = currentPrompt?.kind === "intro";
-  const canAnswer =
+  const canRespond =
     currentPrompt !== null &&
-    currentPrompt.shownAt !== null &&
     currentPrompt.status === "awaiting" &&
     !paused &&
     round.status !== "generating" &&
     round.status !== "needs_retry" &&
     round.status !== "ended";
+  const canRecord = canRespond && currentPrompt.shownAt !== null;
 
   return (
     <section className="round-page" aria-labelledby="round-title">
@@ -315,6 +324,19 @@ export function RoundScreen({
       ) : null}
       {actionError ? (
         <p className="notice notice--error" role="alert">{actionError}</p>
+      ) : null}
+      {showError && currentPrompt?.shownAt === null ? (
+        <section className="notice notice--error" role="alert">
+          <p>{showError} 可以继续用文字回答，或重试记录展示时间。</p>
+          <button
+            className="button button--quiet"
+            type="button"
+            onClick={() => setShowRetryKey((current) => current + 1)}
+            disabled={paused || busyAction !== ""}
+          >
+            重试记录题目展示
+          </button>
+        </section>
       ) : null}
 
       {round.status === "ended" ? (
@@ -465,7 +487,7 @@ export function RoundScreen({
                 type="button"
                 aria-pressed={answerMode === "voice"}
                 onClick={() => setAnswerMode("voice")}
-                disabled={!canAnswer}
+                disabled={!canRecord}
               >
                 语音回答
               </button>
@@ -478,7 +500,7 @@ export function RoundScreen({
                     value={answer}
                     onChange={(event) => setAnswer(event.target.value)}
                     placeholder="按真实经历作答，提交后原文会保留。"
-                    disabled={!canAnswer}
+                    disabled={!canRespond}
                     rows={8}
                   />
                 </label>
@@ -487,7 +509,9 @@ export function RoundScreen({
                     className="button button--primary"
                     type="button"
                     onClick={() => void submitAnswer()}
-                    disabled={!canAnswer || !answer.trim() || busyAction !== ""}
+                    disabled={
+                      !canRespond || !answer.trim() || busyAction !== ""
+                    }
                   >
                     {busyAction.startsWith("answer:")
                       ? "正在提交…"
@@ -500,7 +524,7 @@ export function RoundScreen({
                 key={currentPrompt.id}
                 roundId={round.id}
                 promptId={currentPrompt.id}
-                disabled={!canAnswer || busyAction !== ""}
+                disabled={!canRecord || busyAction !== ""}
                 onAnswered={(detail) => {
                   applyRound(detail);
                 }}

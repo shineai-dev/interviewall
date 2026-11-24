@@ -468,8 +468,8 @@ test("distinguishes a ready empty plan and an unfinished child retest", async ({
       inputMode: "text"
     },
     {
-      answerCount: 3,
-      averageMs: 5_000,
+      answerCount: 2,
+      averageMs: 7_500,
       elapsedMs: 15_000,
       inputMode: "voice",
       voiceTiming: {
@@ -513,10 +513,11 @@ test("distinguishes a ready empty plan and an unfinished child retest", async ({
   ).toBeVisible();
   await expect(modelTable.getByText("e2e-alt-model")).toBeVisible();
   await expect(modelTable.getByText("语音")).toBeVisible();
-  await expect(modelTable.getByText("3 题")).toBeVisible();
-  await expect(modelTable.getByText("总 00:15")).toBeVisible();
-  await expect(modelTable.getByText("均 00:05")).toBeVisible();
-  await expect(modelTable.getByLabel("语音用时")).toContainText(
+  const voiceTiming = modelTable.getByLabel("语音用时");
+  await expect(voiceTiming.getByText("2 题")).toBeVisible();
+  await expect(voiceTiming.getByText("总 00:10")).toBeVisible();
+  await expect(voiceTiming.getByText("均 00:05")).toBeVisible();
+  await expect(voiceTiming).toContainText(
     "等待 00:04 · 录音 00:06 · 上传 00:01 · 转写 00:02 · 校对 00:03 · 确认 00:01"
   );
   await expect(

@@ -1061,6 +1061,19 @@ const migrations: Migration[] = [
           WHERE audio_delete_pending = 1;
       `);
     }
+  },
+  {
+    version: 12,
+    name: "voice_retained_audio_cleanup",
+    apply(database) {
+      database.exec(`
+        UPDATE voice_drafts
+        SET audio_delete_pending = 1
+        WHERE audio_available = 0
+          AND audio_file_name IS NOT NULL
+          AND audio_delete_pending = 0;
+      `);
+    }
   }
 ];
 

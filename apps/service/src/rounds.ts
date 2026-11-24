@@ -528,6 +528,15 @@ function parseAnswerTiming(
       };
 }
 
+export function candidateAnswerElapsedMs(
+  timing: AnswerTiming,
+  storedElapsedMs: number
+): number {
+  return timing.mode === "voice"
+    ? timing.recordingStartWaitMs + timing.recordedMs
+    : storedElapsedMs;
+}
+
 function pausedBetween(
   database: LocalDatabase["connection"],
   promptId: string,
@@ -866,22 +875,25 @@ export class RoundStore {
     const promptRows = this.readPrompts(database, round.id);
     const answerRows = this.readAnswers(database, round.id);
 
-    const answers: RoundAnswer[] = answerRows.map((answer) => ({
-      id: answer.id,
-      promptId: answer.prompt_id,
-      topicId: answer.topic_id,
-      text: answer.text,
-      inputMode: answer.input_mode,
-      voiceDraftId: answer.voice_draft_id,
-      shownAt: answer.shown_at,
-      submittedAt: answer.submitted_at,
-      elapsedMs: answer.elapsed_ms,
-      timing: parseAnswerTiming(
+    const answers: RoundAnswer[] = answerRows.map((answer) => {
+      const timing = parseAnswerTiming(
         answer.timing_json,
         answer.elapsed_ms,
         answer.input_mode
-      )
-    }));
+      );
+      return {
+        id: answer.id,
+        promptId: answer.prompt_id,
+        topicId: answer.topic_id,
+        text: answer.text,
+        inputMode: answer.input_mode,
+        voiceDraftId: answer.voice_draft_id,
+        shownAt: answer.shown_at,
+        submittedAt: answer.submitted_at,
+        elapsedMs: candidateAnswerElapsedMs(timing, answer.elapsed_ms),
+        timing
+      };
+    });
     const answerByPrompt = new Map(
       answers.map((answer) => [answer.promptId, answer])
     );
