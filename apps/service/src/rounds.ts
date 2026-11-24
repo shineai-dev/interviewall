@@ -1766,7 +1766,7 @@ export class RoundStore {
         return {
           detail: this.parseReceiptDetail(receipt),
           replay: true,
-          audioFileNames: []
+          audioDrafts: []
         };
       }
 
@@ -1871,8 +1871,12 @@ export class RoundStore {
         );
       }
       let timing: AnswerTiming;
+      let answerText = input.text;
       let voiceDraftId: string | null = null;
-      let audioFileNames: string[] = [];
+      let audioDrafts: Array<{
+        id: string;
+        fileName: string | null;
+      }> = [];
       if (input.input.mode === "voice") {
         if (!this.voiceDrafts) {
           throw new RoundServiceError(
@@ -1889,8 +1893,9 @@ export class RoundStore {
           now
         });
         timing = prepared.timing;
+        answerText = prepared.text;
         voiceDraftId = input.voiceDraftId!;
-        audioFileNames = prepared.audioFileNames;
+        audioDrafts = prepared.audioDrafts;
       } else {
         const pausedMs =
           prompt.shown_at === null
@@ -1908,7 +1913,7 @@ export class RoundStore {
           pausedMs
         };
         if (this.voiceDrafts) {
-          audioFileNames = this.voiceDrafts.discardPromptDrafts(
+          audioDrafts = this.voiceDrafts.discardPromptDrafts(
             database,
             roundId,
             promptId,
@@ -1916,6 +1921,10 @@ export class RoundStore {
           );
         }
       }
+      const answerElapsedMs =
+        timing.mode === "voice"
+          ? timing.recordingStartWaitMs + timing.recordedMs
+          : timing.totalMs;
 
       database
         .prepare(`
@@ -1942,12 +1951,12 @@ export class RoundStore {
           roundId,
           promptId,
           prompt.topic_id,
-          input.text,
+          answerText,
           input.input.mode,
           voiceDraftId,
           shownAt,
           now,
-          elapsed,
+          answerElapsedMs,
           JSON.stringify(timing),
           now
         );
@@ -1963,7 +1972,14 @@ export class RoundStore {
             elapsed_ms = ?
           WHERE id = ? AND round_id = ? AND owner_id = ?
         `)
-        .run(shownAt, now, elapsed, promptId, roundId, this.ownerId);
+        .run(
+          shownAt,
+          now,
+          answerElapsedMs,
+          promptId,
+          roundId,
+          this.ownerId
+        );
 
       const stage = prompt.kind === "intro" ? "plan" : "question";
       const topicId = prompt.kind === "intro" ? null : prompt.topic_id;
@@ -2026,14 +2042,14 @@ export class RoundStore {
         detail,
         now
       );
-      return { detail, replay: false, audioFileNames };
+      return { detail, replay: false, audioDrafts };
     });
 
     if (initial.replay) {
       return initial.detail;
     }
-    if (this.voiceDrafts && initial.audioFileNames.length > 0) {
-      await this.voiceDrafts.finalizeAudioDeletion(initial.audioFileNames);
+    if (this.voiceDrafts && initial.audioDrafts.length > 0) {
+      await this.voiceDrafts.finalizeAudioDeletion(initial.audioDrafts);
     }
     await this.driveRound(roundId);
     return this.readRound(roundId);

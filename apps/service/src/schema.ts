@@ -1045,6 +1045,22 @@ const migrations: Migration[] = [
         END;
       `);
     }
+  },
+  {
+    version: 11,
+    name: "voice_transcription_lifecycle",
+    apply(database) {
+      database.exec(`
+        ALTER TABLE voice_drafts ADD COLUMN transcription_token TEXT;
+        ALTER TABLE voice_drafts ADD COLUMN transcription_claimed_at INTEGER;
+        ALTER TABLE voice_drafts ADD COLUMN audio_delete_pending INTEGER
+          NOT NULL DEFAULT 0 CHECK (audio_delete_pending IN (0, 1));
+
+        CREATE INDEX voice_drafts_pending_delete_idx
+          ON voice_drafts(owner_id, audio_delete_pending)
+          WHERE audio_delete_pending = 1;
+      `);
+    }
   }
 ];
 

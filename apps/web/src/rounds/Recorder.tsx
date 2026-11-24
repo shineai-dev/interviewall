@@ -13,6 +13,7 @@ import {
   transcribeVoiceDraft,
   uploadRecording
 } from "./api.js";
+import { WorkspaceApiError } from "../settings/api.js";
 
 const MIME_CANDIDATES = [
   "audio/webm;codecs=opus",
@@ -70,6 +71,25 @@ function formatDuration(milliseconds: number): string {
   ).padStart(2, "0")}`;
 }
 
+function wait(milliseconds: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(finish, milliseconds);
+    function finish(): void {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    }
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
+function isTransientPollError(error: unknown): boolean {
+  return !(error instanceof WorkspaceApiError) || error.status >= 500;
+}
+
 export function Recorder({
   roundId,
   promptId,
@@ -93,8 +113,25 @@ export function Recorder({
   const startedAt = useRef(0);
   const suppressStopUpload = useRef(false);
   const answerRequestIds = useRef(new Map<string, string>());
+  const mounted = useRef(false);
+  const eligible = useRef(!disabled);
+  const generation = useRef(0);
+
+  eligible.current = !disabled;
+
+  function cancelRecorder(): void {
+    generation.current += 1;
+    suppressStopUpload.current = true;
+    if (recorder.current?.state !== "inactive") {
+      recorder.current?.stop();
+    }
+    stream.current?.getTracks().forEach((track) => track.stop());
+    stream.current = null;
+    recorder.current = null;
+  }
 
   useEffect(() => {
+    mounted.current = true;
     const controller = new AbortController();
     void listVoiceDrafts(roundId, promptId)
       .then(({ drafts }) => {
@@ -111,24 +148,43 @@ export function Recorder({
         setDraft(latest);
         setTranscript(latest.transcript);
         setSavedTranscript(latest.transcript);
-        if (latest.status === "uploaded" && latest.audioAvailable) {
-          void runTranscription(latest);
+        if (latest.status === "transcribing") {
+          setPhase("transcribing");
+          void followTranscription(latest, controller.signal);
+        } else if (latest.status === "uploaded" && latest.audioAvailable) {
+          void runTranscription(latest, controller.signal);
         } else {
           setPhase(latest.status === "failed" ? "failed" : "ready");
         }
       })
       .catch(() => undefined);
     return () => {
+      mounted.current = false;
       controller.abort();
-      suppressStopUpload.current = true;
-      if (recorder.current?.state !== "inactive") {
-        recorder.current?.stop();
-      }
-      stream.current?.getTracks().forEach((track) => track.stop());
+      cancelRecorder();
     };
   }, [roundId, promptId]);
 
+  useEffect(() => {
+    eligible.current = !disabled;
+    if (!disabled) {
+      return;
+    }
+    cancelRecorder();
+    setRecordingStartedAt(null);
+    setPhase((current) =>
+      current === "requesting" || current === "recording"
+        ? "idle"
+        : current
+    );
+  }, [disabled]);
+
   async function startRecording(): Promise<void> {
+    if (!mounted.current || !eligible.current || disabled) {
+      return;
+    }
+    const operationGeneration = generation.current + 1;
+    generation.current = operationGeneration;
     setError("");
     setPhase("requesting");
     try {
@@ -141,6 +197,14 @@ export function Recorder({
       const media = await navigator.mediaDevices.getUserMedia({
         audio: true
       });
+      if (
+        !mounted.current ||
+        !eligible.current ||
+        operationGeneration !== generation.current
+      ) {
+        media.getTracks().forEach((track) => track.stop());
+        return;
+      }
       stream.current = media;
       const mimeType = selectRecordingMimeType();
       const recorderInstance = mimeType
@@ -165,7 +229,13 @@ export function Recorder({
           const blob = new Blob(chunks.current, { type: contentType });
           media.getTracks().forEach((track) => track.stop());
           stream.current = null;
-          if (suppressStopUpload.current) {
+          recorder.current = null;
+          if (
+            suppressStopUpload.current ||
+            !mounted.current ||
+            !eligible.current ||
+            operationGeneration !== generation.current
+          ) {
             return;
           }
           const recording: PendingRecording = {
@@ -185,6 +255,12 @@ export function Recorder({
       recorderInstance.start(250);
       setPhase("recording");
     } catch (caught) {
+      if (
+        !mounted.current ||
+        operationGeneration !== generation.current
+      ) {
+        return;
+      }
       stream.current?.getTracks().forEach((track) => track.stop());
       stream.current = null;
       setPhase("failed");
@@ -208,7 +284,10 @@ export function Recorder({
   }
 
   function stopRecording(): void {
-    if (recorder.current?.state === "recording") {
+    if (
+      eligible.current &&
+      recorder.current?.state === "recording"
+    ) {
       setPhase("uploading");
       recorder.current.stop();
     }
@@ -228,12 +307,18 @@ export function Recorder({
         uploadStartedAt: recording.uploadStartedAt,
         requestId: recording.requestId
       });
+      if (!mounted.current) {
+        return;
+      }
       setPending(null);
       setDraft(uploaded);
       setTranscript(uploaded.transcript);
       setSavedTranscript(uploaded.transcript);
       await runTranscription(uploaded);
     } catch (caught) {
+      if (!mounted.current) {
+        return;
+      }
       setPhase("failed");
       setError(
         caught instanceof Error
@@ -243,31 +328,131 @@ export function Recorder({
     }
   }
 
-  async function runTranscription(current: VoiceDraft): Promise<void> {
+  async function runTranscription(
+    current: VoiceDraft,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (!mounted.current) {
+      return;
+    }
     setPhase("transcribing");
     setError("");
     try {
       const transcribed = await transcribeVoiceDraft(current.id);
+      if (!mounted.current || signal?.aborted) {
+        return;
+      }
       setDraft(transcribed);
       setTranscript(transcribed.transcript);
       setSavedTranscript(transcribed.transcript);
       setPhase("ready");
     } catch (caught) {
+      if (!mounted.current || signal?.aborted) {
+        return;
+      }
       let latest = current;
       try {
         latest = await readVoiceDraft(current.id);
       } catch {
         // Keep the last known draft if the refresh also fails.
       }
+      if (!mounted.current || signal?.aborted) {
+        return;
+      }
       setDraft(latest);
       setTranscript(latest.transcript);
       setSavedTranscript(latest.transcript);
+      if (latest.status === "transcribing") {
+        await followTranscription(
+          latest,
+          signal ?? new AbortController().signal
+        );
+        return;
+      }
+      if (
+        latest.status === "ready" ||
+        latest.status === "expired" ||
+        latest.status === "submitted" ||
+        latest.status === "discarded"
+      ) {
+        setPhase("ready");
+        return;
+      }
       setPhase("failed");
       setError(
         caught instanceof Error
           ? `转写失败。录音仍可重试。${caught.message}`
           : "转写失败。录音仍可重试。"
       );
+    }
+  }
+
+  async function followTranscription(
+    current: VoiceDraft,
+    signal: AbortSignal
+  ): Promise<void> {
+    let latest = current;
+    let transientFailures = 0;
+    setPhase("transcribing");
+    setError("");
+    while (mounted.current && !signal.aborted) {
+      await wait(500, signal);
+      if (!mounted.current || signal.aborted) {
+        return;
+      }
+      try {
+        latest = await readVoiceDraft(current.id);
+        transientFailures = 0;
+      } catch (caught) {
+        if (
+          !mounted.current ||
+          signal.aborted ||
+          !isTransientPollError(caught)
+        ) {
+          if (!mounted.current || signal.aborted) {
+            return;
+          }
+          setDraft(latest);
+          setTranscript(latest.transcript);
+          setSavedTranscript(latest.transcript);
+          setPhase("failed");
+          setError(
+            caught instanceof Error
+              ? caught.message
+              : "无法读取转写进度。"
+          );
+          return;
+        }
+        transientFailures += 1;
+        if (transientFailures < 5) {
+          continue;
+        }
+        setPhase("failed");
+        setError("暂时无法读取转写进度，请稍后重试。");
+        return;
+      }
+      if (!mounted.current || signal.aborted) {
+        return;
+      }
+      setDraft(latest);
+      setTranscript(latest.transcript);
+      setSavedTranscript(latest.transcript);
+      if (latest.status === "transcribing") {
+        continue;
+      }
+      if (latest.status === "uploaded") {
+        await runTranscription(latest, signal);
+        return;
+      }
+      if (latest.status === "failed") {
+        setPhase("failed");
+        setError(
+          latest.lastError ?? "本地转写失败，可以重试同一录音。"
+        );
+        return;
+      }
+      setPhase("ready");
+      return;
     }
   }
 
@@ -309,7 +494,7 @@ export function Recorder({
       setPhase("ready");
       return;
     }
-    const text = transcript.trim();
+    const text = saved.transcript;
     const key = `${saved.id}:${text}`;
     const stableRequestId =
       answerRequestIds.current.get(key) ?? requestId("voice-answer");
@@ -332,6 +517,9 @@ export function Recorder({
   }
 
   async function discardAndSwitchToText(): Promise<void> {
+    generation.current += 1;
+    cancelRecorder();
+    setPending(null);
     if (draft && draft.status !== "submitted" && draft.status !== "discarded") {
       try {
         await discardVoiceDraft(draft.id);
@@ -351,6 +539,8 @@ export function Recorder({
     if (!draft || !window.confirm("放弃这段录音及其音频？")) {
       return;
     }
+    generation.current += 1;
+    cancelRecorder();
     try {
       await discardVoiceDraft(draft.id);
       setDraft(null);

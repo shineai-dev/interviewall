@@ -5,6 +5,7 @@ import {
   mkdtemp,
   readFile,
   rm,
+  stat,
   unlink,
   writeFile
 } from "node:fs/promises";
@@ -33,6 +34,9 @@ export const MAX_RECORDING_DURATION_MS = 10 * 60 * 1_000;
 export const DEFAULT_TRANSCRIPTION_TIMEOUT_MS = 45_000;
 export const MIN_TRANSCRIPTION_TIMEOUT_MS = 50;
 export const MAX_TRANSCRIPTION_TIMEOUT_MS = 120_000;
+export const DEFAULT_VOICE_SWEEP_INTERVAL_MS = 60_000;
+export const MAX_TRANSCRIPTION_RESPONSE_BYTES = 1024 * 1024;
+const AUDIO_CONVERSION_TIMEOUT_PADDING_MS = 5_000;
 
 const ALLOWED_AUDIO_TYPES = new Set([
   "audio/webm",
@@ -119,6 +123,9 @@ interface VoiceDraftRow {
   calibration_ms: number;
   confirmation_ms: number;
   last_error: string | null;
+  transcription_token: string | null;
+  transcription_claimed_at: number | null;
+  audio_delete_pending: number;
   recording_started_at: number | null;
   recording_stopped_at: number | null;
   upload_started_at: number | null;
@@ -133,6 +140,7 @@ interface VoiceDraftRow {
 
 interface PromptContextRow {
   prompt_id: string;
+  prompt_status: "awaiting" | "answered" | "skipped" | "unanswered";
   round_id: string;
   shown_at: number | null;
   prompt_paused_total_ms: number;
@@ -153,8 +161,14 @@ interface PauseRow {
 }
 
 interface PreparedVoiceAnswer {
+  text: string;
   timing: VoiceAnswerTiming;
-  audioFileNames: string[];
+  audioDrafts: AudioDeletionTarget[];
+}
+
+interface AudioDeletionTarget {
+  id: string;
+  fileName: string | null;
 }
 
 export interface VoiceDraftStoreOptions {
@@ -163,6 +177,8 @@ export interface VoiceDraftStoreOptions {
   settings: VoiceSettingsStore;
   now?: Clock;
   newId?: () => string;
+  sweepIntervalMs?: number;
+  beforeUploadCommit?: () => Promise<void>;
 }
 
 export type TranscriptionServiceErrorCode =
@@ -233,6 +249,175 @@ function normalizeContentType(value: unknown): string {
   return normalized;
 }
 
+function startsWithBytes(bytes: Uint8Array, signature: readonly number[]): boolean {
+  return signature.every((value, index) => bytes[index] === value);
+}
+
+function isStructurallyValidWav(bytes: Uint8Array): boolean {
+  if (
+    bytes.length < 44 ||
+    Buffer.from(bytes.subarray(0, 4)).toString("ascii") !== "RIFF" ||
+    Buffer.from(bytes.subarray(8, 12)).toString("ascii") !== "WAVE"
+  ) {
+    return false;
+  }
+  const view = Buffer.from(bytes);
+  const declaredSize = view.readUInt32LE(4);
+  if (declaredSize < 36 || declaredSize + 8 > bytes.length) {
+    return false;
+  }
+  let offset = 12;
+  let hasFormat = false;
+  let hasAudioData = false;
+  while (offset + 8 <= bytes.length) {
+    const chunkId = view.subarray(offset, offset + 4).toString("ascii");
+    const chunkSize = view.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkSize;
+    if (dataEnd > bytes.length) {
+      return false;
+    }
+    if (chunkId === "fmt ") {
+      if (chunkSize < 16) {
+        return false;
+      }
+      const format = view.readUInt16LE(dataStart);
+      const channels = view.readUInt16LE(dataStart + 2);
+      const sampleRate = view.readUInt32LE(dataStart + 4);
+      const blockAlign = view.readUInt16LE(dataStart + 12);
+      const bitsPerSample = view.readUInt16LE(dataStart + 14);
+      if (
+        (format !== 1 && format !== 0xfffe) ||
+        channels < 1 ||
+        sampleRate < 1 ||
+        blockAlign < 1 ||
+        bitsPerSample < 1
+      ) {
+        return false;
+      }
+      hasFormat = true;
+    } else if (chunkId === "data") {
+      if (chunkSize === 0) {
+        return false;
+      }
+      hasAudioData = true;
+    }
+    offset = dataEnd + (chunkSize % 2);
+  }
+  return hasFormat && hasAudioData;
+}
+
+function isStructurallyValidWebm(bytes: Uint8Array): boolean {
+  if (
+    bytes.length < 32 ||
+    !startsWithBytes(bytes, [0x1a, 0x45, 0xdf, 0xa3])
+  ) {
+    return false;
+  }
+  const view = Buffer.from(bytes);
+  return (
+    view.indexOf("webm", 4, "ascii") >= 0 &&
+    (view.indexOf("A_OPUS", 0, "ascii") >= 0 ||
+      view.indexOf("A_VORBIS", 0, "ascii") >= 0)
+  );
+}
+
+function isStructurallyValidOgg(bytes: Uint8Array): boolean {
+  if (
+    bytes.length < 28 ||
+    Buffer.from(bytes.subarray(0, 4)).toString("ascii") !== "OggS"
+  ) {
+    return false;
+  }
+  const segmentCount = bytes[26]!;
+  const segmentTableEnd = 27 + segmentCount;
+  if (segmentTableEnd > bytes.length) {
+    return false;
+  }
+  let payloadBytes = 0;
+  for (let index = 0; index < segmentCount; index += 1) {
+    payloadBytes += bytes[27 + index]!;
+  }
+  if (payloadBytes === 0 || segmentTableEnd + payloadBytes > bytes.length) {
+    return false;
+  }
+  const packet = Buffer.from(bytes.subarray(segmentTableEnd)).toString(
+    "latin1"
+  );
+  return packet.includes("OpusHead") || packet.includes("\u0001vorbis");
+}
+
+function isStructurallyValidMp4(bytes: Uint8Array): boolean {
+  if (bytes.length < 12) {
+    return false;
+  }
+  const view = Buffer.from(bytes);
+  const boxSize = view.readUInt32BE(0);
+  return (
+    boxSize >= 12 &&
+    boxSize <= bytes.length &&
+    view.subarray(4, 8).toString("ascii") === "ftyp"
+  );
+}
+
+function assertAudioContainer(bytes: Uint8Array, contentType: string): void {
+  let valid = false;
+  if (contentType === "audio/wav" || contentType === "audio/x-wav") {
+    valid = isStructurallyValidWav(bytes);
+  } else if (contentType === "audio/webm") {
+    valid = isStructurallyValidWebm(bytes);
+  } else if (contentType === "audio/ogg") {
+    valid = isStructurallyValidOgg(bytes);
+  } else if (contentType === "audio/mp4") {
+    valid = isStructurallyValidMp4(bytes);
+  } else if (contentType === "audio/mpeg" || contentType === "audio/mp3") {
+    valid =
+      (bytes.length >= 3 &&
+        Buffer.from(bytes.subarray(0, 3)).toString("ascii") === "ID3") ||
+      (bytes.length >= 2 &&
+        bytes[0] === 0xff &&
+        (bytes[1]! & 0xe0) === 0xe0);
+  }
+  if (!valid) {
+    throw new TranscriptionServiceError(
+      415,
+      "VOICE_FORMAT_UNSUPPORTED",
+      "Audio bytes do not match the declared recording format"
+    );
+  }
+}
+
+function validateStandardWav(bytes: Uint8Array): void {
+  if (
+    bytes.length < 44 ||
+    Buffer.from(bytes.subarray(0, 4)).toString("ascii") !== "RIFF" ||
+    Buffer.from(bytes.subarray(8, 12)).toString("ascii") !== "WAVE"
+  ) {
+    throw new Error("Converted audio is not a WAV container");
+  }
+  const view = Buffer.from(bytes);
+  const channels = view.readUInt16LE(22);
+  const sampleRate = view.readUInt32LE(24);
+  const byteRate = view.readUInt32LE(28);
+  const bitsPerSample = view.readUInt16LE(34);
+  const dataSize = view.readUInt32LE(40);
+  if (
+    channels !== 1 ||
+    sampleRate !== 16_000 ||
+    byteRate !== 32_000 ||
+    bitsPerSample !== 16
+  ) {
+    throw new Error("Converted audio is not 16 kHz mono PCM");
+  }
+  const durationMs = (dataSize / byteRate) * 1_000;
+  if (
+    dataSize > bytes.length - 44 ||
+    durationMs > MAX_RECORDING_DURATION_MS + 1_000
+  ) {
+    throw new Error("Converted audio exceeds the recording duration limit");
+  }
+}
+
 function normalizeLanguage(value: unknown): string {
   assertNonEmpty(value, "language");
   const language = value.trim();
@@ -260,6 +445,55 @@ function normalizeTimeout(value: unknown): number {
     );
   }
   return value;
+}
+
+async function convertAudioToStandardWav(input: {
+  inputPath: string;
+  outputPath: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const ffmpeg = process.env.INTERVIEWALL_FFMPEG_PATH?.trim() || "ffmpeg";
+  const conversionTimeoutMs = Math.max(
+    5_000,
+    Math.min(input.timeoutMs, 30_000)
+  );
+  await execFileAsync(
+    ffmpeg,
+    [
+      "-nostdin",
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      input.inputPath,
+      "-map_metadata",
+      "-1",
+      "-vn",
+      "-t",
+      "600",
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      "-c:a",
+      "pcm_s16le",
+      "-f",
+      "wav",
+      input.outputPath
+    ],
+    {
+      maxBuffer: 2 * 1024 * 1024,
+      signal: input.signal,
+      timeout: conversionTimeoutMs + AUDIO_CONVERSION_TIMEOUT_PADDING_MS,
+      windowsHide: true
+    }
+  );
+  const outputStat = await stat(input.outputPath);
+  if (outputStat.size <= 0 || outputStat.size > MAX_AUDIO_BYTES) {
+    throw new Error("Converted audio exceeds the audio byte limit");
+  }
+  validateStandardWav(await readFile(input.outputPath));
 }
 
 function normalizeLoopbackEndpoint(value: unknown): string {
@@ -542,6 +776,7 @@ export async function transcribeSystemSpeechFile(input: {
   inputPath: string;
   language: string;
   timeoutMs: number;
+  signal?: AbortSignal;
 }): Promise<string> {
   const language = normalizeLanguage(input.language);
   const timeoutMs = normalizeTimeout(input.timeoutMs);
@@ -551,28 +786,12 @@ export async function transcribeSystemSpeechFile(input: {
   const outputPath = join(directory, "recognized.json");
   try {
     await writeFile(scriptPath, SYSTEM_SPEECH_SCRIPT, "utf8");
-    const ffmpeg = process.env.INTERVIEWALL_FFMPEG_PATH?.trim() || "ffmpeg";
-    await execFileAsync(
-      ffmpeg,
-      [
-        "-nostdin",
-        "-y",
-        "-i",
-        input.inputPath,
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "pcm_s16le",
-        wavPath
-      ],
-      {
-        maxBuffer: 2 * 1024 * 1024,
-        timeout: timeoutMs,
-        windowsHide: true
-      }
-    );
+    await convertAudioToStandardWav({
+      inputPath: input.inputPath,
+      outputPath: wavPath,
+      timeoutMs,
+      signal: input.signal
+    });
     const powershell =
       process.env.INTERVIEWALL_POWERSHELL_PATH?.trim() || "powershell.exe";
     await execFileAsync(
@@ -581,8 +800,6 @@ export async function transcribeSystemSpeechFile(input: {
         "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
         "-File",
         scriptPath,
         "-WavePath",
@@ -594,6 +811,7 @@ export async function transcribeSystemSpeechFile(input: {
       ],
       {
         maxBuffer: 2 * 1024 * 1024,
+        signal: input.signal,
         timeout: timeoutMs + 5_000,
         windowsHide: true
       }
@@ -614,12 +832,39 @@ export async function transcribeSystemSpeechFile(input: {
   }
 }
 
+async function readBoundedResponse(response: Response): Promise<Uint8Array> {
+  if (!response.body) {
+    return new Uint8Array();
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_TRANSCRIPTION_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error("Whisper response exceeded 1 MiB");
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+
 export async function transcribeWithWhisperHttp(input: {
   endpoint: string;
   bytes: Uint8Array;
   contentType: string;
   language: string;
   timeoutMs: number;
+  signal?: AbortSignal;
 }): Promise<string> {
   const endpoint = normalizeLoopbackEndpoint(input.endpoint);
   const contentType = normalizeContentType(input.contentType);
@@ -635,18 +880,30 @@ export async function transcribeWithWhisperHttp(input: {
   form.append("temperature", "0");
   form.append("language", language);
 
+  if (input.signal?.aborted) {
+    throw new DOMException(
+      "Whisper HTTP transcription was cancelled",
+      "AbortError"
+    );
+  }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const abortFromCaller = () => {
+    controller.abort(input.signal?.reason);
+  };
+  input.signal?.addEventListener("abort", abortFromCaller, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     const response = await fetch(endpoint, {
       body: form,
       method: "POST",
+      redirect: "error",
       signal: controller.signal
     });
-    const raw = await response.text();
-    if (raw.length > 1024 * 1024) {
-      throw new Error("Whisper response exceeded 1 MiB");
-    }
+    const raw = new TextDecoder().decode(await readBoundedResponse(response));
     if (!response.ok) {
       throw new Error(`Whisper HTTP returned ${response.status}`);
     }
@@ -666,10 +923,7 @@ export async function transcribeWithWhisperHttp(input: {
     }
     return (parsed as { text: string }).text;
   } catch (error) {
-    if (
-      controller.signal.aborted ||
-      (error instanceof Error && error.name === "AbortError")
-    ) {
+    if (timedOut) {
       throw new TranscriptionTimeoutError(
         "Whisper HTTP transcription timeout"
       );
@@ -677,6 +931,7 @@ export async function transcribeWithWhisperHttp(input: {
     throw error;
   } finally {
     clearTimeout(timer);
+    input.signal?.removeEventListener("abort", abortFromCaller);
   }
 }
 
@@ -685,6 +940,16 @@ export class VoiceDraftStore {
   private readonly newId: () => string;
   private readonly audioDirectory: string;
   private readonly activeTranscriptions = new Map<string, Promise<VoiceDraft>>();
+  private readonly transcriptionControllers = new Map<
+    string,
+    AbortController
+  >();
+  private readonly sweepIntervalMs: number;
+  private readonly beforeUploadCommit:
+    | (() => Promise<void>)
+    | undefined;
+  private sweepTimer: ReturnType<typeof setInterval> | undefined;
+  private closed = false;
 
   constructor(
     private readonly database: LocalDatabase,
@@ -695,24 +960,52 @@ export class VoiceDraftStore {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
     this.audioDirectory = join(options.dataDir, "voice-audio");
+    this.sweepIntervalMs =
+      options.sweepIntervalMs ?? DEFAULT_VOICE_SWEEP_INTERVAL_MS;
+    this.beforeUploadCommit = options.beforeUploadCommit;
+  }
+
+  async start(): Promise<void> {
+    if (this.closed) {
+      throw new Error("Voice draft store is closed");
+    }
+    await this.cleanupExpired();
+    await this.recoverInterruptedTranscriptions();
+    await this.retryPendingAudioDeletion();
+    if (this.sweepIntervalMs > 0 && !this.sweepTimer) {
+      this.sweepTimer = setInterval(() => {
+        void this.sweep().catch(() => undefined);
+      }, this.sweepIntervalMs);
+      this.sweepTimer.unref();
+    }
+  }
+
+  async sweep(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    await this.cleanupExpired();
+    await this.retryPendingAudioDeletion();
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+    for (const controller of this.transcriptionControllers.values()) {
+      controller.abort();
+    }
+    await Promise.allSettled(this.activeTranscriptions.values());
   }
 
   async cleanupExpired(): Promise<void> {
     const now = readClock(this.now);
-    const expired = this.database.transaction((database) => {
-      const rows = database
-        .prepare(`
-          SELECT id, audio_file_name
-          FROM voice_drafts
-          WHERE owner_id = ?
-            AND audio_available = 1
-            AND expires_at <= ?
-            AND status NOT IN ('submitted', 'discarded')
-        `)
-        .all(this.ownerId, now) as Array<{
-        id: string;
-        audio_file_name: string | null;
-      }>;
+    this.database.transaction((database) => {
       database
         .prepare(`
           UPDATE voice_drafts
@@ -720,6 +1013,12 @@ export class VoiceDraftStore {
             audio_available = 0,
             status = 'expired',
             revision = revision + 1,
+            transcription_token = NULL,
+            transcription_claimed_at = NULL,
+            audio_delete_pending = CASE
+              WHEN audio_file_name IS NOT NULL THEN 1
+              ELSE audio_delete_pending
+            END,
             updated_at = ?
           WHERE owner_id = ?
             AND audio_available = 1
@@ -727,13 +1026,8 @@ export class VoiceDraftStore {
             AND status NOT IN ('submitted', 'discarded')
         `)
         .run(now, this.ownerId, now);
-      return rows;
     });
-    await Promise.all(
-      expired.map((row) =>
-        this.removeAudio(row.audio_file_name).catch(() => undefined)
-      )
-    );
+    await this.retryPendingAudioDeletion();
   }
 
   async uploadRecording(input: UploadRecordingInput): Promise<{
@@ -752,6 +1046,7 @@ export class VoiceDraftStore {
         `Recording must be between 1 and ${MAX_AUDIO_BYTES} bytes`
       );
     }
+    assertAudioContainer(bytes, contentType);
     if (
       typeof input.recordingDurationMs !== "number" ||
       !Number.isFinite(input.recordingDurationMs) ||
@@ -812,37 +1107,11 @@ export class VoiceDraftStore {
       };
     }
 
-    const prompt = this.requirePrompt(
+    this.assertAnswerablePrompt(
       this.database.connection,
       input.roundId,
       input.promptId
     );
-    if (
-      prompt.round_status === "ended" ||
-      prompt.round_status === "paused" ||
-      prompt.round_status === "generating" ||
-      prompt.round_status === "needs_retry"
-    ) {
-      throw new TranscriptionServiceError(
-        409,
-        "VOICE_DRAFT_NOT_CURRENT",
-        "Recordings can only be uploaded for an answerable current prompt"
-      );
-    }
-    if (prompt.current_prompt_id !== input.promptId) {
-      throw new TranscriptionServiceError(
-        409,
-        "VOICE_DRAFT_NOT_CURRENT",
-        "The prompt is no longer current"
-      );
-    }
-    if (prompt.shown_at === null) {
-      throw new TranscriptionServiceError(
-        409,
-        "VOICE_DRAFT_NOT_CURRENT",
-        "The prompt must be shown before recording"
-      );
-    }
 
     const draftId = `voice_${this.newId()}`;
     const fileName = `${draftId}${AUDIO_EXTENSIONS[contentType]}`;
@@ -850,6 +1119,7 @@ export class VoiceDraftStore {
     await mkdir(this.audioDirectory, { recursive: true });
     await writeFile(audioPath, bytes, { flag: "wx" });
     try {
+      await this.beforeUploadCommit?.();
       const stored = this.database.transaction((database) => {
         const duplicate = database
           .prepare(`
@@ -871,11 +1141,16 @@ export class VoiceDraftStore {
             duplicate: true
           };
         }
+        const currentPrompt = this.assertAnswerablePrompt(
+          database,
+          input.roundId,
+          input.promptId
+        );
         const recordingStartWaitMs = elapsedWithoutPauses(
           database,
           input.promptId,
           this.ownerId,
-          prompt.shown_at!,
+          currentPrompt.shown_at!,
           normalizedTiming.recordingStartedAt
         );
         const uploadMs = Math.max(
@@ -1032,7 +1307,7 @@ export class VoiceDraftStore {
         );
       }
       const now = readClock(this.now);
-      const prompt = this.requirePrompt(
+      this.requirePrompt(
         database,
         draft.round_id,
         draft.prompt_id
@@ -1054,30 +1329,49 @@ export class VoiceDraftStore {
             revision = revision + 1,
             calibration_ms = ?,
             last_saved_at = ?,
+            transcription_token = NULL,
+            transcription_claimed_at = NULL,
+            expires_at = CASE
+              WHEN audio_available = 1 THEN ?
+              ELSE expires_at
+            END,
             updated_at = ?
           WHERE id = ? AND owner_id = ?
         `)
         .run(
-          input.text.trim(),
+          input.text,
           calibrationMs,
           now,
+          now + AUDIO_DRAFT_TTL_MS,
           now,
           draftId,
           this.ownerId
         );
-      void prompt;
       return mapDraft(this.requireDraft(database, draftId));
     });
   }
 
   async transcribe(draftId: string): Promise<VoiceDraft> {
     assertNonEmpty(draftId, "draftId");
+    if (this.closed) {
+      throw new TranscriptionServiceError(
+        409,
+        "VOICE_DRAFT_CONFLICT",
+        "Voice draft store is closed"
+      );
+    }
     const existing = this.activeTranscriptions.get(draftId);
     if (existing) {
       return existing;
     }
-    const operation = this.runTranscription(draftId).finally(() => {
+    const controller = new AbortController();
+    this.transcriptionControllers.set(draftId, controller);
+    const operation = this.runTranscription(
+      draftId,
+      controller.signal
+    ).finally(() => {
       this.activeTranscriptions.delete(draftId);
+      this.transcriptionControllers.delete(draftId);
     });
     this.activeTranscriptions.set(draftId, operation);
     return operation;
@@ -1103,13 +1397,19 @@ export class VoiceDraftStore {
             status = 'discarded',
             audio_available = 0,
             revision = revision + 1,
+            transcription_token = NULL,
+            transcription_claimed_at = NULL,
+            audio_delete_pending = CASE
+              WHEN audio_file_name IS NOT NULL THEN 1
+              ELSE audio_delete_pending
+            END,
             updated_at = ?
           WHERE id = ? AND owner_id = ?
         `)
         .run(now, draftId, this.ownerId);
       return this.requireDraft(database, draftId);
     });
-    await this.removeAudio(result.audio_file_name);
+    await this.retryPendingAudioDeletion(result.id);
     return mapDraft(result);
   }
 
@@ -1148,11 +1448,11 @@ export class VoiceDraftStore {
         "Voice draft was discarded"
       );
     }
-    if (input.text.trim() !== draft.transcript.trim()) {
+    if (input.text !== draft.transcript) {
       throw new TranscriptionServiceError(
         409,
         "VOICE_DRAFT_CONFLICT",
-        "Save the edited transcript before submitting the voice answer"
+        "Submit the canonical saved transcript without changing its text"
       );
     }
     if (draft.transcript.trim().length === 0) {
@@ -1196,9 +1496,12 @@ export class VoiceDraftStore {
       draft.last_saved_at ?? draft.transcribed_at ?? draft.uploaded_at,
       now
     );
-    const audioFileNames = new Set<string>();
-    if (draft.audio_file_name && draft.audio_available === 1) {
-      audioFileNames.add(draft.audio_file_name);
+    const audioDrafts = new Map<string, AudioDeletionTarget>();
+    if (draft.audio_file_name) {
+      audioDrafts.set(draft.id, {
+        id: draft.id,
+        fileName: draft.audio_file_name
+      });
     }
     const siblings = database
       .prepare(`
@@ -1219,8 +1522,11 @@ export class VoiceDraftStore {
       audio_available: number;
     }>;
     for (const sibling of siblings) {
-      if (sibling.audio_available === 1 && sibling.audio_file_name) {
-        audioFileNames.add(sibling.audio_file_name);
+      if (sibling.audio_file_name) {
+        audioDrafts.set(sibling.id, {
+          id: sibling.id,
+          fileName: sibling.audio_file_name
+        });
       }
     }
     database
@@ -1232,10 +1538,16 @@ export class VoiceDraftStore {
           confirmation_ms = ?,
           submitted_at = ?,
           revision = revision + 1,
+          transcription_token = NULL,
+          transcription_claimed_at = NULL,
+          audio_delete_pending = CASE
+            WHEN audio_file_name IS NOT NULL THEN 1
+            ELSE audio_delete_pending
+          END,
           updated_at = ?
         WHERE id = ? AND owner_id = ?
       `)
-      .run(now, now, now, input.draftId, this.ownerId);
+      .run(confirmationMs, now, now, input.draftId, this.ownerId);
     database
       .prepare(`
         UPDATE voice_drafts
@@ -1243,6 +1555,12 @@ export class VoiceDraftStore {
           status = 'discarded',
           audio_available = 0,
           revision = revision + 1,
+          transcription_token = NULL,
+          transcription_claimed_at = NULL,
+          audio_delete_pending = CASE
+            WHEN audio_file_name IS NOT NULL THEN 1
+            ELSE audio_delete_pending
+          END,
           updated_at = ?
         WHERE owner_id = ? AND round_id = ? AND prompt_id = ?
           AND id <> ?
@@ -1250,6 +1568,7 @@ export class VoiceDraftStore {
       `)
       .run(now, this.ownerId, input.roundId, input.promptId, input.draftId);
     return {
+      text: draft.transcript,
       timing: {
         mode: "voice",
         recordingStartWaitMs: draft.recording_start_wait_ms,
@@ -1261,7 +1580,7 @@ export class VoiceDraftStore {
         pausedMs,
         totalMs
       },
-      audioFileNames: [...audioFileNames]
+      audioDrafts: [...audioDrafts.values()]
     };
   }
 
@@ -1270,16 +1589,17 @@ export class VoiceDraftStore {
     roundId: string,
     promptId: string,
     now: number
-  ): string[] {
+  ): AudioDeletionTarget[] {
     const rows = database
       .prepare(`
-        SELECT audio_file_name
+        SELECT id, audio_file_name
         FROM voice_drafts
         WHERE owner_id = ? AND round_id = ? AND prompt_id = ?
           AND status NOT IN ('submitted', 'discarded')
           AND audio_available = 1
       `)
       .all(this.ownerId, roundId, promptId) as Array<{
+      id: string;
       audio_file_name: string | null;
     }>;
     database
@@ -1289,28 +1609,105 @@ export class VoiceDraftStore {
           status = 'discarded',
           audio_available = 0,
           revision = revision + 1,
+          transcription_token = NULL,
+          transcription_claimed_at = NULL,
+          audio_delete_pending = CASE
+            WHEN audio_file_name IS NOT NULL THEN 1
+            ELSE audio_delete_pending
+          END,
           updated_at = ?
         WHERE owner_id = ? AND round_id = ? AND prompt_id = ?
           AND status NOT IN ('submitted', 'discarded')
       `)
       .run(now, this.ownerId, roundId, promptId);
-    return rows.flatMap((row) =>
-      row.audio_file_name ? [row.audio_file_name] : []
-    );
+    return rows.map((row) => ({
+      fileName: row.audio_file_name,
+      id: row.id
+    }));
   }
 
-  async finalizeAudioDeletion(fileNames: readonly string[]): Promise<void> {
+  async finalizeAudioDeletion(
+    audioDrafts: readonly AudioDeletionTarget[]
+  ): Promise<void> {
     await Promise.all(
-      fileNames.map((fileName) =>
-        this.removeAudio(fileName).catch(() => undefined)
+      audioDrafts.map((audio) =>
+        this.retryPendingAudioDeletion(audio.id)
       )
     );
   }
 
-  private async runTranscription(draftId: string): Promise<VoiceDraft> {
+  private async retryPendingAudioDeletion(
+    draftId?: string
+  ): Promise<void> {
+    const rows = this.database.connection
+      .prepare(`
+        SELECT id, audio_file_name
+        FROM voice_drafts
+        WHERE owner_id = ?
+          AND audio_delete_pending = 1
+          ${draftId ? "AND id = ?" : ""}
+      `)
+      .all(
+        ...(draftId
+          ? [this.ownerId, draftId]
+          : [this.ownerId])
+      ) as Array<{ id: string; audio_file_name: string | null }>;
+    await Promise.all(
+      rows.map(async (row) => {
+        try {
+          await this.removeAudio(row.audio_file_name);
+        } catch {
+          return;
+        }
+        this.database.transaction((database) => {
+          database
+            .prepare(`
+              UPDATE voice_drafts
+              SET
+                audio_delete_pending = 0,
+                audio_file_name = NULL
+              WHERE id = ? AND owner_id = ?
+                AND audio_delete_pending = 1
+            `)
+            .run(row.id, this.ownerId);
+        });
+      })
+    );
+  }
+
+  private recoverInterruptedTranscriptions(): void {
+    const now = readClock(this.now);
+    this.database.transaction((database) => {
+      database
+        .prepare(`
+          UPDATE voice_drafts
+          SET
+            status = 'failed',
+            revision = revision + 1,
+            last_error = ?,
+            transcription_token = NULL,
+            transcription_claimed_at = NULL,
+            updated_at = ?
+          WHERE owner_id = ? AND status = 'transcribing'
+        `)
+        .run(
+          "Transcription was interrupted; retry the same recording",
+          now,
+          this.ownerId
+        );
+    });
+  }
+
+  private async runTranscription(
+    draftId: string,
+    signal: AbortSignal
+  ): Promise<VoiceDraft> {
     await this.cleanupExpired();
     const initial = this.requireDraft(this.database.connection, draftId);
-    if (initial.status === "expired" || initial.expires_at <= readClock(this.now)) {
+    if (
+      initial.status === "expired" ||
+      initial.expires_at <= readClock(this.now)
+    ) {
       await this.cleanupExpired();
       throw new TranscriptionServiceError(
         410,
@@ -1325,7 +1722,11 @@ export class VoiceDraftStore {
         "Recording audio is no longer available"
       );
     }
-    if (initial.status === "submitted" || initial.status === "discarded") {
+    if (
+      initial.status === "submitted" ||
+      initial.status === "discarded" ||
+      initial.status === "ready"
+    ) {
       throw new TranscriptionServiceError(
         409,
         "VOICE_DRAFT_CONFLICT",
@@ -1334,17 +1735,48 @@ export class VoiceDraftStore {
     }
 
     const startedAt = readClock(this.now);
-    this.database.transaction((database) => {
-      database
+    const transcriptionToken = `asr_${this.newId()}`;
+    const claimedRevision = this.database.transaction((database) => {
+      const claimed = database
         .prepare(`
           UPDATE voice_drafts
-          SET status = 'transcribing', last_error = NULL, revision = revision + 1,
-              updated_at = ?
-          WHERE id = ? AND owner_id = ?
+          SET
+            status = 'transcribing',
+            last_error = NULL,
+            revision = revision + 1,
+            transcription_token = ?,
+            transcription_claimed_at = ?,
+            expires_at = ?,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ? AND revision = ?
+            AND status IN ('uploaded', 'failed')
+            AND audio_available = 1
         `)
-        .run(startedAt, draftId, this.ownerId);
+        .run(
+          transcriptionToken,
+          startedAt,
+          startedAt + AUDIO_DRAFT_TTL_MS,
+          startedAt,
+          draftId,
+          this.ownerId,
+          initial.revision
+        );
+      if (Number(claimed.changes) !== 1) {
+        throw new TranscriptionServiceError(
+          409,
+          "VOICE_DRAFT_CONFLICT",
+          "Another client already claimed transcription for this draft",
+          {
+            currentDraft: mapDraft(
+              this.requireDraft(database, draftId)
+            )
+          }
+        );
+      }
+      return initial.revision + 1;
     });
 
+    let conversionDirectory: string | undefined;
     try {
       const settings = this.settings.read();
       let transcript: string;
@@ -1352,16 +1784,29 @@ export class VoiceDraftStore {
         transcript = await transcribeSystemSpeechFile({
           inputPath: join(this.audioDirectory, initial.audio_file_name),
           language: settings.language,
+          signal,
           timeoutMs: settings.timeoutMs
         });
       } else if (settings.endpoint) {
+        conversionDirectory = await mkdtemp(
+          join(tmpdir(), "interviewall-whisper-wav-")
+        );
+        const wavPath = join(conversionDirectory, "recording.wav");
+        await convertAudioToStandardWav({
+          inputPath: join(
+            this.audioDirectory,
+            initial.audio_file_name
+          ),
+          outputPath: wavPath,
+          signal,
+          timeoutMs: settings.timeoutMs
+        });
         transcript = await transcribeWithWhisperHttp({
           endpoint: settings.endpoint,
-          bytes: await readFile(
-            join(this.audioDirectory, initial.audio_file_name)
-          ),
-          contentType: initial.content_type,
+          bytes: await readFile(wavPath),
+          contentType: "audio/wav",
           language: settings.language,
+          signal,
           timeoutMs: settings.timeoutMs
         });
       } else {
@@ -1369,7 +1814,7 @@ export class VoiceDraftStore {
       }
       const completedAt = readClock(this.now);
       return this.database.transaction((database) => {
-        database
+        const completed = database
           .prepare(`
             UPDATE voice_drafts
             SET
@@ -1381,20 +1826,44 @@ export class VoiceDraftStore {
               transcribed_at = ?,
               last_saved_at = NULL,
               last_error = NULL,
+              transcription_token = NULL,
+              transcription_claimed_at = NULL,
+              expires_at = ?,
               updated_at = ?
             WHERE id = ? AND owner_id = ?
+              AND status = 'transcribing'
+              AND transcription_token = ?
+              AND revision = ?
           `)
           .run(
             transcript.trim(),
             Math.max(0, completedAt - startedAt),
             completedAt,
+            completedAt + AUDIO_DRAFT_TTL_MS,
             completedAt,
             draftId,
-            this.ownerId
+            this.ownerId,
+            transcriptionToken,
+            claimedRevision
           );
+        if (Number(completed.changes) !== 1) {
+          throw new TranscriptionServiceError(
+            409,
+            "VOICE_DRAFT_CONFLICT",
+            "The voice draft changed before transcription completed",
+            {
+              currentDraft: mapDraft(
+                this.requireDraft(database, draftId)
+              )
+            }
+          );
+        }
         return mapDraft(this.requireDraft(database, draftId));
       });
     } catch (error) {
+      if (error instanceof TranscriptionServiceError) {
+        throw error;
+      }
       const completedAt = readClock(this.now);
       const timeout =
         error instanceof TranscriptionTimeoutError ||
@@ -1403,7 +1872,7 @@ export class VoiceDraftStore {
         ? "Transcription timeout; retry the same recording"
         : "Local transcription failed; retry the same recording";
       this.database.transaction((database) => {
-        database
+        const failed = database
           .prepare(`
             UPDATE voice_drafts
             SET
@@ -1411,16 +1880,37 @@ export class VoiceDraftStore {
               revision = revision + 1,
               transcription_ms = ?,
               last_error = ?,
+              transcription_token = NULL,
+              transcription_claimed_at = NULL,
+              expires_at = ?,
               updated_at = ?
             WHERE id = ? AND owner_id = ?
+              AND status = 'transcribing'
+              AND transcription_token = ?
+              AND revision = ?
           `)
           .run(
             Math.max(0, completedAt - startedAt),
             message,
+            completedAt + AUDIO_DRAFT_TTL_MS,
             completedAt,
             draftId,
-            this.ownerId
+            this.ownerId,
+            transcriptionToken,
+            claimedRevision
           );
+        if (Number(failed.changes) !== 1) {
+          throw new TranscriptionServiceError(
+            409,
+            "VOICE_DRAFT_CONFLICT",
+            "The voice draft changed before transcription failed",
+            {
+              currentDraft: mapDraft(
+                this.requireDraft(database, draftId)
+              )
+            }
+          );
+        }
       });
       throw new TranscriptionServiceError(
         timeout ? 504 : 502,
@@ -1428,6 +1918,13 @@ export class VoiceDraftStore {
         message,
         { currentDraft: mapDraft(this.requireDraft(this.database.connection, draftId)) }
       );
+    } finally {
+      if (conversionDirectory) {
+        await rm(conversionDirectory, {
+          force: true,
+          recursive: true
+        }).catch(() => undefined);
+      }
     }
   }
 
@@ -1452,6 +1949,45 @@ export class VoiceDraftStore {
     return row;
   }
 
+  private assertAnswerablePrompt(
+    database: LocalDatabase["connection"],
+    roundId: string,
+    promptId: string
+  ): PromptContextRow {
+    const prompt = this.requirePrompt(database, roundId, promptId);
+    if (
+      prompt.round_status === "ended" ||
+      prompt.round_status === "paused" ||
+      prompt.round_status === "generating" ||
+      prompt.round_status === "needs_retry" ||
+      prompt.prompt_paused_at !== null
+    ) {
+      throw new TranscriptionServiceError(
+        409,
+        "VOICE_DRAFT_NOT_CURRENT",
+        "Recordings can only be uploaded for an unpaused answerable prompt"
+      );
+    }
+    if (
+      prompt.current_prompt_id !== promptId ||
+      prompt.prompt_status !== "awaiting"
+    ) {
+      throw new TranscriptionServiceError(
+        409,
+        "VOICE_DRAFT_NOT_CURRENT",
+        "The prompt is no longer answerable"
+      );
+    }
+    if (prompt.shown_at === null) {
+      throw new TranscriptionServiceError(
+        409,
+        "VOICE_DRAFT_NOT_CURRENT",
+        "The prompt must be shown before recording"
+      );
+    }
+    return prompt;
+  }
+
   private requirePrompt(
     database: LocalDatabase["connection"],
     roundId: string,
@@ -1461,6 +1997,7 @@ export class VoiceDraftStore {
       .prepare(`
         SELECT
           prompt.id AS prompt_id,
+          prompt.status AS prompt_status,
           prompt.round_id,
           prompt.shown_at,
           prompt.prompt_paused_total_ms,
@@ -1536,9 +2073,11 @@ export function createVoiceDraftStore(
     options.ownerId,
     options.settings,
     {
+      beforeUploadCommit: options.beforeUploadCommit,
       dataDir: options.dataDir,
       now: options.now,
-      newId: options.newId
+      newId: options.newId,
+      sweepIntervalMs: options.sweepIntervalMs
     }
   );
 }

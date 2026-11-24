@@ -171,8 +171,6 @@ async function runPowerShell(
     "-NoLogo",
     "-NoProfile",
     "-NonInteractive",
-    "-ExecutionPolicy",
-    "Bypass",
     "-EncodedCommand",
     encodedPowerShell(script)
   ];

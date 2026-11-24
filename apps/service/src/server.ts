@@ -45,6 +45,7 @@ export interface StartServerOptions {
   providerTimeoutMs?: number;
   now?: Clock;
   newId?: () => string;
+  voiceSweepIntervalMs?: number;
 }
 
 export interface LocalServer {
@@ -137,9 +138,10 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     newId: options.newId,
     now: options.now,
     ownerId: LOCAL_OWNER_ID,
-    settings: voiceSettings
+    settings: voiceSettings,
+    sweepIntervalMs: options.voiceSweepIntervalMs
   });
-  await voiceDrafts.cleanupExpired();
+  await voiceDrafts.start();
   const providerGateway = new ProviderGateway({
     commandResolver: options.commandResolver,
     dataDir: options.dataDir,
@@ -242,6 +244,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     await optimization.close();
     await reports.close();
     await rounds.close();
+    await voiceDrafts.close();
     await providerGateway.close();
     database.close();
     throw error;
@@ -265,6 +268,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
         await optimization.close();
         await reports.close();
         await rounds.close();
+        await voiceDrafts.close();
         await providerGateway.close();
         await recovery;
         await reportRecovery;

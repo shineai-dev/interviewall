@@ -1,8 +1,20 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  rmdir,
+  stat,
+  writeFile
+} from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type {
@@ -21,9 +33,16 @@ import type {
 } from "../packages/contracts/src/index.js";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
 import {
+  AUDIO_DRAFT_TTL_MS,
   MAX_AUDIO_BYTES,
-  transcribeSystemSpeechFile
+  TranscriptionServiceError,
+  createVoiceDraftStore,
+  createVoiceSettingsStore,
+  transcribeSystemSpeechFile,
+  transcribeWithWhisperHttp
 } from "../apps/service/src/transcription.js";
+import { openLocalDatabase } from "../apps/service/src/db.js";
+import { resolveWorkspaceIdentity } from "../apps/service/src/workspace.js";
 
 interface HttpResponse {
   status: number;
@@ -40,12 +59,20 @@ interface WhisperFixture {
   }>;
 }
 
+interface WhisperFixtureResponse {
+  status: number;
+  text?: string;
+  body?: string;
+  headers?: Record<string, string>;
+}
+
 const WINDOWS_ASR_SAMPLE =
   "C:/Users/developer/AppData/Local/Temp/interviewall-asr-example/sample-16k.wav";
 
 const servers = new Set<LocalServer>();
 const fixtures = new Set<WhisperFixture>();
 const directories: string[] = [];
+const execFileAsync = promisify(execFile);
 let requestSequence = 0;
 
 function nextRequestId(prefix: string): string {
@@ -91,13 +118,15 @@ async function startWorkspace(
   dataDir: string,
   options: {
     now?: () => number;
+    voiceSweepIntervalMs?: number;
   } = {}
 ): Promise<LocalServer> {
   const server = await startServer({
     dataDir,
     modelGateway: new SyntheticInterviewModel(),
     now: options.now,
-    port: 0
+    port: 0,
+    voiceSweepIntervalMs: options.voiceSweepIntervalMs
   });
   servers.add(server);
   return server;
@@ -197,10 +226,54 @@ function syntheticWav(durationMs = 400): Buffer {
   return buffer;
 }
 
+async function syntheticWebm(durationMs = 400): Promise<Buffer> {
+  const directory = await mkdtemp(join(tmpdir(), "interviewall-webm-"));
+  directories.push(directory);
+  const inputPath = join(directory, "input.wav");
+  const outputPath = join(directory, "output.webm");
+  await writeFile(inputPath, syntheticWav(durationMs));
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-nostdin",
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      inputPath,
+      "-c:a",
+      "libopus",
+      "-f",
+      "webm",
+      outputPath
+    ],
+    {
+      maxBuffer: 2 * 1024 * 1024,
+      timeout: 30_000,
+      windowsHide: true
+    }
+  );
+  return readFile(outputPath);
+}
+
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("Timed out waiting for the expected test state");
+}
+
 async function startWhisperFixture(
   responseForCall: (
     callIndex: number
-  ) => Promise<{ status: number; text?: string }>
+  ) => Promise<WhisperFixtureResponse>
 ): Promise<WhisperFixture> {
   const requests: WhisperFixture["requests"] = [];
   const server = createServer((request, response) => {
@@ -215,12 +288,14 @@ async function startWhisperFixture(
       void responseForCall(requests.length - 1)
         .then((result) => {
           response.writeHead(result.status, {
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            ...result.headers
           });
           response.end(
-            JSON.stringify({
-              text: result.text ?? ""
-            })
+            result.body ??
+              JSON.stringify({
+                text: result.text ?? ""
+              })
           );
         })
         .catch((error: unknown) => {
@@ -599,6 +674,217 @@ describe("voice drafts and local transcription", () => {
     expect(fixture.requests[1]!.body).toContain("0");
     expect(fixture.requests[1]!.body).toContain('name="language"');
     expect(fixture.requests[1]!.body).toContain("zh");
+    expect(fixture.requests[1]!.body).toContain('filename="recording.wav"');
+    expect(fixture.requests[1]!.body).toContain("RIFF");
+  });
+
+  it("rejects an already-aborted loopback transcription without sending it", async () => {
+    const fixture = await startWhisperFixture(async () => ({
+      status: 200,
+      text: "不应发送的合成回答。"
+    }));
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      transcribeWithWhisperHttp({
+        bytes: syntheticWav(),
+        contentType: "audio/wav",
+        endpoint: fixture.endpoint,
+        language: "zh",
+        signal: controller.signal,
+        timeoutMs: 1_000
+      })
+    ).rejects.toThrow();
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  it("converts a real WebM recording to WAV before calling whisper.cpp", async () => {
+    const fixture = await startWhisperFixture(async () => ({
+      status: 200,
+      text: "真实容器转换后的合成回答。"
+    }));
+    const server = await startWorkspace(await createWorkspace());
+    const port = Number(new URL(server.origin).port);
+    await configureWhisper(port, fixture.endpoint);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const uploaded = await uploadDraft(port, round, {
+      bytes: await syntheticWebm(),
+      contentType: "audio/webm"
+    });
+
+    const response = await transcribeDraft(port, uploaded.id);
+    expect(response.status).toBe(200);
+    expect(fixture.requests).toHaveLength(1);
+    expect(fixture.requests[0]!.body).toContain('filename="recording.wav"');
+    expect(fixture.requests[0]!.body).toContain("RIFF");
+    expect(fixture.requests[0]!.body).toContain("WAVE");
+  });
+
+  it("prevents stale ASR results from overwriting manual edits and deduplicates one draft", async () => {
+    let releaseResults: (() => void) | undefined;
+    const resultGate = new Promise<void>((resolve) => {
+      releaseResults = resolve;
+    });
+    const fixture = await startWhisperFixture(async (callIndex) => {
+      await resultGate;
+      if (callIndex === 0) {
+        return { status: 200, text: "迟到的成功结果不应覆盖。" };
+      }
+      return { status: 500, text: "迟到的失败结果也不应覆盖。" };
+    });
+    const server = await startWorkspace(await createWorkspace());
+    const port = Number(new URL(server.origin).port);
+    await configureWhisper(port, fixture.endpoint, 5_000);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const first = await uploadDraft(port, round);
+    const second = await uploadDraft(port, round);
+
+    const firstPrimary = transcribeDraft(port, first.id);
+    const firstDuplicate = transcribeDraft(port, first.id);
+    const secondRequest = transcribeDraft(port, second.id);
+    await waitFor(() => fixture.requests.length === 2);
+
+    const activeFirst = await readDraft(port, first.id);
+    const activeSecond = await readDraft(port, second.id);
+    expect(activeFirst.status).toBe("transcribing");
+    expect(activeSecond.status).toBe("transcribing");
+    const editedFirst = await saveTranscript(
+      port,
+      activeFirst,
+      "第一段人工校对后的最终文字。"
+    );
+    const editedSecond = await saveTranscript(
+      port,
+      activeSecond,
+      "第二段人工校对后的最终文字。"
+    );
+    expect(editedFirst.status).toBe(200);
+    expect(editedSecond.status).toBe(200);
+
+    releaseResults?.();
+    const [primaryResponse, duplicateResponse, secondResponse] =
+      await Promise.all([
+        firstPrimary,
+        firstDuplicate,
+        secondRequest
+      ]);
+    expect(primaryResponse.status).toBe(409);
+    expect(duplicateResponse.status).toBe(409);
+    expect(secondResponse.status).toBe(409);
+
+    expect(await readDraft(port, first.id)).toMatchObject({
+      audioAvailable: true,
+      lastError: null,
+      status: "ready",
+      transcript: "第一段人工校对后的最终文字。"
+    });
+    expect(await readDraft(port, second.id)).toMatchObject({
+      audioAvailable: true,
+      lastError: null,
+      status: "ready",
+      transcript: "第二段人工校对后的最终文字。"
+    });
+    expect(fixture.requests).toHaveLength(2);
+  });
+
+  it("rejects redirects and streamed ASR responses above the response cap", async () => {
+    const fixture = await startWhisperFixture(async (callIndex) => {
+      if (callIndex === 0) {
+        return {
+          status: 302,
+          headers: { Location: "/redirected" }
+        };
+      }
+      return {
+        status: 200,
+        body: "x".repeat(1024 * 1024 + 1)
+      };
+    });
+    const server = await startWorkspace(await createWorkspace());
+    const port = Number(new URL(server.origin).port);
+    await configureWhisper(port, fixture.endpoint, 5_000);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const draft = await uploadDraft(port, round);
+
+    const redirected = await transcribeDraft(port, draft.id);
+    expect(redirected.status).toBe(502);
+    expect(fixture.requests).toHaveLength(1);
+    const afterRedirect = await readDraft(port, draft.id);
+    expect(afterRedirect).toMatchObject({
+      audioAvailable: true,
+      status: "failed"
+    });
+
+    const oversized = await transcribeDraft(port, draft.id);
+    expect(oversized.status).toBe(502);
+    expect(fixture.requests).toHaveLength(2);
+    expect(await readDraft(port, draft.id)).toMatchObject({
+      audioAvailable: true,
+      status: "failed"
+    });
+  });
+
+  it("recovers an interrupted transcription after restart and retries the same audio", async () => {
+    const fixture = await startWhisperFixture(async () => ({
+      status: 200,
+      text: "重启后重试成功的合成回答。"
+    }));
+    const dataDir = await createWorkspace();
+    const first = await startWorkspace(dataDir);
+    const firstPort = Number(new URL(first.origin).port);
+    await configureWhisper(firstPort, fixture.endpoint);
+    const resume = await createResume(firstPort);
+    const interview = await createInterview(firstPort, resume.id);
+    const round = await showCurrentPrompt(
+      firstPort,
+      await startRound(firstPort, interview.id)
+    );
+    const draft = await uploadDraft(firstPort, round);
+    await stopWorkspace(first);
+
+    const database = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    database
+      .prepare(`
+        UPDATE voice_drafts
+        SET
+          status = 'transcribing',
+          revision = revision + 1,
+          transcription_token = 'interrupted-job',
+          transcription_claimed_at = ?
+        WHERE id = ?
+      `)
+      .run(Date.now(), draft.id);
+    database.close();
+
+    const second = await startWorkspace(dataDir);
+    const secondPort = Number(new URL(second.origin).port);
+    const recovered = await readDraft(secondPort, draft.id);
+    expect(recovered).toMatchObject({
+      audioAvailable: true,
+      status: "failed"
+    });
+    expect(recovered.lastError).toContain("interrupted");
+
+    const retried = await transcribeDraft(secondPort, draft.id);
+    expect(retried.status).toBe(200);
+    expect(
+      (JSON.parse(retried.body.toString("utf8")) as VoiceDraft).transcript
+    ).toBe("重启后重试成功的合成回答。");
   });
 
   it("allows an empty transcript to be edited, recovered, and submitted once", async () => {
@@ -682,7 +968,48 @@ describe("voice drafts and local transcription", () => {
     expect(duplicate.status).toBe(409);
   });
 
-  it("cleans expired audio while preserving editable text", async () => {
+  it("stores and submits the canonical transcript without normalizing it", async () => {
+    const fixture = await startWhisperFixture(async () => ({
+      status: 200,
+      text: "转写草稿。"
+    }));
+    const server = await startWorkspace(await createWorkspace());
+    const port = Number(new URL(server.origin).port);
+    await configureWhisper(port, fixture.endpoint);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const uploaded = await uploadDraft(port, round);
+    const transcribedResponse = await transcribeDraft(port, uploaded.id);
+    expect(transcribedResponse.status).toBe(200);
+    const transcribed = JSON.parse(
+      transcribedResponse.body.toString("utf8")
+    ) as VoiceDraft;
+    const canonical = "  精确保留首尾空白\n";
+
+    const savedResponse = await saveTranscript(
+      port,
+      transcribed,
+      canonical
+    );
+    expect(savedResponse.status).toBe(200);
+    const saved = JSON.parse(
+      savedResponse.body.toString("utf8")
+    ) as VoiceDraft;
+    expect(saved.transcript).toBe(canonical);
+
+    const answered = await answerVoice(port, round, saved);
+    expect(answered.status).toBe(200);
+    expect(
+      (JSON.parse(answered.body.toString("utf8")) as RoundDetail).answers[0]
+        ?.text
+    ).toBe(canonical);
+  });
+
+  it("extends expiry from meaningful activity and preserves editable text", async () => {
     const clock = { value: 1_000_000 };
     const fixture = await startWhisperFixture(async () => ({
       status: 200,
@@ -706,26 +1033,76 @@ describe("voice drafts and local transcription", () => {
       transcribedResponse.body.toString("utf8")
     ) as VoiceDraft;
 
-    clock.value = transcribed.expiresAt;
+    clock.value = transcribed.expiresAt - 1_000;
+    const editedResponse = await saveTranscript(
+      port,
+      transcribed,
+      "最近活动后仍保留的合成文字。"
+    );
+    expect(editedResponse.status).toBe(200);
+    const edited = JSON.parse(
+      editedResponse.body.toString("utf8")
+    ) as VoiceDraft;
+    expect(edited.expiresAt).toBe(clock.value + AUDIO_DRAFT_TTL_MS);
+
+    clock.value = edited.expiresAt - 1_000;
+    expect(await readDraft(port, uploaded.id)).toMatchObject({
+      audioAvailable: true,
+      status: "ready",
+      transcript: "最近活动后仍保留的合成文字。"
+    });
+
+    clock.value = edited.expiresAt;
     const expired = await readDraft(port, uploaded.id);
     expect(expired).toMatchObject({
       audioAvailable: false,
       status: "expired",
-      transcript: "24 小时后仍保留的合成文字。"
+      transcript: "最近活动后仍保留的合成文字。"
     });
     const retry = await transcribeDraft(port, uploaded.id);
     expect(retry.status).toBe(410);
 
-    const editedResponse = await saveTranscript(
+    const expiredEdit = await saveTranscript(
       port,
       expired,
       "音频过期后仍可修改的合成文字。"
     );
-    expect(editedResponse.status).toBe(200);
+    expect(expiredEdit.status).toBe(200);
     expect(
-      (JSON.parse(editedResponse.body.toString("utf8")) as VoiceDraft)
+      (JSON.parse(expiredEdit.body.toString("utf8")) as VoiceDraft)
         .transcript
     ).toBe("音频过期后仍可修改的合成文字。");
+  });
+
+  it("runs an unref-safe idle sweep that removes expired audio", async () => {
+    const clock = { value: 2_000_000 };
+    const dataDir = await createWorkspace();
+    const server = await startWorkspace(dataDir, {
+      now: () => clock.value,
+      voiceSweepIntervalMs: 10
+    });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const uploaded = await uploadDraft(port, round);
+    const database = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    const row = database
+      .prepare("SELECT audio_file_name FROM voice_drafts WHERE id = ?")
+      .get(uploaded.id) as { audio_file_name: string };
+    database.close();
+    const audioPath = join(dataDir, "voice-audio", row.audio_file_name);
+    expect(existsSync(audioPath)).toBe(true);
+
+    clock.value = uploaded.expiresAt;
+    await waitFor(() => !existsSync(audioPath));
+    expect(await readDraft(port, uploaded.id)).toMatchObject({
+      audioAvailable: false,
+      status: "expired"
+    });
   });
 
   it("stores pause, wait, recording, upload, ASR, calibration, and confirmation separately", async () => {
@@ -798,9 +1175,17 @@ describe("voice drafts and local transcription", () => {
     ) as VoiceDraft;
 
     clock.value = 11_000;
+    const whitespaceMismatch = await answerVoice(port, round, calibrated, {
+      text: ` ${calibrated.transcript} `
+    });
+    expect(whitespaceMismatch.status).toBe(409);
     const answered = await answerVoice(port, round, calibrated);
     expect(answered.status).toBe(200);
     const detail = JSON.parse(answered.body.toString("utf8")) as RoundDetail;
+    expect(detail.answers[0]).toMatchObject({
+      elapsedMs: 4_400,
+      text: "选中第二段录音后的合成回答。"
+    });
     expect(detail.answers[0]!.timing).toEqual({
       calibrationMs: 2_000,
       confirmationMs: 1_000,
@@ -823,7 +1208,8 @@ describe("voice drafts and local transcription", () => {
       )
     ).toMatchObject({
       answerCount: 1,
-      elapsedMs: 9_400,
+      averageMs: 4_400,
+      elapsedMs: 4_400,
       voiceTiming: {
         calibrationMs: 2_000,
         confirmationMs: 1_000,
@@ -831,6 +1217,14 @@ describe("voice drafts and local transcription", () => {
         recordingStartWaitMs: 1_400,
         transcriptionMs: 2_000,
         uploadMs: 0
+      }
+    });
+    const submitted = await readDraft(port, secondDraft.id);
+    expect(submitted).toMatchObject({
+      status: "submitted",
+      transcript: "选中第二段录音后的合成回答。",
+      timings: {
+        confirmationMs: 1_000
       }
     });
     const unselected = await readDraft(port, firstDraft.id);
@@ -871,6 +1265,132 @@ describe("voice drafts and local transcription", () => {
     expect((await readDraft(port, draft.id)).audioAvailable).toBe(false);
   });
 
+  it("retains a pending deletion flag after unlink failure and retries on restart", async () => {
+    const dataDir = await createWorkspace();
+    const server = await startWorkspace(dataDir);
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const uploaded = await uploadDraft(port, round);
+    const editedResponse = await saveTranscript(
+      port,
+      uploaded,
+      "删除失败时仍保留的合成文字。"
+    );
+    expect(editedResponse.status).toBe(200);
+    const edited = JSON.parse(
+      editedResponse.body.toString("utf8")
+    ) as VoiceDraft;
+
+    const database = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    const row = database
+      .prepare("SELECT audio_file_name FROM voice_drafts WHERE id = ?")
+      .get(uploaded.id) as { audio_file_name: string };
+    database.close();
+    const audioPath = join(dataDir, "voice-audio", row.audio_file_name);
+    await rm(audioPath, { force: true });
+    await mkdir(audioPath);
+
+    const answered = await answerVoice(port, round, edited);
+    expect(answered.status).toBe(200);
+    const afterSubmit = new DatabaseSync(
+      join(dataDir, "interviewall.sqlite")
+    );
+    expect(
+      afterSubmit
+        .prepare(`
+          SELECT audio_delete_pending, audio_file_name
+          FROM voice_drafts
+          WHERE id = ?
+        `)
+        .get(uploaded.id)
+    ).toMatchObject({
+      audio_delete_pending: 1,
+      audio_file_name: row.audio_file_name
+    });
+    afterSubmit.close();
+
+    await stopWorkspace(server);
+    await rmdir(audioPath);
+    const restarted = await startWorkspace(dataDir);
+    const retriedDatabase = new DatabaseSync(
+      join(dataDir, "interviewall.sqlite")
+    );
+    expect(
+      retriedDatabase
+        .prepare(`
+          SELECT audio_delete_pending, audio_file_name
+          FROM voice_drafts
+          WHERE id = ?
+        `)
+        .get(uploaded.id)
+    ).toMatchObject({
+      audio_delete_pending: 0,
+      audio_file_name: null
+    });
+    retriedDatabase.close();
+    const retriedPort = Number(new URL(restarted.origin).port);
+    expect(await readDraft(retriedPort, uploaded.id)).toMatchObject({
+      status: "submitted",
+      transcript: "删除失败时仍保留的合成文字。"
+    });
+  });
+
+  it("rechecks prompt eligibility after writing audio and removes the losing file", async () => {
+    const dataDir = await createWorkspace();
+    const server = await startWorkspace(dataDir);
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const workspace = await resolveWorkspaceIdentity(dataDir);
+    const database = await openLocalDatabase({ workspace });
+    const settings = createVoiceSettingsStore(database, {
+      ownerId: "local-owner"
+    });
+    const drafts = createVoiceDraftStore(database, {
+      dataDir,
+      ownerId: "local-owner",
+      settings,
+      beforeUploadCommit: async () => {
+        const paused = await callJson<RoundDetail>(port, {
+          body: { requestId: nextRequestId("voice-race-pause") },
+          method: "POST",
+          path: `/api/rounds/${round.id}/pause`
+        });
+        expect(paused.status).toBe(200);
+      }
+    });
+    const now = Date.now();
+    try {
+      await expect(
+        drafts.uploadRecording({
+          bytes: syntheticWav(),
+          contentType: "audio/wav",
+          promptId: round.currentPrompt!.id,
+          recordingDurationMs: 400,
+          recordingStartedAt: now - 400,
+          recordingStoppedAt: now,
+          requestId: nextRequestId("voice-race-upload"),
+          roundId: round.id,
+          uploadStartedAt: now
+        })
+      ).rejects.toMatchObject({
+        code: "VOICE_DRAFT_NOT_CURRENT"
+      });
+    } finally {
+      database.close();
+    }
+    expect(await readdir(join(dataDir, "voice-audio"))).toEqual([]);
+  });
+
   it("rejects mismatched draft ownership and unsupported audio formats", async () => {
     const server = await startWorkspace(await createWorkspace());
     const port = Number(new URL(server.origin).port);
@@ -903,6 +1423,38 @@ describe("voice drafts and local transcription", () => {
       contentType: "text/plain"
     });
     expect(invalidMime.status).toBe(415);
+
+    const mismatchedContainer = await uploadRecording(port, firstRound, {
+      bytes: syntheticWav(),
+      contentType: "audio/webm"
+    });
+    expect(mismatchedContainer.status).toBe(415);
+
+    const invalidContainer = await uploadRecording(port, firstRound, {
+      bytes: Buffer.alloc(128),
+      contentType: "audio/wav"
+    });
+    expect(invalidContainer.status).toBe(415);
+
+    const forgedWavHeader = Buffer.alloc(64);
+    forgedWavHeader.write("RIFF", 0, "ascii");
+    forgedWavHeader.writeUInt32LE(56, 4);
+    forgedWavHeader.write("WAVE", 8, "ascii");
+    const invalidWavStructure = await uploadRecording(port, firstRound, {
+      bytes: forgedWavHeader,
+      contentType: "audio/wav"
+    });
+    expect(invalidWavStructure.status).toBe(415);
+
+    const forgedWebmHeader = Buffer.concat([
+      Buffer.from([0x1a, 0x45, 0xdf, 0xa3]),
+      Buffer.alloc(124)
+    ]);
+    const invalidWebmStructure = await uploadRecording(port, firstRound, {
+      bytes: forgedWebmHeader,
+      contentType: "audio/webm"
+    });
+    expect(invalidWebmStructure.status).toBe(415);
 
     const invalidDuration = await uploadRecording(port, firstRound, {
       recordingDurationMs: 0

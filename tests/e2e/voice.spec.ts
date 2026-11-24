@@ -204,3 +204,200 @@ test("shows microphone refusal and lets the same prompt fall back to text", asyn
     "容量治理"
   );
 });
+
+test("ignores microphone permission that resolves after switching to text", async ({
+  page,
+  request
+}) => {
+  const baseURL = "http://127.0.0.1:4199";
+  const created = await createVoiceRound(request, baseURL, "stale-mic");
+  await page.addInitScript(() => {
+    const originalGetUserMedia =
+      navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    const originalStart = MediaRecorder.prototype.start;
+    Object.defineProperty(window, "__recorderStartCount", {
+      configurable: true,
+      value: 0,
+      writable: true
+    });
+    MediaRecorder.prototype.start = function (...args: []) {
+      (window as typeof window & { __recorderStartCount: number })
+        .__recorderStartCount += 1;
+      return originalStart.apply(this, args);
+    };
+    Object.defineProperty(window, "__resolvePendingMicrophone", {
+      configurable: true,
+      value: () => {
+        void originalGetUserMedia({ audio: true }).then((stream) => {
+          (
+            window as typeof window & {
+              __finishPendingMicrophone: (value: MediaStream) => void;
+            }
+          ).__finishPendingMicrophone(stream);
+        });
+      }
+    });
+    Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+      configurable: true,
+      value: () =>
+        new Promise<MediaStream>((resolve) => {
+          (
+            window as typeof window & {
+              __finishPendingMicrophone: (value: MediaStream) => void;
+            }
+          ).__finishPendingMicrophone = resolve;
+        })
+    });
+  });
+
+  await page.goto(
+    `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
+  );
+  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "开始录音" }).click();
+  await expect(page.getByText("正在请求麦克风…")).toBeVisible();
+  await page.getByRole("button", { name: "改用文字回答" }).click();
+  await page.evaluate(() => {
+    (
+      window as typeof window & { __resolvePendingMicrophone: () => void }
+    ).__resolvePendingMicrophone();
+  });
+  await page.waitForTimeout(500);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (
+            window as typeof window & {
+              __recorderStartCount: number;
+            }
+          ).__recorderStartCount
+      )
+    )
+    .toBe(0);
+  await page
+    .getByLabel("回答")
+    .fill("权限迟到后改用文字提交的合成回答。");
+  await page.getByRole("button", { name: "提交回答" }).click();
+  await expect(page.getByTestId("interview-question")).toContainText(
+    "容量治理"
+  );
+});
+
+test("follows an existing transcription and recovers one transient poll failure", async ({
+  page,
+  request
+}) => {
+  const baseURL = "http://127.0.0.1:4199";
+  const created = await createVoiceRound(request, baseURL, "follow-asr");
+  const draft = {
+    audioAvailable: true,
+    audioBytes: 32_000,
+    contentType: "audio/wav",
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 86_400_000,
+    id: "voice-follow-existing",
+    lastError: null,
+    promptId: "",
+    recordingDurationMs: 1_000,
+    requestId: "follow-existing",
+    revision: 2,
+    roundId: created.roundId,
+    status: "transcribing",
+    timings: {
+      calibrationMs: 0,
+      confirmationMs: 0,
+      recordedMs: 1_000,
+      recordingStartWaitMs: 500,
+      transcriptionMs: 0,
+      uploadMs: 100
+    },
+    transcript: "",
+    updatedAt: Date.now()
+  };
+  const roundResponse = await request.get(
+    `${baseURL}/api/rounds/${encodeURIComponent(created.roundId)}`
+  );
+  expect(roundResponse.status()).toBe(200);
+  const round = (await roundResponse.json()) as {
+    currentPrompt: { id: string };
+  };
+  draft.promptId = round.currentPrompt.id;
+
+  let reads = 0;
+  await page.route(
+    `**/api/rounds/${created.roundId}/prompts/${round.currentPrompt.id}/recordings`,
+    async (route) => {
+      await route.fulfill({
+        body: JSON.stringify({ drafts: [draft] }),
+        contentType: "application/json",
+        status: 200
+      });
+    }
+  );
+  await page.route("**/api/voice-drafts/voice-follow-existing", async (route) => {
+    reads += 1;
+    if (reads === 1) {
+      await route.fulfill({
+        body: JSON.stringify({
+          error: {
+            code: "TRANSIENT_POLL",
+            message: "temporary fixture failure"
+          }
+        }),
+        contentType: "application/json",
+        status: 503
+      });
+      return;
+    }
+    await route.fulfill({
+      body: JSON.stringify({
+        ...draft,
+        revision: 3,
+        status: "ready",
+        transcript: "轮询恢复后的合成转写。"
+      }),
+      contentType: "application/json",
+      status: 200
+    });
+  });
+
+  await page.goto(
+    `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
+  );
+  await page.getByRole("button", { name: "语音回答" }).click();
+  await expect(page.getByText("正在本机转写…")).toBeVisible();
+  await expect(page.getByLabel("转写文字")).toHaveValue(
+    "轮询恢复后的合成转写。",
+    { timeout: 10_000 }
+  );
+  expect(reads).toBeGreaterThanOrEqual(2);
+});
+
+test("disables voice recording before the prompt is shown and while paused", async ({
+  page,
+  request
+}) => {
+  const baseURL = "http://127.0.0.1:4199";
+  const created = await createVoiceRound(request, baseURL, "record-gates");
+  await page.route(
+    `**/api/rounds/${created.roundId}/prompts/*/show`,
+    async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await route.continue();
+    }
+  );
+
+  await page.goto(
+    `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
+  );
+  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  await expect(voiceMode).toBeDisabled();
+  await expect(voiceMode).toBeEnabled({ timeout: 5_000 });
+  await voiceMode.click();
+  const start = page.getByRole("button", { name: "开始录音" });
+  await expect(start).toBeEnabled();
+
+  await page.getByRole("button", { name: "暂停计时" }).click();
+  await expect(start).toBeDisabled();
+});

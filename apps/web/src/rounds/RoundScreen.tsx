@@ -237,7 +237,9 @@ export function RoundScreen({
   const isIntro = currentPrompt?.kind === "intro";
   const canAnswer =
     currentPrompt !== null &&
+    currentPrompt.shownAt !== null &&
     currentPrompt.status === "awaiting" &&
+    !paused &&
     round.status !== "generating" &&
     round.status !== "needs_retry" &&
     round.status !== "ended";
