@@ -4,7 +4,8 @@ import {
   session,
   type MediaAccessPermissionRequest,
   type PermissionCheckHandlerHandlerDetails,
-  type PermissionRequest
+  type PermissionRequest,
+  type Session
 } from "electron";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +25,8 @@ const DEFAULT_ORIGIN = "http://127.0.0.1:4185";
 let mainWindow: BrowserWindow | null = null;
 let serviceHandle: ServiceHandle | null = null;
 let shutdownComplete = false;
+let workspaceSession: Session | null = null;
+const diagnosticWindows = new WeakSet<BrowserWindow>();
 
 function defaultDataDirectory(): string {
   const appDataDirectory =
@@ -79,32 +82,35 @@ function errorPage(error: unknown, origin: string): string {
 
 function showErrorWindow(error: unknown, origin: string): void {
   const previousWindow = mainWindow;
-  const window = new BrowserWindow({
-    backgroundColor: "#f4f1ea",
-    height: 560,
-    show: true,
-    title: "InterviewAll 启动失败",
-    webPreferences: DESKTOP_WEB_PREFERENCES,
-    width: 820
-  });
+  const window =
+    previousWindow !== null && !previousWindow.isDestroyed()
+      ? previousWindow
+      : new BrowserWindow({
+          backgroundColor: "#f4f1ea",
+          height: 560,
+          show: true,
+          title: "InterviewAll 启动失败",
+          webPreferences: DESKTOP_WEB_PREFERENCES,
+          width: 820
+        });
   mainWindow = window;
-  window.on("closed", () => {
-    if (mainWindow === window) {
-      mainWindow = null;
-    }
-  });
+  if (window !== previousWindow) {
+    window.on("closed", () => {
+      if (mainWindow === window) {
+        mainWindow = null;
+      }
+    });
+  }
+  if (diagnosticWindows.has(window)) {
+    return;
+  }
+  diagnosticWindows.add(window);
+  window.setTitle("InterviewAll 启动失败");
   void window
     .loadURL(
       `data:text/html;charset=utf-8,${encodeURIComponent(errorPage(error, origin))}`
     )
     .catch(() => undefined);
-  if (
-    previousWindow !== null &&
-    previousWindow !== window &&
-    !previousWindow.isDestroyed()
-  ) {
-    previousWindow.close();
-  }
 }
 
 function installNavigationPolicy(window: BrowserWindow, origin: string): void {
@@ -132,10 +138,13 @@ function installNavigationPolicy(window: BrowserWindow, origin: string): void {
   });
 }
 
-function installSessionPolicy(origin: string, workspaceId: string): void {
-  const defaultSession = session.defaultSession;
+function installSessionPolicy(
+  browserSession: Session,
+  origin: string,
+  workspaceId: string
+): void {
   const httpRequests = { urls: ["http://*/*", "https://*/*"] };
-  defaultSession.webRequest.onBeforeRequest(
+  browserSession.webRequest.onBeforeRequest(
     httpRequests,
     (details, callback) => {
       callback({
@@ -149,7 +158,7 @@ function installSessionPolicy(origin: string, workspaceId: string): void {
     !mainWindow.isDestroyed() &&
     mainWindow.webContents.id === webContentsId;
 
-  defaultSession.webRequest.onBeforeSendHeaders(httpRequests, (details, callback) => {
+  browserSession.webRequest.onBeforeSendHeaders(httpRequests, (details, callback) => {
     if (!isSameLocalOrigin(origin, details.url)) {
       callback({});
       return;
@@ -164,7 +173,7 @@ function installSessionPolicy(origin: string, workspaceId: string): void {
     callback({ requestHeaders: headers });
   });
 
-  defaultSession.webRequest.onHeadersReceived(httpRequests, (details, callback) => {
+  browserSession.webRequest.onHeadersReceived(httpRequests, (details, callback) => {
     if (!isSameLocalOrigin(origin, details.url)) {
       callback({ cancel: true });
       return;
@@ -179,14 +188,22 @@ function installSessionPolicy(origin: string, workspaceId: string): void {
 
     callback({ cancel: true });
     if (isTrustedWindow(details.webContentsId)) {
+      let receivedIdentity = "缺失";
+      if (identities.length === 1) {
+        receivedIdentity = identities[0]!;
+      } else if (identities.length > 1) {
+        receivedIdentity = `重复（${identities.join(", ")}）`;
+      }
       showErrorWindow(
-        new Error("无法验证本地服务的工作区身份。请检查端口和工作区，然后重新启动 InterviewAll。"),
+        new Error(
+          `本地响应的工作区身份“${receivedIdentity}”与当前工作区 ${workspaceId} 不一致；已阻止加载。请关闭其他 InterviewAll 实例后重新启动。`
+        ),
         origin
       );
     }
   });
 
-  defaultSession.setPermissionRequestHandler(
+  browserSession.setPermissionRequestHandler(
     (webContents, permission, callback, details) => {
       if (permission !== "media") {
         callback(false);
@@ -206,7 +223,7 @@ function installSessionPolicy(origin: string, workspaceId: string): void {
     }
   );
 
-  defaultSession.setPermissionCheckHandler(
+  browserSession.setPermissionCheckHandler(
     (webContents, permission, requestingOrigin, details) => {
       const mediaDetails = details as PermissionCheckHandlerHandlerDetails;
       return isAllowedMediaPermission({
@@ -224,13 +241,19 @@ function installSessionPolicy(origin: string, workspaceId: string): void {
   );
 }
 
-function createMainWindow(origin: string): void {
+function createMainWindow(
+  origin: string,
+  browserSession: Session
+): void {
   const window = new BrowserWindow({
     backgroundColor: "#f4f1ea",
     height: 860,
     show: false,
     title: "InterviewAll",
-    webPreferences: DESKTOP_WEB_PREFERENCES,
+    webPreferences: {
+      ...DESKTOP_WEB_PREFERENCES,
+      session: browserSession
+    },
     width: 1320
   });
   mainWindow = window;
@@ -292,8 +315,12 @@ async function startDesktop(): Promise<void> {
       },
       workspaceId: workspace.id
     });
-    installSessionPolicy(serviceHandle.origin, workspace.id);
-    createMainWindow(serviceHandle.origin);
+    workspaceSession = session.fromPartition(
+      `interviewall-workspace-${workspace.id}`,
+      { cache: false }
+    );
+    installSessionPolicy(workspaceSession, serviceHandle.origin, workspace.id);
+    createMainWindow(serviceHandle.origin, workspaceSession);
   } catch (error) {
     showErrorWindow(error, origin);
   }
@@ -302,8 +329,12 @@ async function startDesktop(): Promise<void> {
 void app.whenReady().then(startDesktop);
 
 app.on("activate", () => {
-  if (BrowserWindow.getAllWindows().length === 0 && serviceHandle !== null) {
-    createMainWindow(serviceHandle.origin);
+  if (
+    BrowserWindow.getAllWindows().length === 0 &&
+    serviceHandle !== null &&
+    workspaceSession !== null
+  ) {
+    createMainWindow(serviceHandle.origin, workspaceSession);
   }
 });
 

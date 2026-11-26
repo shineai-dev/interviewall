@@ -181,14 +181,22 @@ async function saveV2InWeb(page: Page, resumeName: string): Promise<void> {
 
 async function launchDesktop(
   origin: string,
-  dataDir: string
+  dataDir: string,
+  options: { profileDirectory?: string } = {}
 ): Promise<{ application: ElectronApplication; page: Page }> {
   const audioFile = process.env.INTERVIEWALL_E2E_AUDIO_FILE;
   if (!audioFile) {
     throw new Error("INTERVIEWALL_E2E_AUDIO_FILE is required");
   }
+  const profileDirectory =
+    options.profileDirectory ??
+    await mkdtemp(join(tmpdir(), "interviewall-electron-profile-"));
+  if (options.profileDirectory === undefined) {
+    temporaryDirectories.push(profileDirectory);
+  }
   const application = await electron.launch({
     args: [
+      `--user-data-dir=${profileDirectory}`,
       "--use-fake-device-for-media-stream",
       `--use-file-for-fake-audio-capture=${audioFile}`,
       "."
@@ -595,6 +603,58 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
   ).toBeVisible();
 
   expect(resumeId).toBeTruthy();
+});
+
+test("restarts into workspace B from a shared profile at the same origin", async () => {
+  const port = await reserveLoopbackPort();
+  const origin = `http://127.0.0.1:${port}`;
+  const profileDirectory = await mkdtemp(
+    join(tmpdir(), "interviewall-electron-shared-profile-")
+  );
+  const workspaceADirectory = await mkdtemp(
+    join(tmpdir(), "interviewall-desktop-workspace-a-")
+  );
+  const workspaceBDirectory = await mkdtemp(
+    join(tmpdir(), "interviewall-desktop-workspace-b-")
+  );
+  temporaryDirectories.push(
+    profileDirectory,
+    workspaceADirectory,
+    workspaceBDirectory
+  );
+
+  const first = await launchDesktop(origin, workspaceADirectory, {
+    profileDirectory
+  });
+  await expect(first.page.getByRole("tab", { name: "简历" })).toBeVisible();
+  const firstHealth = await fetch(`${origin}/api/health`);
+  expect(firstHealth.status).toBe(200);
+  const firstWorkspaceId = (
+    (await firstHealth.json()) as { workspaceId: string }
+  ).workspaceId;
+
+  await first.application.close();
+  await expect
+    .poll(async () => {
+      try {
+        await fetch(`${origin}/api/health`);
+        return "running";
+      } catch {
+        return "stopped";
+      }
+    })
+    .toBe("stopped");
+
+  const second = await launchDesktop(origin, workspaceBDirectory, {
+    profileDirectory
+  });
+  await expect(second.page.getByRole("tab", { name: "简历" })).toBeVisible();
+  const secondHealth = await fetch(`${origin}/api/health`);
+  expect(secondHealth.status).toBe(200);
+  const secondWorkspaceId = (
+    (await secondHealth.json()) as { workspaceId: string }
+  ).workspaceId;
+  expect(secondWorkspaceId).not.toBe(firstWorkspaceId);
 });
 
 test("starts and gracefully stops an app-owned service", async () => {
