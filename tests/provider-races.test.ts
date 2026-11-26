@@ -15,9 +15,22 @@ import {
 
 const mocks = vi.hoisted(() => ({
   readCredentialFile: vi.fn(),
+  renameSync: vi.fn(),
   spawn: vi.fn(),
   stageSettings: vi.fn()
 }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    renameSync(...args: Parameters<typeof fs.renameSync>) {
+      return mocks.renameSync.getMockImplementation()
+        ? mocks.renameSync(...args)
+        : fs.renameSync(...args);
+    }
+  };
+});
 
 vi.mock("node:child_process", async (importOriginal) => ({
   ...await importOriginal<typeof import("node:child_process")>(),
@@ -260,6 +273,61 @@ describe("provider deadline resources", () => {
 });
 
 describe("provider settings serialization", () => {
+  it("keeps the old connection and credential when rotation or deletion cannot publish", async () => {
+    const dataDir = await createWorkspace();
+    const vault = new MemoryCredentialVault();
+    const settings = await openProviderSettings({ dataDir, vault });
+    await settings.saveConnection("primary", {
+      ...api,
+      apiKey: "original-key"
+    });
+    const originalReferences = [...vault.values.keys()];
+
+    mocks.renameSync.mockImplementationOnce(() => {
+      throw new Error("injected settings rename failure");
+    });
+    await expect(
+      settings.saveConnection("primary", {
+        ...api,
+        apiKey: "rotated-key",
+        name: "Rotated Name"
+      })
+    ).rejects.toThrow("injected settings rename failure");
+    expect(await settings.getApiKey("primary")).toBe("original-key");
+    expect(
+      (await settings.getPublicSettings()).connections.find(
+        (connection) => connection.id === "primary"
+      )
+    ).toMatchObject({ name: api.name });
+
+    mocks.renameSync.mockImplementationOnce(() => {
+      throw new Error("injected delete rename failure");
+    });
+    await expect(settings.deleteConnection("primary")).rejects.toThrow(
+      "injected delete rename failure"
+    );
+    expect(await settings.getApiKey("primary")).toBe("original-key");
+    expect(
+      (await settings.getPublicSettings()).connections.map(
+        (connection) => connection.id
+      )
+    ).toContain("primary");
+
+    await settings.saveConnection("primary", {
+      ...api,
+      apiKey: "final-key"
+    });
+    expect(await settings.getApiKey("primary")).toBe("final-key");
+    expect(
+      originalReferences.every((reference) => !vault.values.has(reference))
+    ).toBe(true);
+    await settings.deleteConnection("primary");
+    expect(await settings.getPublicSettings()).toMatchObject({
+      connections: []
+    });
+    expect(vault.values.size).toBe(0);
+  });
+
   it("serializes destination validation and a competing create while the vault write is held", async () => {
     const dataDir = await createWorkspace();
     const vault = new MemoryCredentialVault();

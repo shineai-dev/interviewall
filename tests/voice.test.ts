@@ -7,6 +7,8 @@ import {
   rm,
   rmdir,
   stat,
+  symlink,
+  utimes,
   writeFile
 } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
@@ -1105,6 +1107,128 @@ describe("voice drafts and local transcription", () => {
     });
   });
 
+  it("sweeps only aged unreferenced service audio while preserving active files", async () => {
+    const clock = { value: Date.now() };
+    const dataDir = await createWorkspace();
+    const server = await startWorkspace(dataDir, {
+      now: () => clock.value,
+      voiceSweepIntervalMs: 10
+    });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const referenced = await uploadDraft(port, round);
+    const database = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    const referencedRow = database
+      .prepare("SELECT audio_file_name FROM voice_drafts WHERE id = ?")
+      .get(referenced.id) as { audio_file_name: string };
+    database
+      .prepare(`
+        UPDATE voice_drafts
+        SET status = 'failed', last_error = 'retry the same recording'
+        WHERE id = ?
+      `)
+      .run(referenced.id);
+    database.close();
+
+    const audioDirectory = join(dataDir, "voice-audio");
+    const agedOrphan = join(
+      audioDirectory,
+      "voice_00000000-0000-4000-8000-000000000001.wav"
+    );
+    const recentOrphan = join(
+      audioDirectory,
+      "voice_00000000-0000-4000-8000-000000000002.wav"
+    );
+    const nonServiceFile = join(audioDirectory, "manual-note.wav");
+    await writeFile(agedOrphan, syntheticWav());
+    await writeFile(recentOrphan, syntheticWav());
+    await writeFile(nonServiceFile, syntheticWav());
+    const agedAt = new Date(
+      clock.value - AUDIO_DRAFT_TTL_MS - 20 * 60 * 1_000
+    );
+    await utimes(agedOrphan, agedAt, agedAt);
+    await utimes(nonServiceFile, agedAt, agedAt);
+
+    await waitFor(() => !existsSync(agedOrphan));
+    expect(existsSync(recentOrphan)).toBe(true);
+    expect(existsSync(nonServiceFile)).toBe(true);
+    expect(
+      existsSync(join(audioDirectory, referencedRow.audio_file_name))
+    ).toBe(true);
+    expect((await readDraft(port, referenced.id)).status).toBe("failed");
+  });
+
+  it("does not sweep a voice-audio directory redirected outside the workspace", async () => {
+    const dataDir = await createWorkspace();
+    const outside = await createWorkspace();
+    await symlink(outside, join(dataDir, "voice-audio"), "junction");
+    const redirectedOrphan = join(
+      outside,
+      "voice_00000000-0000-4000-8000-000000000003.wav"
+    );
+    await writeFile(redirectedOrphan, syntheticWav());
+    const agedAt = new Date(Date.now() - AUDIO_DRAFT_TTL_MS - 20 * 60 * 1_000);
+    await utimes(redirectedOrphan, agedAt, agedAt);
+    await startWorkspace(dataDir, {
+      now: () => Date.now(),
+      voiceSweepIntervalMs: 10
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(existsSync(redirectedOrphan)).toBe(true);
+  });
+
+  it("continues orphan cleanup after one file cannot be removed", async () => {
+    const dataDir = await createWorkspace();
+    const workspace = await resolveWorkspaceIdentity(dataDir);
+    const database = await openLocalDatabase({ workspace });
+    const settings = createVoiceSettingsStore(database, {
+      ownerId: "local-owner"
+    });
+    const audioDirectory = join(dataDir, "voice-audio");
+    await mkdir(audioDirectory, { recursive: true });
+    const locked = join(
+      audioDirectory,
+      "voice_00000000-0000-4000-8000-000000000004.wav"
+    );
+    const removable = join(
+      audioDirectory,
+      "voice_00000000-0000-4000-8000-000000000005.wav"
+    );
+    await writeFile(locked, syntheticWav());
+    await writeFile(removable, syntheticWav());
+    const agedAt = new Date(Date.now() - AUDIO_DRAFT_TTL_MS - 20 * 60 * 1_000);
+    await utimes(locked, agedAt, agedAt);
+    await utimes(removable, agedAt, agedAt);
+    const drafts = createVoiceDraftStore(database, {
+      dataDir,
+      ownerId: "local-owner",
+      removeOrphanAudioFile: async (path) => {
+        if (path === locked) {
+          throw Object.assign(new Error("synthetic lock"), {
+            code: "EBUSY"
+          });
+        }
+        await rm(path);
+      },
+      settings,
+      sweepIntervalMs: 0
+    });
+    try {
+      await drafts.start();
+    } finally {
+      await drafts.close();
+      database.close();
+    }
+    expect(existsSync(locked)).toBe(true);
+    expect(existsSync(removable)).toBe(false);
+  });
+
   it("stores pause, wait, recording, upload, ASR, calibration, and confirmation separately", async () => {
     const clock = { value: 1_000 };
     const fixture = await startWhisperFixture(async () => {
@@ -1309,6 +1433,64 @@ describe("voice drafts and local transcription", () => {
         WHERE id = ?
       `)
       .run(submittedAt, submittedAt, round.id);
+    const storedReport = {
+      questions: [
+        {
+          evidence: [
+            {
+              answerId: "answer_historical_voice_time",
+              end: 8,
+              quote: "历史语音计时仍应保留",
+              start: 0
+            }
+          ],
+          prompts: [
+            {
+              answerId: "answer_historical_voice_time",
+              answerText: "历史语音计时仍应保留原文。",
+              elapsedMs: 15_000,
+              id: prompt.id,
+              kind: prompt.kind,
+              shownAt: prompt.shownAt,
+              status: "answered",
+              submittedAt,
+              text: prompt.text
+            }
+          ],
+          score: 4
+        }
+      ],
+      rubricVersion: 1,
+      summary: {
+        averageScore: 4
+      }
+    };
+    database
+      .prepare(`
+        INSERT INTO round_reports (
+          round_id,
+          owner_id,
+          status,
+          request_id,
+          conversation_id,
+          assessment_connection_id,
+          assessment_model,
+          token,
+          owner_instance_id,
+          lease_expires_at,
+          attempt,
+          last_error,
+          report_json,
+          created_at,
+          updated_at
+        )
+        VALUES (
+          ?, ?, 'ready', 'historical-report-request',
+          'historical-report-conversation', 'voice-synthetic',
+          'voice-model', NULL, NULL, NULL, 1, NULL, ?, ?, ?
+        )
+      `)
+      .run(round.id, "local-owner", JSON.stringify(storedReport), submittedAt, submittedAt);
     database.close();
 
     const restarted = await startWorkspace(dataDir);
@@ -1329,6 +1511,23 @@ describe("voice drafts and local transcription", () => {
         calibrationMs: 3_000,
         confirmationMs: 1_000
       }
+    });
+    const savedReport = await callJson<{
+      report: {
+        questions: Array<{
+          evidence: unknown[];
+          prompts: Array<{ elapsedMs: number | null }>;
+          score: number | null;
+        }>;
+      };
+    }>(restartedPort, {
+      path: `/api/rounds/${round.id}/report`
+    });
+    expect(savedReport.status).toBe(200);
+    expect(savedReport.data.report.questions[0]).toMatchObject({
+      evidence: storedReport.questions[0]!.evidence,
+      prompts: [{ elapsedMs: 10_000 }],
+      score: 4
     });
   });
 

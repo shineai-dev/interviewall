@@ -510,97 +510,112 @@ export class ProviderSettingsService {
       );
     }
 
-    const nextSettings = await this.#updateSettings(async (settings) => {
-      const prior = settings.connections.find(
-        (connection) => connection.id === id
-      );
-      const knownDestination = settings.destinations[id];
-      if (
-        (prior &&
-          (prior.kind !== kind || prior.endpoint !== endpoint)) ||
-        (knownDestination &&
-          (knownDestination.kind !== kind ||
-            knownDestination.endpoint !== endpoint))
-      ) {
-        throw new ProviderSettingsError(
-          409,
-          "PROVIDER_DESTINATION_IMMUTABLE",
-          "A connection destination is immutable. Create a new connection ID to change its kind or endpoint"
+    let stagedReference: string | null = null;
+    let supersededReference: string | null = null;
+    let nextSettings: PersistedSettings;
+    try {
+      nextSettings = await this.#updateSettings(async (settings) => {
+        const prior = settings.connections.find(
+          (connection) => connection.id === id
         );
-      }
-      let credentialReference = prior?.credentialReference ?? null;
-      let credentialOrigin = prior?.credentialOrigin ?? null;
-      const newOrigin = endpoint ? endpointOrigin(endpoint) : null;
-      if (prior && prior.credentialOrigin !== newOrigin) {
-        if (credentialReference) {
-          await this.#vault.delete(credentialReference);
-        }
-        credentialReference = null;
-        credentialOrigin = null;
-      }
-
-      if (apiKey) {
-        if (newOrigin === null) {
+        const knownDestination = settings.destinations[id];
+        if (
+          (prior &&
+            (prior.kind !== kind || prior.endpoint !== endpoint)) ||
+          (knownDestination &&
+            (knownDestination.kind !== kind ||
+              knownDestination.endpoint !== endpoint))
+        ) {
           throw new ProviderSettingsError(
-            400,
-            "INVALID_PROVIDER_INPUT",
-            "API connections require an endpoint"
+            409,
+            "PROVIDER_DESTINATION_IMMUTABLE",
+            "A connection destination is immutable. Create a new connection ID to change its kind or endpoint"
           );
         }
-        credentialReference = id;
-        credentialOrigin = newOrigin;
-        await this.#vault.write(
-          id,
-          JSON.stringify({
-            apiKey,
-            origin: newOrigin,
-            version: 1
-          } satisfies CredentialBundle)
-        );
-      }
+        let credentialReference = prior?.credentialReference ?? null;
+        let credentialOrigin = prior?.credentialOrigin ?? null;
+        const newOrigin = endpoint ? endpointOrigin(endpoint) : null;
+        if (prior && prior.credentialOrigin !== newOrigin) {
+          supersededReference = credentialReference;
+          credentialReference = null;
+          credentialOrigin = null;
+        }
 
-      const next: PersistedConnection = {
-        credentialOrigin,
-        credentialReference,
-        defaultModel,
-        endpoint,
-        id,
-        incarnation: prior?.incarnation ?? randomUUID(),
-        kind,
-        models: normalizeModels(input.models, defaultModel),
-        name,
-        updatedAt: this.#now()
-      };
-      const connections = settings.connections.filter(
-        (connection) => connection.id !== id
-      );
-      connections.push(next);
-      connections.sort((left, right) => left.id.localeCompare(right.id));
-      const defaultRoute =
-        settings.defaultRoute === null
-          ? { connectionId: id, model: defaultModel }
-          : settings.defaultRoute.connectionId === id
+        if (apiKey) {
+          if (newOrigin === null) {
+            throw new ProviderSettingsError(
+              400,
+              "INVALID_PROVIDER_INPUT",
+              "API connections require an endpoint"
+            );
+          }
+          const nextReference = `${id}.${randomUUID()}`;
+          await this.#vault.write(
+            nextReference,
+            JSON.stringify({
+              apiKey,
+              origin: newOrigin,
+              version: 1
+            } satisfies CredentialBundle)
+          );
+          stagedReference = nextReference;
+          if (credentialReference) {
+            supersededReference = credentialReference;
+          }
+          credentialReference = nextReference;
+          credentialOrigin = newOrigin;
+        }
+
+        const next: PersistedConnection = {
+          credentialOrigin,
+          credentialReference,
+          defaultModel,
+          endpoint,
+          id,
+          incarnation: prior?.incarnation ?? randomUUID(),
+          kind,
+          models: normalizeModels(input.models, defaultModel),
+          name,
+          updatedAt: this.#now()
+        };
+        const connections = settings.connections.filter(
+          (connection) => connection.id !== id
+        );
+        connections.push(next);
+        connections.sort((left, right) => left.id.localeCompare(right.id));
+        const defaultRoute =
+          settings.defaultRoute === null
             ? { connectionId: id, model: defaultModel }
-            : settings.defaultRoute;
-      return {
-        connections,
-        defaultRoute,
-        destinations: {
-          ...settings.destinations,
-          [id]: { endpoint, kind }
-        },
-        version: 1
-      };
-    });
+            : settings.defaultRoute.connectionId === id
+              ? { connectionId: id, model: defaultModel }
+              : settings.defaultRoute;
+        return {
+          connections,
+          defaultRoute,
+          destinations: {
+            ...settings.destinations,
+            [id]: { endpoint, kind }
+          },
+          version: 1
+        };
+      });
+    } catch (error) {
+      if (stagedReference) {
+        await this.#vault.delete(stagedReference).catch(() => undefined);
+      }
+      throw error;
+    }
+    if (supersededReference) {
+      await this.#vault.delete(supersededReference).catch(() => undefined);
+    }
     return this.#toPublicSettings(nextSettings);
   }
 
   async deleteConnection(id: string): Promise<ProviderSettings> {
+    let retiredReference: string | null = null;
     const next = await this.#updateSettings(async (settings) => {
       const connection = this.#findConnection(settings, id);
-      if (connection.credentialReference) {
-        await this.#vault.delete(connection.credentialReference);
-      }
+      retiredReference = connection.credentialReference;
       const connections = settings.connections.filter(
         (candidate) => candidate.id !== id
       );
@@ -615,6 +630,9 @@ export class ProviderSettingsService {
           : settings.defaultRoute;
       return { ...settings, connections, defaultRoute };
     });
+    if (retiredReference) {
+      await this.#vault.delete(retiredReference).catch(() => undefined);
+    }
     return this.#toPublicSettings(next);
   }
 

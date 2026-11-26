@@ -69,6 +69,7 @@ interface RoundContext {
   role: string;
   company: string | null;
   jd: string | null;
+  rubric_version: typeof REPORT_RUBRIC_VERSION;
 }
 
 export type ReportServiceErrorCode =
@@ -267,7 +268,8 @@ function topicSnapshots(
 }
 
 function reportPrompt(
-  prompt: RoundPrompt
+  prompt: RoundPrompt,
+  canonicalAnswer: RoundPrompt["answer"]
 ): ReportPrompt {
   return {
     id: prompt.id,
@@ -276,18 +278,26 @@ function reportPrompt(
     status: prompt.status,
     shownAt: prompt.shownAt,
     submittedAt: prompt.submittedAt,
-    elapsedMs: prompt.answer?.elapsedMs ?? null,
-    answerId: prompt.answer?.id ?? null,
-    answerText: prompt.answer?.text ?? null
+    elapsedMs: canonicalAnswer?.elapsedMs ?? null,
+    answerId: canonicalAnswer?.id ?? null,
+    answerText: canonicalAnswer?.text ?? null
   };
 }
 
 function sourceQuestions(detail: RoundDetail): ReportQuestion[] {
   const topics = detail.plan?.topics ?? [];
+  const answersByPrompt = new Map(
+    detail.answers.map((answer) => [answer.promptId, answer] as const)
+  );
   return topics.map((topic) => {
     const prompts = detail.prompts
       .filter((prompt) => prompt.topicId === topic.id)
-      .map(reportPrompt);
+      .map((prompt) =>
+        reportPrompt(
+          prompt,
+          answersByPrompt.get(prompt.id) ?? prompt.answer
+        )
+      );
     const mainPrompt =
       prompts.find((prompt) => prompt.kind === "question") ?? prompts[0];
     return {
@@ -564,6 +574,7 @@ function normalizeReport(
   raw: string,
   detail: RoundDetail,
   actualRoute: Route,
+  rubricVersion: typeof REPORT_RUBRIC_VERSION,
   reportId: string,
   createdAt: number,
   now: number
@@ -607,6 +618,7 @@ function normalizeReport(
     const notes: string[] = [];
     const status = source.status;
     let score: number | null = null;
+    let candidateScore: number | null = null;
     if (status === "answered") {
       if (
         typeof entry.score === "number" &&
@@ -614,7 +626,7 @@ function normalizeReport(
         entry.score >= 1 &&
         entry.score <= 5
       ) {
-        score = entry.score;
+        candidateScore = entry.score;
       } else if (entry.score !== null) {
         notes.push("题分不在 1–5 的有效范围内，已忽略。");
       }
@@ -623,7 +635,7 @@ function normalizeReport(
     }
 
     const dimensions =
-      score === null
+      candidateScore === null
         ? []
         : normalizeDimensions(
             entry.dimensions,
@@ -632,7 +644,7 @@ function normalizeReport(
             notes
           );
     if (
-      score === null &&
+      candidateScore === null &&
       Array.isArray(entry.dimensions) &&
       entry.dimensions.length > 0
     ) {
@@ -645,6 +657,16 @@ function normalizeReport(
     );
     if (normalizedEvidence.invalid) {
       notes.push(INVALID_EVIDENCE_NOTE);
+    }
+    if (candidateScore !== null) {
+      const supported =
+        normalizedEvidence.evidence.length > 0 ||
+        dimensions.some((dimension) => dimension.evidence.length > 0);
+      if (supported) {
+        score = candidateScore;
+      } else {
+        notes.push("题分缺少本题可验证证据，已从均分和覆盖率排除。");
+      }
     }
     const improvements = readStringArray(
       entry.improvements,
@@ -721,7 +743,7 @@ function normalizeReport(
     interviewId: detail.interviewId,
     status: "ready",
     version: 1,
-    rubricVersion: REPORT_RUBRIC_VERSION,
+    rubricVersion,
     roundKind: detail.roundKind,
     parentRoundId: detail.parentRoundId,
     resumeVersion: detail.resumeVersion,
@@ -752,7 +774,43 @@ function normalizeReport(
   };
 }
 
-function mapReportState(row: ReportRow | undefined, roundId: string): ReportState {
+function rehydrateSavedReportTiming(
+  report: InterviewReport,
+  detail: RoundDetail
+): InterviewReport {
+  if (!Array.isArray(report.questions)) {
+    return report;
+  }
+  const answersById = new Map(
+    detail.answers.map((answer) => [answer.id, answer] as const)
+  );
+  const answersByPrompt = new Map(
+    detail.answers.map((answer) => [answer.promptId, answer] as const)
+  );
+  return {
+    ...report,
+    questions: report.questions.map((question) => ({
+      ...question,
+      prompts: Array.isArray(question.prompts)
+        ? question.prompts.map((prompt) => {
+            const answer =
+              (prompt.answerId
+                ? answersById.get(prompt.answerId)
+                : undefined) ?? answersByPrompt.get(prompt.id);
+            return answer?.inputMode === "voice"
+              ? { ...prompt, elapsedMs: answer.elapsedMs }
+              : prompt;
+          })
+        : question.prompts
+    }))
+  };
+}
+
+function mapReportState(
+  row: ReportRow | undefined,
+  roundId: string,
+  detail: RoundDetail
+): ReportState {
   if (!row) {
     return {
       roundId,
@@ -769,7 +827,10 @@ function mapReportState(row: ReportRow | undefined, roundId: string): ReportStat
     lastError: row.last_error,
     report:
       row.status === "ready" && row.report_json
-        ? (JSON.parse(row.report_json) as InterviewReport)
+        ? rehydrateSavedReportTiming(
+            JSON.parse(row.report_json) as InterviewReport,
+            detail
+          )
         : null
   };
 }
@@ -869,7 +930,7 @@ export class ReportStore {
     const row = this.database.transaction((database) =>
       this.readReportRow(database, roundId)
     );
-    return mapReportState(row, roundId);
+    return mapReportState(row, roundId, detail);
   }
 
   async startGeneration(roundId: string): Promise<ReportState> {
@@ -1219,7 +1280,11 @@ export class ReportStore {
     return this.database.transaction((database) => {
       const row = database
         .prepare(`
-          SELECT interview.role, interview.company, interview.jd
+          SELECT
+            interview.role,
+            interview.company,
+            interview.jd,
+            interview.rubric_version
           FROM interview_rounds AS round
           JOIN interviews AS interview
             ON interview.id = round.interview_id
@@ -1323,6 +1388,7 @@ export class ReportStore {
       questions,
       reportTopicStates: detail.plan?.topics ?? [],
       role: context.role,
+      rubricVersion: context.rubric_version,
       round: detail
     };
     const request: ModelCompletionRequest = {
@@ -1359,6 +1425,7 @@ export class ReportStore {
           connectionId: claim.assessment_connection_id,
           model: claim.assessment_model
         },
+        context.rubric_version,
         `report_${roundId}`,
         claim.created_at,
         readClock(this.now)

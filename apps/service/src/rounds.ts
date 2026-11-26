@@ -941,6 +941,14 @@ export class RoundStore {
     const currentPromptRow = promptRows.find(
       (prompt) => prompt.id === round.current_prompt_id
     );
+    const job = this.readJob(database, round.id);
+    const status: RoundStatus =
+      round.status === "generating" &&
+      (job?.status === "failed" ||
+        (job?.status === "in_flight" &&
+          (job.lease_expires_at === null || job.lease_expires_at <= now)))
+        ? "needs_retry"
+        : round.status;
     const timingStartedAt = round.timing_started_at;
     const timing: RoundTiming = {
       startedAt: timingStartedAt,
@@ -1001,7 +1009,7 @@ export class RoundStore {
       interviewId: round.interview_id,
       roundKind: round.round_type,
       parentRoundId: round.parent_round_id,
-      status: round.status,
+      status,
       formalNumber: round.formal_number,
       route: {
         connectionId: round.route_connection_id,
@@ -1027,7 +1035,7 @@ export class RoundStore {
       prompts,
       answers,
       timing,
-      generation: mapGeneration(this.readJob(database, round.id)),
+      generation: mapGeneration(job),
       routeHistory: (
         database
           .prepare(`
@@ -1505,14 +1513,6 @@ export class RoundStore {
           "The round has ended"
         );
       }
-      if (round.status === "generating") {
-        throw new RoundServiceError(
-          409,
-          "ROUND_STATE_CONFLICT",
-          "Wait for the current model request before switching routes"
-        );
-      }
-
       const now = readClock(this.now);
       const liveClaim = database
         .prepare(`
@@ -1590,12 +1590,18 @@ export class RoundStore {
         .prepare(`
           UPDATE round_generation_jobs
           SET
-            status = CASE WHEN status = 'failed' THEN 'pending' ELSE status END,
+            status = CASE
+              WHEN status = 'in_flight' THEN 'failed'
+              WHEN status = 'failed' THEN 'pending'
+              ELSE status
+            END,
             token = NULL,
             owner_instance_id = NULL,
             lease_expires_at = NULL,
             last_error = CASE
               WHEN status = 'failed' THEN NULL
+              WHEN status = 'in_flight' THEN
+                'The previous model request expired before it completed'
               ELSE last_error
             END,
             updated_at = ?
@@ -2928,8 +2934,7 @@ export class RoundStore {
               database
                 .prepare(`
                   SELECT
-                    prompt.text AS prompt_text,
-                    answer.text AS answer_text
+                    substr(prompt.text, 1, 240) AS prompt_text
                   FROM round_prompts AS prompt
                   JOIN round_answers AS answer
                     ON answer.prompt_id = prompt.id
@@ -3017,7 +3022,6 @@ export class RoundStore {
         compensation: interview.compensation,
         history: history as Array<{
           prompt_text: string;
-          answer_text: string;
         }>,
         introAnswer: detail.answers.find(
           (answer) => answer.topicId === null

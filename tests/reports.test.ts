@@ -579,6 +579,130 @@ describe("round reports", () => {
     });
   });
 
+  it("excludes unsupported question scores while retaining valid dimension-backed scores", async () => {
+    const model = new ScenarioModel();
+    model.reportResolver = (context) => {
+      const answerByTopic = new Map(
+        context.answers.map((answer) => [answer.topicId, answer] as const)
+      );
+      const evidence = (topicId: string) => {
+        const answer = answerByTopic.get(topicId)!;
+        return [
+          {
+            answerId: answer.id,
+            end: answer.text.length,
+            quote: answer.text,
+            start: 0
+          }
+        ];
+      };
+      return {
+        learningPlan: [
+          {
+            id: "plan_1",
+            lookAt: "核对可验证引文",
+            practice: "重讲有证据的回答",
+            priority: 1,
+            title: "保留证据边界",
+            verify: "每个题分都有同主题引文",
+            wording: "这个结论来自我提交的原话。"
+          }
+        ],
+        questions: context.reportTopicStates.map((topic) => {
+          if (topic.id === "topic_1") {
+            return {
+              dimensions: [
+                {
+                  evidence: evidence(topic.id),
+                  id: "technical_accuracy",
+                  reason: "有完整的同主题依据。",
+                  score: 4
+                }
+              ],
+              evidence: [],
+              gaps: [],
+              improvements: ["继续量化结果。"],
+              referenceAnswer: null,
+              score: 4,
+              strengths: ["证据完整。"],
+              topicId: topic.id
+            };
+          }
+          if (topic.id === "topic_2") {
+            return {
+              dimensions: [],
+              evidence: [
+                {
+                  answerId: answerByTopic.get(topic.id)!.id,
+                  end: 20,
+                  quote: "这段文字并不存在于原始回答",
+                  start: 0
+                }
+              ],
+              gaps: [],
+              improvements: ["保留有价值的改进建议。"],
+              referenceAnswer: null,
+              score: 5,
+              strengths: ["题级反馈仍然可读。"],
+              topicId: topic.id
+            };
+          }
+          return {
+            dimensions: [],
+            evidence: [],
+            gaps: [],
+            improvements: [],
+            referenceAnswer: null,
+            score: null,
+            strengths: [],
+            topicId: topic.id
+          };
+        }),
+        version: 1
+      };
+    };
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    let round = await startRound(workspace, interview.id);
+    round = await answerCurrent(workspace, round, "用于报告评分的合成自我介绍。");
+    round = await readRound(workspace, round.id);
+    round = await answerCurrent(workspace, round, "可验证的第一题回答。");
+    round = await readRound(workspace, round.id);
+    round = await answerCurrent(workspace, round, "只有伪造引文的第二题回答。");
+    round = await finishRound(workspace, round.id);
+
+    const state = await waitForReport(workspace, round.id, "ready");
+    const report = state.report!;
+    expect(report.summary).toMatchObject({
+      averageScore: 4,
+      coverage: {
+        plannedTopics: 6,
+        ratio: 1 / 6,
+        scoredQuestions: 1
+      }
+    });
+    expect(report.questions.find((item: { topicId: string }) => item.topicId === "topic_2")).toMatchObject({
+      evidence: [],
+      improvements: ["保留有价值的改进建议。"],
+      notes: expect.arrayContaining([expect.stringContaining("可验证证据")]),
+      score: null
+    });
+    expect(report.questions.find((item: { topicId: string }) => item.topicId === "topic_1")).toMatchObject({
+      dimensions: [
+        expect.objectContaining({
+          evidence: [
+            expect.objectContaining({ quote: "可验证的第一题回答。" })
+          ],
+          id: "technical_accuracy"
+        })
+      ],
+      evidence: [],
+      score: 4
+    });
+    expect(report.scores.map((item: { topicId: string }) => item.topicId)).toEqual(["topic_1"]);
+  });
+
   it("orders and truncates six valid learning actions into priorities 1 through 3", async () => {
     const model = new ScenarioModel();
     const actions = Array.from({ length: 6 }, (_, index) => {
@@ -1009,6 +1133,7 @@ describe("retests and bounded planning context", () => {
       "# 合成候选人\n\n- 交易系统可靠性 v1"
     );
     const interview = await createInterview(workspace, resume.id);
+    expect(interview.rubricVersion).toBe(1);
     const { round: parentRound } = await createCoreRound(
       workspace,
       interview.id
@@ -1019,6 +1144,7 @@ describe("retests and bounded planning context", () => {
       "ready"
     );
     expect(parentState.report?.questions[1].status).toBe("skipped");
+    expect(parentState.report?.rubricVersion).toBe(1);
     const invalidRetest = await callJson<Record<string, unknown>>(
       workspace,
       "POST",
@@ -1096,6 +1222,7 @@ describe("retests and bounded planning context", () => {
     expect(interviewAfterRetest.data.defaultResumeVersionId).toBe(
       child.data.resumeVersion.id
     );
+    expect(interviewAfterRetest.data.rubricVersion).toBe(1);
 
     const savedResumeV3 = await callJson<ResumeDetail>(
       workspace,
@@ -1126,6 +1253,7 @@ describe("retests and bounded planning context", () => {
         })
       ],
       roundId: child.data.id,
+      rubricVersion: 1,
       summary: {
         averageScore: 3,
         coverage: {
@@ -1150,10 +1278,18 @@ describe("retests and bounded planning context", () => {
     ) as {
       resume?: string;
       resumeVersion?: number;
+      rubricVersion?: number;
     };
     expect(childReportContext.resume).toContain("交易系统可靠性 v2");
     expect(childReportContext.resume).not.toContain("交易系统可靠性 v3");
     expect(childReportContext.resumeVersion).toBe(2);
+    expect(childReportContext.rubricVersion).toBe(1);
+    expect(childReportCall!.messages[0]!.content).toContain(
+      "1 分：缺少关键内容或存在明显错误"
+    );
+    expect(childReportCall!.messages[0]!.content).toContain(
+      "5 分：完整、深入且有可验证结果"
+    );
 
     const formalTwo = await startRound(workspace, interview.id);
     expect(formalTwo.formalNumber).toBe(2);
@@ -1166,7 +1302,10 @@ describe("retests and bounded planning context", () => {
     const workspace = await startWorkspace(await createWorkspace(), model);
     const resume = await createResume(workspace);
     const interview = await createInterview(workspace, resume.id);
-    const { round: firstRound } = await createCoreRound(
+    const {
+      firstAnswerText,
+      round: firstRound
+    } = await createCoreRound(
       workspace,
       interview.id
     );
@@ -1180,6 +1319,15 @@ describe("retests and bounded planning context", () => {
     );
     expect(model.planContexts).toHaveLength(2);
     const planningContext = model.planContexts[1]!;
+    const secondPlanCall = model.calls.filter(
+      (call) => call.purpose === "plan"
+    )[1]!;
+    expect(secondPlanCall.messages[0]!.content).toContain(
+      "when prior report summaries mark skipped or weak topics"
+    );
+    expect(secondPlanCall.messages[0]!.content).toContain(
+      "revisit some in a new scenario and vary old question wording"
+    );
     expect(planningContext.reportSummaries).toEqual([
       expect.objectContaining({
         roundId: firstRound.id,
@@ -1191,6 +1339,14 @@ describe("retests and bounded planning context", () => {
         ])
       })
     ]);
+    expect(JSON.stringify(planningContext)).not.toContain(firstAnswerText);
+    expect(planningContext.history).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          prompt_text: expect.stringContaining("请说明故障处置")
+        })
+      ])
+    );
 
     const secondQuestion = await readRound(workspace, secondAfterIntro.id);
     const secondAnswered = await answerCurrent(

@@ -1327,6 +1327,88 @@ describe("interviews and recoverable rounds", () => {
     }
   });
 
+  it("surfaces an expired claim as retryable after an early restart and advances once", async () => {
+    const dataDir = await createWorkspace();
+    const clock = { value: 1_000 };
+    const modelA = new DeterministicModel({ blockQuestionAt: 1 });
+    const first = await startWorkspace(dataDir, {
+      modelGateway: modelA,
+      now: () => clock.value
+    });
+    const firstPort = Number(new URL(first.origin).port);
+    const resume = await createResume(firstPort);
+    const interview = await createInterview(firstPort, resume.id);
+    const round = await startRound(firstPort, interview.id);
+    const introText = "提前重启后仍必须保留的合成自我介绍。";
+    const pendingAnswer = answerPrompt(firstPort, round, introText);
+    await modelA.questionStarted;
+
+    const modelB = new DeterministicModel();
+    const second = await startWorkspace(dataDir, {
+      modelGateway: modelB,
+      now: () => clock.value
+    });
+    const secondPort = Number(new URL(second.origin).port);
+    try {
+      clock.value = 120_999;
+      const beforeExpiry = await readRound(secondPort, round.id);
+      expect(beforeExpiry.status).toBe("generating");
+      expect(beforeExpiry.generation.status).toBe("in_flight");
+      expect(modelB.calls).toHaveLength(0);
+      const liveSwitch = await callJson<Record<string, unknown>>(secondPort, {
+        body: {
+          requestId: nextRequestId("switch-live-claim"),
+          route: {
+            connectionId: "connection_backup",
+            model: "model_backup"
+          }
+        },
+        method: "POST",
+        path: `/api/rounds/${round.id}/route`
+      });
+      expect(liveSwitch.status).toBe(409);
+
+      clock.value = 121_001;
+      const expired = await readRound(secondPort, round.id);
+      expect(expired.status).toBe("needs_retry");
+      expect(expired.generation.status).toBe("in_flight");
+
+      const switched = await callJson<RoundDetail>(secondPort, {
+        body: {
+          requestId: nextRequestId("switch-expired-claim"),
+          route: {
+            connectionId: "connection_backup",
+            model: "model_backup"
+          }
+        },
+        method: "POST",
+        path: `/api/rounds/${round.id}/route`
+      });
+      expect(switched.status).toBe(200);
+      expect(switched.data.route).toEqual({
+        connectionId: "connection_backup",
+        model: "model_backup"
+      });
+      expect(switched.data.status).toBe("needs_retry");
+      expect(switched.data.answers).toHaveLength(1);
+
+      const advanced = await callJson<RoundDetail>(secondPort, {
+        method: "POST",
+        path: `/api/rounds/${round.id}/advance`
+      });
+      expect(advanced.status).toBe(200);
+      expect(advanced.data.status).toBe("awaiting_answer");
+      expect(advanced.data.answers).toHaveLength(1);
+      expect(advanced.data.answers[0]?.text).toBe(introText);
+      expect(modelB.calls.map((entry) => entry.purpose)).toEqual(["question"]);
+    } finally {
+      modelA.releaseQuestion();
+      await Promise.allSettled([pendingAnswer]);
+      await stopWorkspace(first);
+      await stopWorkspace(second);
+    }
+  });
+
   it("stops local generation on close and recovers it from a restarted service", async () => {
     const dataDir = await createWorkspace();
     const modelA = new DeterministicModel({ blockQuestionAt: 1 });

@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ProviderSettings,
   RoundDetail,
+  RoundTiming,
   Route
 } from "../../../../packages/contracts/src/index.js";
 import { readSettings, WorkspaceApiError } from "../settings/api.js";
@@ -41,6 +42,18 @@ function isPollingGeneration(round: RoundDetail): boolean {
   return (
     round.status === "generating" && round.generation.status === "in_flight"
   );
+}
+
+export function isRoundReminderDue(
+  timing: RoundTiming,
+  displayedElapsedMs: number
+): boolean {
+  if (timing.startedAt === null || timing.reminderAt === null) {
+    return false;
+  }
+  const targetElapsedMs =
+    timing.reminderAt - timing.startedAt - timing.pausedMs;
+  return displayedElapsedMs >= targetElapsedMs;
 }
 
 export function RoundScreen(props: RoundScreenProps) {
@@ -310,6 +323,7 @@ function RoundSession({
     : round.status === "ended"
       ? round.timing.roundElapsedMs
       : round.timing.roundElapsedMs + (clock - anchor.current.at);
+  const reminderDue = isRoundReminderDue(round.timing, elapsed);
   const currentPrompt = round.currentPrompt;
   const isIntro = currentPrompt?.kind === "intro";
   const canRespond =
@@ -386,7 +400,7 @@ function RoundSession({
             : `本轮使用简历 v${round.versionNotice.currentVersionNumber}，上一轮为 v${round.versionNotice.previousVersionNumber}。`}
         </p>
       ) : null}
-      {round.timing.reminderDue ? (
+      {reminderDue ? (
         <p className="round-reminder" role="status">
           本轮已进行约 60 分钟。可以收尾，也可以继续作答。
         </p>

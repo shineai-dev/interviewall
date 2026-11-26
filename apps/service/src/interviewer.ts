@@ -5,14 +5,17 @@ import type {
   RoundPrompt,
   RoundTopic
 } from "../../../packages/contracts/src/index.js";
-import { REPORT_DIMENSIONS } from "../../../packages/contracts/src/index.js";
+import {
+  REPORT_DIMENSIONS,
+  REPORT_RUBRIC_SCALE,
+  REPORT_RUBRIC_VERSION
+} from "../../../packages/contracts/src/index.js";
 
 export const FIXED_INTRO =
   "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";
 
 export interface InterviewPlanHistoryEntry {
   prompt_text: string;
-  answer_text: string;
 }
 
 export interface InterviewPlanReportSummary {
@@ -47,7 +50,9 @@ export function buildInterviewPlanMessages(
         "Plan one Chinese mock interview. Return only JSON with this shape: " +
         '{"version":1,"topics":[{"id":string,"title":string,"objective":string}]}. ' +
         "Use about six substantive, non-overlapping topics when the role and resume support them; never exceed six. " +
-        "Do not generate full questions.",
+        "Do not generate full questions. " +
+        "when prior report summaries mark skipped or weak topics, " +
+        "revisit some in a new scenario and vary old question wording.",
       role: "system"
     },
     {
@@ -73,6 +78,7 @@ export interface InterviewReportContext {
   role: string;
   company: string | null;
   jd: string | null;
+  rubricVersion: typeof REPORT_RUBRIC_VERSION;
   round: RoundDetail;
   reportTopicStates: RoundTopic[];
   questions: ReportQuestion[];
@@ -101,6 +107,11 @@ export function buildInterviewReportMessages(
         "skipped, unanswered, and unasked topics must use null. Every skipped topic must include a concrete referenceAnswer and gaps. " +
         "Evidence must use an answerId from the supplied current-round answers. start and end are UTF-16 offsets into that exact raw answer, " +
         "and quote must equal the exact substring. Prefer an exact interval when text repeats. Do not score the introduction. " +
+        "Use this described 1–5 rubric for the overall question score and every dimension score: " +
+        REPORT_RUBRIC_SCALE.map(
+          (level) => `${level.score} 分：${level.description}`
+        ).join("；") +
+        ". " +
         `Use only these dimension ids: ${REPORT_DIMENSIONS.map((item) => item.id).join(", ")}.`,
       role: "system"
     },
@@ -117,11 +128,13 @@ export function buildInterviewReportMessages(
         role: context.role,
         roundId: context.round.id,
         roundKind: context.round.roundKind,
+        rubricVersion: context.rubricVersion,
         rubric: {
           dimensions: REPORT_DIMENSIONS,
           maximum: 5,
           minimum: 1,
-          version: 1
+          scale: REPORT_RUBRIC_SCALE,
+          version: context.rubricVersion
         },
         task: "interview_report"
       }),

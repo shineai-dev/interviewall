@@ -235,6 +235,7 @@ export interface Interview {
   compensation: string | null;
   initialResumeVersionId: string;
   defaultResumeVersionId: string;
+  rubricVersion: typeof REPORT_RUBRIC_VERSION;
   createdAt: number;
   updatedAt: number;
 }
@@ -528,6 +529,14 @@ export const REPORT_DIMENSIONS = [
   { id: "depth_tradeoffs", label: "深度与取舍" },
   { id: "communication", label: "表达" },
   { id: "contribution_evidence", label: "贡献与依据" }
+] as const;
+
+export const REPORT_RUBRIC_SCALE = [
+  { description: "缺少关键内容或存在明显错误", score: 1 },
+  { description: "覆盖部分要求，但证据或取舍不足", score: 2 },
+  { description: "基本覆盖要求，回答可以理解", score: 3 },
+  { description: "完整覆盖要求，有清晰证据和取舍", score: 4 },
+  { description: "完整、深入且有可验证结果", score: 5 }
 ] as const;
 
 export type ReportDimensionId = (typeof REPORT_DIMENSIONS)[number]["id"];

@@ -553,6 +553,10 @@ describe("resume optimization drafts", () => {
     [
       "2.5% reduction in latency",
       "２．５％ REDUCTION  IN LATENCY， as confirmed by the SRE team."
+    ],
+    [
+      "Handled 1,200 events",
+      "Handled 1,200 events"
     ]
   ])("accepts leading quantified claim %s with source %s", async (claim, source) => {
     const model = new OptimizationModel();
@@ -589,7 +593,21 @@ describe("resume optimization drafts", () => {
       "20% reduction in latency",
       "Observed a 20% reduction in latency, verified by the SRE team"
     ],
-    ["500", "500,000 requests, verified by the SRE team"]
+    ["500", "500,000 requests, verified by the SRE team"],
+    ["Handled 1 events", "Handled 1,200 events"],
+    [
+      "20% reduction in latency",
+      "20% reduction in latency, verified by SRE team, p99 only"
+    ],
+    [
+      "20% reduction in latency",
+      "20% reduction in latency, verified by SRE for p99 only"
+    ],
+    [
+      "Led production rollouts",
+      "If asked, I would have led production rollouts."
+    ],
+    ["主导了生产发布", "如果被问起，我本来会主导生产发布。"]
   ])("rejects quantified claim %s with source %s", async (claim, source) => {
     const model = new OptimizationModel();
     model.generatedMarkdown = () => `# 合成候选人\n\n- ${claim}`;
@@ -606,6 +624,22 @@ describe("resume optimization drafts", () => {
 
     expect(draft.status).toBe("failed");
     expect(draft.lastError).toBe("OPTIMIZATION_GENERATION_FAILED");
+  });
+
+  it("keeps exact conditional text already present in the current base", async () => {
+    const model = new OptimizationModel();
+    const markdown = "# 合成候选人\n\n- 如果告警恢复则保留观察记录";
+    model.generatedMarkdown = () => markdown;
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace, markdown);
+
+    const draft = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-exact-base-conditional"),
+      resumeId: resume.id
+    });
+
+    expect(draft.status).toBe("ready");
+    expect(draft.markdown).toBe(markdown);
   });
 
   it("rejects a quantified claim copied from a clipped report quote", async () => {
