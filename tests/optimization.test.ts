@@ -555,6 +555,10 @@ describe("resume optimization drafts", () => {
       "２．５％ REDUCTION  IN LATENCY， as confirmed by the SRE team."
     ],
     [
+      "20% reduction in latency",
+      "20% reduction in latency, verified by Site Reliability Engineering team"
+    ],
+    [
       "Handled 1,200 events",
       "Handled 1,200 events"
     ]
@@ -602,6 +606,14 @@ describe("resume optimization drafts", () => {
     [
       "20% reduction in latency",
       "20% reduction in latency, verified by SRE for p99 only"
+    ],
+    [
+      "20% reduction in latency",
+      "20% reduction in latency, verified by SRE for p99"
+    ],
+    [
+      "20% reduction in latency",
+      "20% reduction in latency, verified by SRE for reads"
     ],
     [
       "Led production rollouts",
@@ -673,6 +685,39 @@ describe("resume optimization drafts", () => {
     );
     expect(draft.status).toBe("failed");
     expect(draft.lastError).toBe("OPTIMIZATION_GENERATION_FAILED");
+  });
+
+  it.each([
+    ["If asked, I would have led production rollouts.", "led production rollouts", "failed"],
+    ["I led production rollouts for the platform.", "led production rollouts", "ready"]
+  ])("checks a clipped report quote against the full answer %s", async (answer, quote, status) => {
+    const model = new OptimizationModel();
+    model.reportEvidenceQuote = quote;
+    model.generatedMarkdown = () => "# 合成候选人\n\n- Led production rollouts";
+    model.generatedCitations = (context) =>
+      (context.evidence as OptimizationEvidence[])
+        .filter((item) => item.quote === quote)
+        .map((item) => item.answerId);
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const round = await startRound(workspace, interview.id);
+    const endedRound = await completeRoundWithReport(workspace, round, answer);
+
+    const draft = await createDraft(workspace, {
+      requestId: nextRequestId("optimization-clipped-report-context"),
+      resumeId: resume.id,
+      roundId: endedRound.id
+    });
+
+    const start = answer.indexOf(quote);
+    expect(draft.evidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({ end: start + quote.length, quote, start, text: answer })
+    ]));
+    expect(draft.status).toBe(status);
+    if (status === "failed") {
+      expect(draft.lastError).toBe("OPTIMIZATION_GENERATION_FAILED");
+    }
   });
 
   it("uses v2 as the editable base while binding the v1 report and completes v1 through v4", async () => {

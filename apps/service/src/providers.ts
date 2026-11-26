@@ -449,8 +449,28 @@ export class ProviderSettingsService {
       return undefined;
     }
     signal?.throwIfAborted();
-    const stored = await this.#vault.read(connection.credentialReference, signal);
+    let stored = await this.#vault.read(connection.credentialReference, signal);
     signal?.throwIfAborted();
+    if (stored === undefined) {
+      // Rotation publishes the new reference before removing the old one.
+      const latest = (await this.#readPersisted(signal)).connections.find(
+        (candidate) => candidate.id === id
+      );
+      signal?.throwIfAborted();
+      if (
+        !latest ||
+        latest.incarnation !== connection.incarnation ||
+        latest.kind !== connection.kind ||
+        latest.endpoint !== connection.endpoint ||
+        latest.credentialOrigin !== connection.credentialOrigin ||
+        typeof latest.credentialReference !== "string" ||
+        latest.credentialReference === connection.credentialReference
+      ) {
+        return undefined;
+      }
+      stored = await this.#vault.read(latest.credentialReference, signal);
+      signal?.throwIfAborted();
+    }
     const bundle = stored ? decodeBundle(stored) : null;
     return bundle?.origin === connection.credentialOrigin
       ? bundle.apiKey

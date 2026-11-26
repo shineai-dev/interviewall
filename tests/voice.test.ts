@@ -4,6 +4,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   rmdir,
   stat,
@@ -1163,6 +1164,37 @@ describe("voice drafts and local transcription", () => {
     expect((await readDraft(port, referenced.id)).status).toBe("failed");
   });
 
+  it("keeps idle audio cleanup bound to the startup workspace after junction retargeting", async () => {
+    const clock = { value: Date.now() };
+    const original = await createWorkspace();
+    const outside = await createWorkspace();
+    const alias = join(await createWorkspace(), "workspace");
+    await symlink(original, alias, "junction");
+    const fileName = "voice_00000000-0000-4000-8000-000000000003.wav";
+    const ownedAudio = join(original, "voice-audio", fileName);
+    const outsideAudio = join(outside, "voice-audio", fileName);
+    const recordedAt = new Date(clock.value);
+    for (const directory of [original, outside]) {
+      const audioDirectory = join(directory, "voice-audio");
+      const audioPath = join(audioDirectory, fileName);
+      await mkdir(audioDirectory);
+      await writeFile(audioPath, syntheticWav());
+      await utimes(audioPath, recordedAt, recordedAt);
+    }
+    await startWorkspace(alias, {
+      now: () => clock.value,
+      voiceSweepIntervalMs: 10
+    });
+    expect(existsSync(ownedAudio)).toBe(true);
+    await rmdir(alias);
+    await symlink(outside, alias, "junction");
+    clock.value += AUDIO_DRAFT_TTL_MS + 20 * 60 * 1_000;
+
+    await waitFor(() => !existsSync(ownedAudio) || !existsSync(outsideAudio));
+    expect(existsSync(outsideAudio)).toBe(true);
+    expect(existsSync(ownedAudio)).toBe(false);
+  });
+
   it("does not sweep a voice-audio directory redirected outside the workspace", async () => {
     const dataDir = await createWorkspace();
     const outside = await createWorkspace();
@@ -1181,6 +1213,80 @@ describe("voice drafts and local transcription", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(existsSync(redirectedOrphan)).toBe(true);
+  });
+
+  it("preserves outside audio during expiry and retries deletion after restoring the audio directory", async () => {
+    const clock = { value: Date.now() };
+    const dataDir = await createWorkspace();
+    const server = await startWorkspace(dataDir, { now: () => clock.value });
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(port, await startRound(port, interview.id));
+    const uploaded = await uploadDraft(port, round);
+    const audioDirectory = join(dataDir, "voice-audio");
+    const savedDirectory = join(dataDir, "saved-voice-audio");
+    const outside = await createWorkspace();
+    const [fileName] = await readdir(audioDirectory);
+    const outsideAudio = join(outside, fileName!);
+    await writeFile(outsideAudio, syntheticWav());
+    await rename(audioDirectory, savedDirectory);
+    await symlink(outside, audioDirectory, "junction");
+
+    clock.value = uploaded.expiresAt;
+    expect((await readDraft(port, uploaded.id)).status).toBe("expired");
+    expect(existsSync(outsideAudio)).toBe(true);
+    await rmdir(audioDirectory);
+    await rename(savedDirectory, audioDirectory);
+
+    await readDraft(port, uploaded.id);
+    expect(existsSync(join(audioDirectory, fileName!))).toBe(false);
+    expect(existsSync(outsideAudio)).toBe(true);
+  });
+
+  it("stops orphan deletion when the audio directory becomes a junction mid-sweep", async () => {
+    const workspace = await resolveWorkspaceIdentity(await createWorkspace());
+    const outside = await createWorkspace();
+    const audioDirectory = join(workspace.physicalPath, "voice-audio");
+    const savedDirectory = join(workspace.physicalPath, "saved-voice-audio");
+    const now = Date.now();
+    const agedAt = new Date(now - AUDIO_DRAFT_TTL_MS - 20 * 60 * 1_000);
+    const fileNames = ["voice_orphan-one.wav", "voice_orphan-two.wav"];
+    await mkdir(audioDirectory);
+    for (const directory of [audioDirectory, outside]) {
+      for (const fileName of fileNames) {
+        const path = join(directory, fileName);
+        await writeFile(path, syntheticWav());
+        await utimes(path, agedAt, agedAt);
+      }
+    }
+    const database = await openLocalDatabase({ workspace });
+    const settings = createVoiceSettingsStore(database, { ownerId: "local-owner" });
+    let retargeted = false;
+    const drafts = createVoiceDraftStore(database, {
+      dataDir: workspace.physicalPath,
+      now: () => now,
+      ownerId: "local-owner",
+      removeOrphanAudioFile: async (path) => {
+        await rm(path);
+        if (!retargeted) {
+          await rename(audioDirectory, savedDirectory);
+          await symlink(outside, audioDirectory, "junction");
+          retargeted = true;
+        }
+      },
+      settings,
+      sweepIntervalMs: 0
+    });
+    try {
+      await drafts.start();
+    } finally {
+      await drafts.close();
+      database.close();
+    }
+    expect(retargeted).toBe(true);
+    expect((await readdir(savedDirectory)).length).toBe(1);
+    expect((await readdir(outside)).sort()).toEqual(fileNames);
   });
 
   it("continues orphan cleanup after one file cannot be removed", async () => {

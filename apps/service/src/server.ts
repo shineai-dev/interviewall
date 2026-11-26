@@ -202,7 +202,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
   try {
     const workspace = await resolveWorkspaceIdentity(options.dataDir);
     const providerSettings = await openProviderSettings({
-      dataDir: options.dataDir,
+      dataDir: workspace.physicalPath,
       now: options.now,
       vault: options.credentialVault
     });
@@ -226,14 +226,14 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     });
     const providerGateway = new ProviderGateway({
       commandResolver: options.commandResolver,
-      dataDir: options.dataDir,
+      dataDir: workspace.physicalPath,
       newId: options.newId,
       settings: providerSettings,
       timeoutMs: options.providerTimeoutMs
     });
     stopStores.unshift(() => providerGateway.close());
     const voiceDrafts = createVoiceDraftStore(database, {
-      dataDir: options.dataDir,
+      dataDir: workspace.physicalPath,
       newId: options.newId,
       now: options.now,
       ownerId: LOCAL_OWNER_ID,

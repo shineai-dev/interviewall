@@ -448,7 +448,9 @@ function supportsQuantifiedContexts(fact: string, source: string): boolean {
 }
 
 const ATTRIBUTION_SUFFIX =
-  /^ *, *(?:as )?(?:confirmed|reported|validated|verified) by (?:the )?[a-z0-9][a-z0-9&'/-]*(?: [a-z0-9][a-z0-9&'/-]*){0,2}(?: (?:team|department|group|organization|org))?\.?$/;
+  /^ *, *(?:as )?(?:confirmed|reported|validated|verified) by (?:the )?[a-z][a-z&'/-]*(?: [a-z][a-z&'/-]*){0,2}(?: (?:team|department|group|organization|org))?\.?$/;
+const ATTRIBUTION_QUALIFIER =
+  /\b(?:at|during|for|from|in|on|only|over|per|under|using|with)\b/;
 const CONDITIONAL_PATTERN =
   /\b(?:if|would|could|might|may|should|suppose|imagine|hypothetical(?:ly)?)\b|如果|假如|假设|要是|若|本来会|可能会|或许|也许|打算|计划会|应该会/;
 const NEGATION_PATTERN =
@@ -483,11 +485,13 @@ function sourceSupportsFact(fact: string, source: string): boolean {
     return false;
   }
   const factNumbers = numbersIn(normalizedFact);
-  // A comma alone can belong to a number or a metric qualifier.
+  // A metric qualifier after the verifier is still part of the claim.
+  const suffix = normalizedSource.slice(normalizedFact.length);
   const endsAtAttribution =
     factNumbers.length > 0 &&
     normalizedSource.startsWith(normalizedFact) &&
-    ATTRIBUTION_SUFFIX.test(normalizedSource.slice(normalizedFact.length));
+    ATTRIBUTION_SUFFIX.test(suffix) &&
+    !ATTRIBUTION_QUALIFIER.test(suffix);
   if (
     factNumbers.length > 0 &&
     normalizedSource.startsWith(normalizedFact) &&
@@ -555,11 +559,8 @@ function assertGroundedOutput(
   const citedEvidence = draft.evidence.filter((item) =>
     citedIds.has(item.answerId)
   );
+  // A clipped quote can omit a condition, negation, or part of a metric.
   const citedContexts = citedEvidence.flatMap((item) => factSegments(item.text));
-  // Report quotes can start or end inside a quantity or metric.
-  const citedQuoteContexts = citedEvidence.flatMap((item) =>
-    factSegments(item.quote)
-  );
 
   for (const fact of factSegments(markdown)) {
     if (baseContexts.includes(fact)) {
@@ -568,11 +569,7 @@ function assertGroundedOutput(
     if (sourceContexts.some((source) => sourceSupportsFact(fact, source))) {
       continue;
     }
-    if (
-      citedContexts.some((source) => sourceSupportsFact(fact, source)) ||
-      (numbersIn(fact).length === 0 &&
-        citedQuoteContexts.some((source) => sourceSupportsFact(fact, source)))
-    ) {
+    if (citedContexts.some((source) => sourceSupportsFact(fact, source))) {
       continue;
     }
     throw new Error(
