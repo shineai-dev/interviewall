@@ -127,3 +127,12 @@ Electron runtime probe
 git diff --check
   passed
 ```
+
+## 桌面集成复验
+
+在 `feature/phase-one` 的 `2a3f09e` 上通过了 typecheck、三端构建、19 项桌面生命周期测试和 3 项 Electron 端到端测试。
+
+- 独立启动的第二个服务争抢同一端口时，正在转写的草稿保留原认领信息。已有服务继续处理原工作区。
+- 桌面绑定工作区 A 后，用同一端口上的工作区 B 和无关 HTTP 服务分别替换监听者。更新前，实际 Electron 能看到两种替换页面。更新后，两次都显示重启诊断，普通浏览器仍可访问替换服务。
+- 在新的临时目录中，以 Electron 45.4.1 启动正式构建的本地服务。Edge 写入合成 Markdown 简历，Electron 重新打开时读取了同一版本。关闭桌面后，自启服务停止。
+- 使用合成的中文 WAV，在 Windows System.Speech 配置上得到了 30 个可用字符。识别结果可以在提交前校对。
