@@ -5,6 +5,7 @@ import type {
   Interview,
   InterviewListResponse
 } from "../../../packages/contracts/src/index.js";
+import { REPORT_RUBRIC_VERSION } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
 import { readClock, type Clock } from "./timing.js";
 
@@ -17,6 +18,7 @@ interface InterviewRow {
   compensation: string | null;
   initial_version_id: string;
   default_version_id: string;
+  rubric_version: typeof REPORT_RUBRIC_VERSION;
   created_at: number;
   updated_at: number;
 }
@@ -112,6 +114,7 @@ function mapInterview(row: InterviewRow): Interview {
     compensation: row.compensation,
     initialResumeVersionId: row.initial_version_id,
     defaultResumeVersionId: row.default_version_id,
+    rubricVersion: row.rubric_version,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -158,6 +161,7 @@ export class InterviewStore {
           compensation,
           initial_version_id,
           default_version_id,
+          rubric_version,
           created_at,
           updated_at
         FROM interviews
@@ -190,7 +194,11 @@ export class InterviewStore {
             "requestId was already used for a different interview"
           );
         }
-        return JSON.parse(receipt.result_json) as Interview;
+        const stored = JSON.parse(receipt.result_json) as Interview;
+        return {
+          ...stored,
+          rubricVersion: stored.rubricVersion ?? REPORT_RUBRIC_VERSION
+        };
       }
 
       const resume = database
@@ -224,6 +232,7 @@ export class InterviewStore {
         ...normalized,
         initialResumeVersionId: resume.latest_version_id,
         defaultResumeVersionId: resume.latest_version_id,
+        rubricVersion: REPORT_RUBRIC_VERSION,
         createdAt: now,
         updatedAt: now
       };
@@ -240,10 +249,11 @@ export class InterviewStore {
             compensation,
             initial_version_id,
             default_version_id,
+            rubric_version,
             created_at,
             updated_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           interview.id,
@@ -255,6 +265,7 @@ export class InterviewStore {
           interview.compensation,
           interview.initialResumeVersionId,
           interview.defaultResumeVersionId,
+          interview.rubricVersion,
           interview.createdAt,
           interview.updatedAt
         );
@@ -311,6 +322,7 @@ export class InterviewStore {
             compensation,
             initial_version_id,
             default_version_id,
+            rubric_version,
             created_at,
             updated_at
           FROM interviews

@@ -398,7 +398,7 @@ function lexicalTokens(value: string): Set<string> {
 }
 
 function numbersIn(value: string): string[] {
-  return value.normalize("NFKC").match(/\d+(?:\.\d+)?%?/g) ?? [];
+  return value.normalize("NFKC").match(/\d+(?:,\d{3})*(?:\.\d+)?%?/g) ?? [];
 }
 
 interface QuantifiedContext {
@@ -423,7 +423,7 @@ function metricAnchorBefore(value: string): string {
 
 function quantifiedContexts(value: string): QuantifiedContext[] {
   const normalized = value.normalize("NFKC").toLowerCase();
-  return [...normalized.matchAll(/\d+(?:\.\d+)?%?/g)].map((match) => ({
+  return [...normalized.matchAll(/\d+(?:,\d{3})*(?:\.\d+)?%?/g)].map((match) => ({
     anchor: metricAnchorBefore(
       normalized.slice(0, match.index ?? 0)
     ),
@@ -447,6 +447,21 @@ function supportsQuantifiedContexts(fact: string, source: string): boolean {
   );
 }
 
+const ATTRIBUTION_SUFFIX =
+  /^ *, *(?:as )?(?:confirmed|reported|validated|verified) by (?:the )?[a-z0-9][a-z0-9&'/-]*(?: [a-z0-9][a-z0-9&'/-]*){0,2}(?: (?:team|department|group|organization|org))?\.?$/;
+const CONDITIONAL_PATTERN =
+  /\b(?:if|would|could|might|may|should|suppose|imagine|hypothetical(?:ly)?)\b|如果|假如|假设|要是|若|本来会|可能会|或许|也许|打算|计划会|应该会/;
+const NEGATION_PATTERN =
+  /\b(?:not|never|no|none|without|cannot|can't|didn't|doesn't|don't|isn't|aren't|wasn't|weren't|won't)\b|没有|没|未|未曾|从未|无法|不能|不会|不|并非/;
+
+function hasConditional(value: string): boolean {
+  return CONDITIONAL_PATTERN.test(value);
+}
+
+function hasNegation(value: string): boolean {
+  return NEGATION_PATTERN.test(value);
+}
+
 function sourceSupportsFact(fact: string, source: string): boolean {
   const normalizedFact = fact
     .normalize("NFKC")
@@ -461,17 +476,29 @@ function sourceSupportsFact(fact: string, source: string): boolean {
   if (normalizedFact === "" || normalizedSource === "") {
     return false;
   }
+  if (hasConditional(normalizedFact)) {
+    return false;
+  }
+  if (hasConditional(normalizedSource) || hasNegation(normalizedSource) !== hasNegation(normalizedFact)) {
+    return false;
+  }
   const factNumbers = numbersIn(normalizedFact);
   // A comma alone can belong to a number or a metric qualifier.
-  const endsBeforeAttribution =
+  const endsAtAttribution =
     factNumbers.length > 0 &&
     normalizedSource.startsWith(normalizedFact) &&
-    /^ *, *(?:as )?(?:confirmed|reported|validated|verified) by \S/.test(
-      normalizedSource.slice(normalizedFact.length)
-    );
+    ATTRIBUTION_SUFFIX.test(normalizedSource.slice(normalizedFact.length));
+  if (
+    factNumbers.length > 0 &&
+    normalizedSource.startsWith(normalizedFact) &&
+    normalizedSource !== normalizedFact &&
+    !endsAtAttribution
+  ) {
+    return false;
+  }
   if (
     factNumbers.length > 0
-      ? normalizedSource === normalizedFact || endsBeforeAttribution
+      ? normalizedSource === normalizedFact || endsAtAttribution
       : normalizedSource.includes(normalizedFact)
   ) {
     return true;
@@ -519,6 +546,7 @@ function assertGroundedOutput(
     throw new Error("Optimization output copied a hypothetical reference answer");
   }
 
+  const baseContexts = factSegments(draft.baseVersion.markdown);
   const sourceContexts = [
     draft.baseVersion.markdown,
     draft.sourceVersion?.markdown ?? ""
@@ -534,6 +562,9 @@ function assertGroundedOutput(
   );
 
   for (const fact of factSegments(markdown)) {
+    if (baseContexts.includes(fact)) {
+      continue;
+    }
     if (sourceContexts.some((source) => sourceSupportsFact(fact, source))) {
       continue;
     }

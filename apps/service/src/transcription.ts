@@ -4,13 +4,15 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
+  realpath,
   rm,
   stat,
   unlink,
   writeFile
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import type {
@@ -37,6 +39,9 @@ export const MAX_TRANSCRIPTION_TIMEOUT_MS = 120_000;
 export const DEFAULT_VOICE_SWEEP_INTERVAL_MS = 60_000;
 export const MAX_TRANSCRIPTION_RESPONSE_BYTES = 1024 * 1024;
 const AUDIO_CONVERSION_TIMEOUT_PADDING_MS = 5_000;
+const AUDIO_ORPHAN_GRACE_MS = 15 * 60 * 1_000;
+const SERVICE_AUDIO_FILE_PATTERN =
+  /^voice_[a-z0-9_-]+\.(?:webm|ogg|m4a|wav|mp3)$/i;
 
 const ALLOWED_AUDIO_TYPES = new Set([
   "audio/webm",
@@ -179,6 +184,7 @@ export interface VoiceDraftStoreOptions {
   newId?: () => string;
   sweepIntervalMs?: number;
   beforeUploadCommit?: () => Promise<void>;
+  removeOrphanAudioFile?: (path: string) => Promise<void>;
 }
 
 export type TranscriptionServiceErrorCode =
@@ -938,6 +944,7 @@ export async function transcribeWithWhisperHttp(input: {
 export class VoiceDraftStore {
   private readonly now: Clock;
   private readonly newId: () => string;
+  private readonly dataDirectory: string;
   private readonly audioDirectory: string;
   private readonly activeTranscriptions = new Map<string, Promise<VoiceDraft>>();
   private readonly transcriptionControllers = new Map<
@@ -948,6 +955,7 @@ export class VoiceDraftStore {
   private readonly beforeUploadCommit:
     | (() => Promise<void>)
     | undefined;
+  private readonly removeOrphanAudioFile: (path: string) => Promise<void>;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private closed = false;
 
@@ -959,10 +967,13 @@ export class VoiceDraftStore {
   ) {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
+    this.dataDirectory = options.dataDir;
     this.audioDirectory = join(options.dataDir, "voice-audio");
     this.sweepIntervalMs =
       options.sweepIntervalMs ?? DEFAULT_VOICE_SWEEP_INTERVAL_MS;
     this.beforeUploadCommit = options.beforeUploadCommit;
+    this.removeOrphanAudioFile =
+      options.removeOrphanAudioFile ?? ((path) => unlink(path));
   }
 
   async start(): Promise<void> {
@@ -972,6 +983,7 @@ export class VoiceDraftStore {
     await this.cleanupExpired();
     await this.recoverInterruptedTranscriptions();
     await this.retryPendingAudioDeletion();
+    await this.sweepOrphanAudio();
     if (this.sweepIntervalMs > 0 && !this.sweepTimer) {
       this.sweepTimer = setInterval(() => {
         void this.sweep().catch(() => undefined);
@@ -986,6 +998,7 @@ export class VoiceDraftStore {
     }
     await this.cleanupExpired();
     await this.retryPendingAudioDeletion();
+    await this.sweepOrphanAudio();
   }
 
   async close(): Promise<void> {
@@ -1675,6 +1688,96 @@ export class VoiceDraftStore {
     );
   }
 
+  private async sweepOrphanAudio(): Promise<void> {
+    const referencedRows = this.database.connection
+      .prepare(`
+        SELECT audio_file_name
+        FROM voice_drafts
+        WHERE audio_file_name IS NOT NULL
+      `)
+      .all() as Array<{ audio_file_name: string | null }>;
+    const referenced = new Set(
+      referencedRows.flatMap((row) =>
+        row.audio_file_name ? [row.audio_file_name] : []
+      )
+    );
+    let physicalWorkspace: string;
+    let physicalAudioDirectory: string;
+    try {
+      [physicalWorkspace, physicalAudioDirectory] = await Promise.all([
+        realpath(this.dataDirectory),
+        realpath(this.audioDirectory)
+      ]);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ) {
+        return;
+      }
+      throw error;
+    }
+    const audioRelativePath = relative(
+      physicalWorkspace,
+      physicalAudioDirectory
+    );
+    if (
+      process.platform === "win32"
+        ? audioRelativePath.toLowerCase() !== "voice-audio"
+        : audioRelativePath !== "voice-audio"
+    ) {
+      return;
+    }
+
+    let entries;
+    try {
+      entries = await readdir(physicalAudioDirectory, {
+        withFileTypes: true
+      });
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ) {
+        return;
+      }
+      throw error;
+    }
+
+    const root = resolve(physicalAudioDirectory);
+    const agedBefore =
+      readClock(this.now) - AUDIO_DRAFT_TTL_MS - AUDIO_ORPHAN_GRACE_MS;
+    for (const entry of entries) {
+      if (
+        !entry.isFile() ||
+        !SERVICE_AUDIO_FILE_PATTERN.test(entry.name) ||
+        referenced.has(entry.name)
+      ) {
+        continue;
+      }
+      const audioPath = resolve(root, entry.name);
+      const relativePath = relative(root, audioPath);
+      if (
+        relativePath === "" ||
+        relativePath.startsWith("..") ||
+        isAbsolute(relativePath)
+      ) {
+        continue;
+      }
+      try {
+        const file = await stat(audioPath);
+        if (!file.isFile() || file.mtimeMs > agedBefore) {
+          continue;
+        }
+        await this.removeOrphanAudioFile(audioPath);
+      } catch {
+        continue;
+      }
+    }
+  }
+
   private recoverInterruptedTranscriptions(): void {
     const now = readClock(this.now);
     this.database.transaction((database) => {
@@ -2077,6 +2180,7 @@ export function createVoiceDraftStore(
       dataDir: options.dataDir,
       now: options.now,
       newId: options.newId,
+      removeOrphanAudioFile: options.removeOrphanAudioFile,
       sweepIntervalMs: options.sweepIntervalMs
     }
   );

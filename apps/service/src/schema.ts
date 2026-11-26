@@ -1074,6 +1074,17 @@ const migrations: Migration[] = [
           AND audio_delete_pending = 0;
       `);
     }
+  },
+  {
+    version: 13,
+    name: "interview_rubric_version",
+    apply(database) {
+      database.exec(`
+        ALTER TABLE interviews
+          ADD COLUMN rubric_version INTEGER NOT NULL DEFAULT 1
+          CHECK (rubric_version = 1);
+      `);
+    }
   }
 ];
 

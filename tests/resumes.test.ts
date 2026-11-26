@@ -2,6 +2,7 @@ import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
@@ -327,7 +328,7 @@ describe("resume versions", () => {
       .prepare("SELECT version, name FROM schema_migrations ORDER BY version")
       .all() as Array<{ version: number; name: string }>;
     expect(migrationVersions.map((migration) => migration.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
     ]);
     expect(migrationVersions[2]).toMatchObject({
       version: 3,
@@ -348,6 +349,10 @@ describe("resume versions", () => {
     expect(migrationVersions[6]).toMatchObject({
       version: 7,
       name: "round_reports_and_retests"
+    });
+    expect(migrationVersions[12]).toMatchObject({
+      version: 13,
+      name: "interview_rubric_version"
     });
 
     expect(() =>
@@ -423,6 +428,68 @@ describe("resume versions", () => {
         .prepare("SELECT markdown FROM resume_versions WHERE id = ?")
         .get("version_replace_probe")
     ).toEqual({ markdown: "replace probe" });
+  });
+
+  it("migrates interviews created before rubric versioning to v1", async () => {
+    const dataDir = await createWorkspace();
+    const database = await openTestDatabase(dataDir);
+    const resumes = createResumeStore(database, {
+      ownerId: "local-owner",
+      now: () => 1_700_000_000_400
+    });
+    const resume = resumes.createResume({
+      markdown: "# 合成简历\n\n- 旧面试迁移",
+      name: "旧面试",
+      requestId: "migration-rubric-resume"
+    });
+    database.connection
+      .prepare(`
+        INSERT INTO interviews (
+          id,
+          owner_id,
+          resume_id,
+          role,
+          company,
+          jd,
+          compensation,
+          initial_version_id,
+          default_version_id,
+          created_at,
+          updated_at
+        )
+        VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)
+      `)
+      .run(
+        "interview_pre_rubric",
+        "local-owner",
+        resume.id,
+        "旧版岗位",
+        resume.latestVersionId,
+        resume.latestVersionId,
+        1_700_000_000_401,
+        1_700_000_000_401
+      );
+    database.close();
+    databases.delete(database);
+
+    const legacy = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    try {
+      legacy.exec(`
+        ALTER TABLE interviews DROP COLUMN rubric_version;
+        DELETE FROM schema_migrations WHERE version = 13;
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const migrated = await openTestDatabase(dataDir);
+    expect(
+      migrated.connection
+        .prepare(
+          "SELECT rubric_version FROM interviews WHERE id = ?"
+        )
+        .get("interview_pre_rubric")
+    ).toEqual({ rubric_version: 1 });
   });
 
   it("blocks a newly saved version after archive but replays pre-archive receipts", async () => {
