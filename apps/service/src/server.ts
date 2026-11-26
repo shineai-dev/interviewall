@@ -2,7 +2,11 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 
 import type { AgentCommand, AgentKind } from "@learnall/ai";
-import type { ModelGateway } from "../../../packages/contracts/src/index.js";
+import {
+  APP_ID,
+  PROTOCOL_VERSION,
+  type ModelGateway
+} from "../../../packages/contracts/src/index.js";
 import {
   LOCAL_OWNER_ID,
   openLocalDatabase,
@@ -14,7 +18,9 @@ import {
   createApiHandler,
   readRequestBody,
   sendApiError,
-  serveStaticFile
+  serveStaticFile,
+  verifyWorkspaceRequest,
+  type ApiHandler
 } from "./http.js";
 import { createInterviewStore } from "./interviews.js";
 import { createOptimizationStore } from "./optimization.js";
@@ -50,6 +56,7 @@ export interface StartServerOptions {
 
 export interface LocalServer {
   origin: string;
+  workspaceId: string;
   address: {
     host: "127.0.0.1";
     port: number;
@@ -82,115 +89,35 @@ function listenOnLoopback(
   });
 }
 
-async function closeServer(
-  server: ReturnType<typeof createServer>,
-  database: LocalDatabase,
-  beforeClose: () => Promise<void>
-): Promise<void> {
-  try {
-    await beforeClose();
-  } finally {
-    try {
-      await new Promise<void>((resolveClose, rejectClose) => {
-        server.close((error) => {
-          if (error) {
-            rejectClose(error);
-            return;
-          }
-          resolveClose();
-        });
-        server.closeIdleConnections();
-      });
-    } finally {
-      database.close();
-    }
-  }
+function closeListener(server: ReturnType<typeof createServer>): Promise<void> {
+  return new Promise((resolveClose, rejectClose) => {
+    server.close((error) => {
+      if (error) {
+        rejectClose(error);
+        return;
+      }
+      resolveClose();
+    });
+    server.closeIdleConnections();
+  });
 }
 
 export async function startServer(options: StartServerOptions): Promise<LocalServer> {
-  const workspace = await resolveWorkspaceIdentity(options.dataDir);
-  const providerSettings = await openProviderSettings({
-    dataDir: options.dataDir,
-    now: options.now,
-    vault: options.credentialVault
-  });
-  const database = await openLocalDatabase({
-    workspace,
-    now: options.now?.()
-  });
-  const staticDir = resolve(process.cwd(), "dist", "web");
-  const resumes = createResumeStore(database, {
-    ownerId: LOCAL_OWNER_ID,
-    now: options.now,
-    newId: options.newId
-  });
-  const interviews = createInterviewStore(database, {
-    ownerId: LOCAL_OWNER_ID,
-    now: options.now,
-    newId: options.newId
-  });
-  const voiceSettings = createVoiceSettingsStore(database, {
-    ownerId: LOCAL_OWNER_ID,
-    now: options.now
-  });
-  const voiceDrafts = createVoiceDraftStore(database, {
-    dataDir: options.dataDir,
-    newId: options.newId,
-    now: options.now,
-    ownerId: LOCAL_OWNER_ID,
-    settings: voiceSettings,
-    sweepIntervalMs: options.voiceSweepIntervalMs
-  });
-  await voiceDrafts.start();
-  const providerGateway = new ProviderGateway({
-    commandResolver: options.commandResolver,
-    dataDir: options.dataDir,
-    newId: options.newId,
-    settings: providerSettings,
-    timeoutMs: options.providerTimeoutMs
-  });
-  const modelGateway = options.modelGateway ?? providerGateway;
-  const rounds = createRoundStore(database, {
-    ownerId: LOCAL_OWNER_ID,
-    modelGateway,
-    now: options.now,
-    newId: options.newId,
-    voiceDrafts
-  });
-  const reports = createReportStore(database, rounds, modelGateway, {
-    ownerId: LOCAL_OWNER_ID,
-    now: options.now,
-    newId: options.newId
-  });
-  const optimization = createOptimizationStore(
-    database,
-    resumes,
-    reports,
-    modelGateway,
-    {
-      ownerId: LOCAL_OWNER_ID,
-      now: options.now,
-      newId: options.newId
-    }
-  );
-  const apiHandler = createApiHandler({
-    workspaceId: workspace.id,
-    database,
-    resumes,
-    interviews,
-    rounds,
-    reports,
-    optimization,
-    voiceDrafts,
-    voiceSettings,
-    providerGateway,
-    providerSettings
-  });
   let localPort = 0;
+  let service: { apiHandler: ApiHandler; workspaceId: string } | undefined;
+  const staticDir = resolve(process.cwd(), "dist", "web");
 
   const server = createServer(async (request, response) => {
     try {
       assertLocalRequest(request, localPort);
+      if (service === undefined) {
+        throw new ApiRequestError(503, "SERVICE_STARTING", "InterviewAll is starting", {
+          app: APP_ID,
+          protocolVersion: PROTOCOL_VERSION
+        });
+      }
+      const { apiHandler, workspaceId } = service;
+      verifyWorkspaceRequest(request, response, workspaceId);
       const requestPath = new URL(
         request.url ?? "/",
         `http://${request.headers.host ?? "127.0.0.1"}`
@@ -220,7 +147,11 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       }
 
       if (error instanceof ApiRequestError) {
-        if (error.status === 413) {
+        if (
+          error.status === 413 ||
+          error.code === "SERVICE_STARTING" ||
+          error.code === "WORKSPACE_MISMATCH"
+        ) {
           request.pause();
           response.shouldKeepAlive = false;
         }
@@ -238,42 +169,135 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     }
   });
 
-  try {
-    localPort = await listenOnLoopback(server, options.port);
-  } catch (error) {
-    await optimization.close();
-    await reports.close();
-    await rounds.close();
-    await voiceDrafts.close();
-    await providerGateway.close();
-    database.close();
-    throw error;
+  // A launch that loses the port must leave the workspace and its active jobs alone.
+  localPort = await listenOnLoopback(server, options.port);
+  let database: LocalDatabase | undefined;
+  const stopStores: Array<() => Promise<void>> = [];
+  let closePromise: Promise<void> | undefined;
+  function close(): Promise<void> {
+    closePromise ??= (async () => {
+      try {
+        const errors: unknown[] = [];
+        for (const stop of stopStores) {
+          try {
+            await stop();
+          } catch (error) {
+            errors.push(error);
+          }
+        }
+        if (errors.length > 0) {
+          throw new AggregateError(errors, "Failed to close InterviewAll stores");
+        }
+      } finally {
+        try {
+          await closeListener(server);
+        } finally {
+          database?.close();
+        }
+      }
+    })();
+    return closePromise;
   }
 
-  const origin = `http://127.0.0.1:${localPort}`;
-  let closePromise: Promise<void> | undefined;
-  const recovery = rounds.recoverPendingActions().catch(() => undefined);
-  const reportRecovery = recovery
-    .then(() => reports.recoverPendingReports())
-    .catch(() => undefined);
+  try {
+    const workspace = await resolveWorkspaceIdentity(options.dataDir);
+    const providerSettings = await openProviderSettings({
+      dataDir: options.dataDir,
+      now: options.now,
+      vault: options.credentialVault
+    });
+    database = await openLocalDatabase({
+      workspace,
+      now: options.now?.()
+    });
+    const resumes = createResumeStore(database, {
+      ownerId: LOCAL_OWNER_ID,
+      now: options.now,
+      newId: options.newId
+    });
+    const interviews = createInterviewStore(database, {
+      ownerId: LOCAL_OWNER_ID,
+      now: options.now,
+      newId: options.newId
+    });
+    const voiceSettings = createVoiceSettingsStore(database, {
+      ownerId: LOCAL_OWNER_ID,
+      now: options.now
+    });
+    const providerGateway = new ProviderGateway({
+      commandResolver: options.commandResolver,
+      dataDir: options.dataDir,
+      newId: options.newId,
+      settings: providerSettings,
+      timeoutMs: options.providerTimeoutMs
+    });
+    stopStores.unshift(() => providerGateway.close());
+    const voiceDrafts = createVoiceDraftStore(database, {
+      dataDir: options.dataDir,
+      newId: options.newId,
+      now: options.now,
+      ownerId: LOCAL_OWNER_ID,
+      settings: voiceSettings,
+      sweepIntervalMs: options.voiceSweepIntervalMs
+    });
+    stopStores.unshift(() => voiceDrafts.close());
+    const modelGateway = options.modelGateway ?? providerGateway;
+    const rounds = createRoundStore(database, {
+      ownerId: LOCAL_OWNER_ID,
+      modelGateway,
+      now: options.now,
+      newId: options.newId,
+      voiceDrafts
+    });
+    stopStores.unshift(() => rounds.close());
+    const reports = createReportStore(database, rounds, modelGateway, {
+      ownerId: LOCAL_OWNER_ID,
+      now: options.now,
+      newId: options.newId
+    });
+    stopStores.unshift(() => reports.close());
+    const optimization = createOptimizationStore(
+      database,
+      resumes,
+      reports,
+      modelGateway,
+      {
+        ownerId: LOCAL_OWNER_ID,
+        now: options.now,
+        newId: options.newId
+      }
+    );
+    stopStores.unshift(() => optimization.close());
+    const apiHandler = createApiHandler({
+      workspaceId: workspace.id,
+      database,
+      resumes,
+      interviews,
+      rounds,
+      reports,
+      optimization,
+      voiceDrafts,
+      voiceSettings,
+      providerGateway,
+      providerSettings
+    });
 
-  return {
-    origin,
-    address: {
-      host: "127.0.0.1",
-      port: localPort
-    },
-    close() {
-      closePromise ??= closeServer(server, database, async () => {
-        await optimization.close();
-        await reports.close();
-        await rounds.close();
-        await voiceDrafts.close();
-        await providerGateway.close();
-        await recovery;
-        await reportRecovery;
-      });
-      return closePromise;
-    }
-  };
+    await voiceDrafts.start();
+    const reportRecovery = rounds.recoverPendingActions()
+      .catch(() => undefined)
+      .then(() => reports.recoverPendingReports())
+      .catch(() => undefined);
+    stopStores.push(() => reportRecovery);
+    service = { apiHandler, workspaceId: workspace.id };
+
+    return {
+      origin: `http://127.0.0.1:${localPort}`,
+      address: { host: "127.0.0.1", port: localPort },
+      workspaceId: workspace.id,
+      close
+    };
+  } catch (error) {
+    await close().catch(() => undefined);
+    throw error;
+  }
 }

@@ -5,6 +5,7 @@ import { readFile, stat } from "node:fs/promises";
 import {
   APP_ID,
   PROTOCOL_VERSION,
+  WORKSPACE_ID_HEADER,
   type ApiErrorResponse,
   type ArchiveResumeRequest,
   type AnswerRequest,
@@ -184,6 +185,22 @@ export function assertLocalRequest(
     !LOOPBACK_HOSTS.has(parsedOrigin.hostname)
   ) {
     throw new ApiRequestError(403, "ORIGIN_NOT_ALLOWED", "Browser origin is not allowed");
+  }
+}
+
+export function verifyWorkspaceRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  workspaceId: string
+): void {
+  response.setHeader(WORKSPACE_ID_HEADER, workspaceId);
+  const expectedWorkspaceId = request.headers[WORKSPACE_ID_HEADER];
+  if (expectedWorkspaceId !== undefined && expectedWorkspaceId !== workspaceId) {
+    throw new ApiRequestError(
+      409,
+      "WORKSPACE_MISMATCH",
+      "本地服务的工作区已变更。请检查本地服务使用的工作区，然后重新启动 InterviewAll。"
+    );
   }
 }
 

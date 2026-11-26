@@ -2,7 +2,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { DEFAULT_PORT, startServer } from "./server.js";
-import { resolveWorkspaceIdentity } from "./workspace.js";
 
 function defaultDataDirectory(): string {
   const appDataDirectory =
@@ -21,37 +20,37 @@ if (!Number.isInteger(portValue) || portValue < 0 || portValue > 65_535) {
 
 const dataDir =
   process.env.INTERVIEWALL_DATA_DIR ?? defaultDataDirectory();
-const workspace = await resolveWorkspaceIdentity(dataDir);
+const hasIpcParent = process.send !== undefined;
 const server = await startServer({
   dataDir,
   port: portValue
+}).catch(async (error: unknown) => {
+  if ((error as NodeJS.ErrnoException)?.code === "EADDRINUSE") {
+    await sendToParent({
+      origin: `http://127.0.0.1:${portValue}`,
+      type: "interviewall-service-bind-lost"
+    });
+  }
+  throw error;
 });
 
 console.info(`InterviewAll local service listening at ${server.origin}`);
 
-let stopping = false;
+async function sendToParent(message: object): Promise<void> {
+  if (process.connected) {
+    await new Promise<void>((resolve) => {
+      process.send?.(message, () => resolve());
+    });
+  }
+}
+
 let stopPromise: Promise<void> | undefined;
-async function stop(): Promise<void> {
+function stop(): Promise<void> {
   stopPromise ??= (async () => {
-    if (stopping) {
-      return;
-    }
-
-    stopping = true;
     await server.close();
-
+    await sendToParent({ type: "interviewall-service-stopped" });
     if (process.connected) {
-      await new Promise<void>((resolve) => {
-        process.send?.(
-          {
-            type: "interviewall-service-stopped"
-          },
-          () => {
-            process.disconnect?.();
-            resolve();
-          }
-        );
-      });
+      process.disconnect?.();
     }
   })();
   return stopPromise;
@@ -76,12 +75,14 @@ process.on("message", (message: unknown) => {
 });
 
 if (process.connected) {
-  process.send?.({
-    origin: server.origin,
-    type: "interviewall-service-ready",
-    workspaceId: workspace.id
-  });
   process.once("disconnect", () => {
     void stop();
   });
+  await sendToParent({
+    origin: server.origin,
+    type: "interviewall-service-ready",
+    workspaceId: server.workspaceId
+  });
+} else if (hasIpcParent) {
+  await stop();
 }
