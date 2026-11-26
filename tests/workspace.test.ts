@@ -1,11 +1,12 @@
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, rmdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { openLocalDatabase, runInTransaction } from "../apps/service/src/db.js";
+import { MemoryCredentialVault, openProviderSettings } from "../apps/service/src/providers.js";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
 import { resolveWorkspaceIdentity } from "../apps/service/src/workspace.js";
 
@@ -122,6 +123,39 @@ afterEach(async () => {
 });
 
 describe("local workspace service", () => {
+  it("reads startup workspace provider settings and credential status after junction retargeting", async () => {
+    const original = await createWorkspace();
+    const outside = await createWorkspace();
+    const junction = join(await createWorkspace(), "workspace");
+    await symlink(original, junction, "junction");
+    const vault = new MemoryCredentialVault();
+    const originalSettings = await openProviderSettings({ dataDir: original, vault });
+    const outsideSettings = await openProviderSettings({ dataDir: outside });
+    const provider = {
+      defaultModel: "fixture-api",
+      endpoint: "http://127.0.0.1:1/v1",
+      kind: "api"
+    } as const;
+    await originalSettings.saveConnection("api", {
+      ...provider, name: "Original workspace", apiKey: "fixture-key"
+    });
+    await outsideSettings.saveConnection("api", { ...provider, name: "Other workspace" });
+    const [reference] = vault.values.keys();
+    await mkdir(join(original, "credentials"));
+    await writeFile(join(original, "credentials", `${reference}.dpapi`), "fixture");
+    const server = await startWorkspace(junction);
+    const port = Number(new URL(server.origin).port);
+
+    await rmdir(junction);
+    await symlink(outside, junction, "junction");
+
+    const response = await call(port, { path: "/api/settings" });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body).connections).toMatchObject([
+      { id: "api", name: "Original workspace", credentialStored: true }
+    ]);
+  });
+
   it("health identifies only the requested workspace", async () => {
     const primaryDirectory = await createWorkspace();
     const first = await startWorkspace(primaryDirectory);

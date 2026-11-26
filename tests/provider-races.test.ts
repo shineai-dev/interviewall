@@ -273,6 +273,69 @@ describe("provider deadline resources", () => {
 });
 
 describe("provider settings serialization", () => {
+  it.each(["rotation", "second rotation", "recreation", "abort", "unchanged"] as const)(
+    "handles a missing vault result after %s during an in-flight credential read",
+    async (change) => {
+      const dataDir = await createWorkspace();
+      const vault = new MemoryCredentialVault();
+      const writer = await openProviderSettings({ dataDir, vault });
+      await writer.saveConnection("primary", { ...api, apiKey: "original-key" });
+      const [originalReference] = vault.values.keys();
+      expect(originalReference).toBeDefined();
+      const reader = await openProviderSettings({ dataDir, vault });
+      const readStarted = gate<string>();
+      const releaseRead = gate();
+      const controller = new AbortController();
+      const read = vault.read.bind(vault);
+      const readSpy = vi.spyOn(vault, "read").mockImplementationOnce(async (reference) => {
+        readStarted.resolve(reference);
+        await releaseRead.promise;
+        return read(reference);
+      });
+      if (change === "second rotation") {
+        readSpy.mockImplementationOnce(async (reference) => {
+          await writer.saveConnection("primary", { ...api, apiKey: "newest-key" });
+          return read(reference);
+        });
+      }
+      const pending = reader.getApiKey("primary", controller.signal);
+      const observed = pending.catch((error: unknown) => error);
+      try {
+        expect(await readStarted.promise).toBe(originalReference);
+        if (change === "recreation") {
+          await writer.deleteConnection("primary");
+        }
+        if (change === "unchanged") {
+          await vault.delete(originalReference!);
+        } else {
+          await writer.saveConnection("primary", { ...api, apiKey: "replacement-key" });
+        }
+        expect(vault.values.has(originalReference!)).toBe(false);
+        if (change === "abort") {
+          controller.abort(new Error("credential read cancelled"));
+        }
+      } finally {
+        releaseRead.resolve();
+        await observed;
+      }
+      if (change === "rotation") {
+        await expect(pending).resolves.toBe("replacement-key");
+        const [replacementReference] = vault.values.keys();
+        expect(readSpy.mock.calls).toEqual([
+          [originalReference, controller.signal],
+          [replacementReference, controller.signal]
+        ]);
+      } else if (change === "abort") {
+        await expect(pending).rejects.toBe(controller.signal.reason);
+      } else {
+        await expect(pending).resolves.toBeUndefined();
+      }
+      expect(readSpy).toHaveBeenCalledTimes(
+        change === "rotation" || change === "second rotation" ? 2 : 1
+      );
+    }
+  );
+
   it("keeps the old connection and credential when rotation or deletion cannot publish", async () => {
     const dataDir = await createWorkspace();
     const vault = new MemoryCredentialVault();

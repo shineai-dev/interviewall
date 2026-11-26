@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -178,6 +179,7 @@ interface AudioDeletionTarget {
 
 export interface VoiceDraftStoreOptions {
   ownerId: string;
+  /** The physical workspace path used to open the database. */
   dataDir: string;
   settings: VoiceSettingsStore;
   now?: Clock;
@@ -944,7 +946,6 @@ export async function transcribeWithWhisperHttp(input: {
 export class VoiceDraftStore {
   private readonly now: Clock;
   private readonly newId: () => string;
-  private readonly dataDirectory: string;
   private readonly audioDirectory: string;
   private readonly activeTranscriptions = new Map<string, Promise<VoiceDraft>>();
   private readonly transcriptionControllers = new Map<
@@ -967,7 +968,6 @@ export class VoiceDraftStore {
   ) {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
-    this.dataDirectory = options.dataDir;
     this.audioDirectory = join(options.dataDir, "voice-audio");
     this.sweepIntervalMs =
       options.sweepIntervalMs ?? DEFAULT_VOICE_SWEEP_INTERVAL_MS;
@@ -1688,6 +1688,18 @@ export class VoiceDraftStore {
     );
   }
 
+  private async resolveOwnedAudioDirectory(): Promise<string | undefined> {
+    if (!(await lstat(this.audioDirectory)).isDirectory()) {
+      return undefined;
+    }
+    const physicalPath = await realpath(this.audioDirectory);
+    // Compare with the startup path so a replaced workspace or audio directory
+    // cannot redirect cleanup to files belonging to another workspace.
+    return relative(this.audioDirectory, physicalPath) === ""
+      ? physicalPath
+      : undefined;
+  }
+
   private async sweepOrphanAudio(): Promise<void> {
     const referencedRows = this.database.connection
       .prepare(`
@@ -1701,40 +1713,15 @@ export class VoiceDraftStore {
         row.audio_file_name ? [row.audio_file_name] : []
       )
     );
-    let physicalWorkspace: string;
-    let physicalAudioDirectory: string;
-    try {
-      [physicalWorkspace, physicalAudioDirectory] = await Promise.all([
-        realpath(this.dataDirectory),
-        realpath(this.audioDirectory)
-      ]);
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        error.code === "ENOENT"
-      ) {
-        return;
-      }
-      throw error;
-    }
-    const audioRelativePath = relative(
-      physicalWorkspace,
-      physicalAudioDirectory
-    );
-    if (
-      process.platform === "win32"
-        ? audioRelativePath.toLowerCase() !== "voice-audio"
-        : audioRelativePath !== "voice-audio"
-    ) {
-      return;
-    }
-
+    let root: string;
     let entries;
     try {
-      entries = await readdir(physicalAudioDirectory, {
-        withFileTypes: true
-      });
+      const audioDirectory = await this.resolveOwnedAudioDirectory();
+      if (!audioDirectory) {
+        return;
+      }
+      root = audioDirectory;
+      entries = await readdir(root, { withFileTypes: true });
     } catch (error) {
       if (
         error instanceof Error &&
@@ -1746,7 +1733,6 @@ export class VoiceDraftStore {
       throw error;
     }
 
-    const root = resolve(physicalAudioDirectory);
     const agedBefore =
       readClock(this.now) - AUDIO_DRAFT_TTL_MS - AUDIO_ORPHAN_GRACE_MS;
     for (const entry of entries) {
@@ -1770,6 +1756,9 @@ export class VoiceDraftStore {
         const file = await stat(audioPath);
         if (!file.isFile() || file.mtimeMs > agedBefore) {
           continue;
+        }
+        if (!(await this.resolveOwnedAudioDirectory())) {
+          return;
         }
         await this.removeOrphanAudioFile(audioPath);
       } catch {
@@ -2139,7 +2128,13 @@ export class VoiceDraftStore {
     if (!fileName) {
       return;
     }
-    await unlink(join(this.audioDirectory, fileName)).catch((error) => {
+    try {
+      const audioDirectory = await this.resolveOwnedAudioDirectory();
+      if (!audioDirectory) {
+        throw new Error("The voice audio directory is outside the workspace binding");
+      }
+      await unlink(join(audioDirectory, fileName));
+    } catch (error) {
       if (
         !(
           error instanceof Error &&
@@ -2149,7 +2144,7 @@ export class VoiceDraftStore {
       ) {
         throw error;
       }
-    });
+    }
   }
 }
 
