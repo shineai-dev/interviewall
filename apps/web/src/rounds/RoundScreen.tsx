@@ -5,7 +5,7 @@ import type {
   RoundDetail,
   Route
 } from "../../../../packages/contracts/src/index.js";
-import { readSettings } from "../settings/api.js";
+import { readSettings, WorkspaceApiError } from "../settings/api.js";
 import { ReportPanel } from "../reports/ReportPanel.js";
 import {
   advanceRound,
@@ -223,17 +223,23 @@ function RoundSession({
     setBusyAction(key);
     setActionError("");
     let mutationError: string | undefined;
+    let uncertainAnswerDelivery = false;
     try {
       try {
         await operation();
       } catch (error) {
         mutationError = error instanceof Error ? error.message : `${label}失败。`;
+        uncertainAnswerDelivery =
+          key.startsWith("answer:") && !(error instanceof WorkspaceApiError);
       }
       if (transition !== roundTransition.current) {
         return false;
       }
       if (mutationError !== undefined) {
         setActionError(mutationError);
+      }
+      if (uncertainAnswerDelivery) {
+        return false;
       }
       const detail = await readRound(round.id);
       if (transition !== roundTransition.current) {
