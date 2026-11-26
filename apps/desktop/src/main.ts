@@ -9,6 +9,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { WORKSPACE_ID_HEADER } from "../../../packages/contracts/src/index.js";
 import { resolveWorkspaceIdentity } from "../../service/src/workspace.js";
 import {
   attachOrStartService,
@@ -131,12 +132,11 @@ function installNavigationPolicy(window: BrowserWindow, origin: string): void {
   });
 }
 
-function installPermissionPolicy(origin: string): void {
+function installSessionPolicy(origin: string, workspaceId: string): void {
   const defaultSession = session.defaultSession;
+  const httpRequests = { urls: ["http://*/*", "https://*/*"] };
   defaultSession.webRequest.onBeforeRequest(
-    {
-      urls: ["http://*/*", "https://*/*"]
-    },
+    httpRequests,
     (details, callback) => {
       callback({
         cancel: !isSameLocalOrigin(origin, details.url)
@@ -148,6 +148,43 @@ function installPermissionPolicy(origin: string): void {
     mainWindow !== null &&
     !mainWindow.isDestroyed() &&
     mainWindow.webContents.id === webContentsId;
+
+  defaultSession.webRequest.onBeforeSendHeaders(httpRequests, (details, callback) => {
+    if (!isSameLocalOrigin(origin, details.url)) {
+      callback({});
+      return;
+    }
+    const headers = details.requestHeaders;
+    for (const name of Object.keys(headers)) {
+      if (name.toLowerCase() === WORKSPACE_ID_HEADER) {
+        delete headers[name];
+      }
+    }
+    headers[WORKSPACE_ID_HEADER] = workspaceId;
+    callback({ requestHeaders: headers });
+  });
+
+  defaultSession.webRequest.onHeadersReceived(httpRequests, (details, callback) => {
+    if (!isSameLocalOrigin(origin, details.url)) {
+      callback({ cancel: true });
+      return;
+    }
+    const identities = Object.entries(details.responseHeaders ?? {}).flatMap(
+      ([name, values]) => name.toLowerCase() === WORKSPACE_ID_HEADER ? values : []
+    );
+    if (identities.length === 1 && identities[0] === workspaceId) {
+      callback({});
+      return;
+    }
+
+    callback({ cancel: true });
+    if (isTrustedWindow(details.webContentsId)) {
+      showErrorWindow(
+        new Error("无法验证本地服务的工作区身份。请检查端口和工作区，然后重新启动 InterviewAll。"),
+        origin
+      );
+    }
+  });
 
   defaultSession.setPermissionRequestHandler(
     (webContents, permission, callback, details) => {
@@ -200,7 +237,7 @@ function createMainWindow(origin: string): void {
   installNavigationPolicy(window, origin);
   let loadFailureReported = false;
   const reportLoadFailure = (error: unknown): void => {
-    if (!loadFailureReported) {
+    if (mainWindow === window && !loadFailureReported) {
       loadFailureReported = true;
       showErrorWindow(error, origin);
     }
@@ -255,7 +292,7 @@ async function startDesktop(): Promise<void> {
       },
       workspaceId: workspace.id
     });
-    installPermissionPolicy(serviceHandle.origin);
+    installSessionPolicy(serviceHandle.origin, workspace.id);
     createMainWindow(serviceHandle.origin);
   } catch (error) {
     showErrorWindow(error, origin);
