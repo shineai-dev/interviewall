@@ -43,6 +43,9 @@ npm run desktop
 没有匹配服务时，桌面端启动自己持有的服务子进程。关闭桌面只关闭自启子进程，
 独立运行的 `npm run serve` 不会被关闭。
 
+Electron 已经提供服务时，直接在 Edge 打开同一个回环地址，默认是
+`http://127.0.0.1:4185`。两端通过该服务读取同一个工作区，启动一次服务即可。
+
 已有构建产物时，也可只启动 Electron：
 
 ```powershell
@@ -54,7 +57,9 @@ npm run desktop:start
 默认数据目录为 `%LOCALAPPDATA%\InterviewAll`，默认服务地址为
 `http://127.0.0.1:4185`。服务只监听回环地址。
 
-浏览器与桌面必须指向同一数据目录。自定义示例：
+服务使用 `INTERVIEWALL_DATA_DIR` 选择保存简历、面试、连接设置和语音草稿的工作区。
+Edge 通过回环 URL 访问服务，Electron 使用同一个工作区路径和服务地址。例如，先启动
+独立服务：
 
 ```powershell
 $env:INTERVIEWALL_DATA_DIR = "C:\Users\me\InterviewAllWorkspace"
@@ -70,17 +75,23 @@ $env:INTERVIEWALL_ORIGIN = "http://127.0.0.1:4190"
 npm run desktop:start
 ```
 
+此时 Edge 打开 `http://127.0.0.1:4190`。如果由 Electron 自启服务，设置
+`INTERVIEWALL_DATA_DIR` 和 `INTERVIEWALL_ORIGIN` 后先启动 Electron，再从 Edge
+打开 `INTERVIEWALL_ORIGIN` 指定的地址。
+
 如果 `INTERVIEWALL_ORIGIN` 被其他应用占用，或服务属于另一个工作区，桌面窗口会
 显示可读的启动错误，而不是空白窗口。
 
 ## 模型连接
 
-打开“设置”配置面试模型连接。支持：
+在“设置”添加面试模型连接，填写连接名称、标识和模型。四种连接的配置方式如下。
 
-- OpenAI Chat Completions 兼容 API
-- Codex app-server
-- DeepSeek Harness ACP
-- CodeBuddy ACP
+- OpenAI Chat Completions 兼容 API。填写接口地址和 API 密钥。
+- Codex app-server。使用本机 Codex CLI 的 app-server。
+- DeepSeek Harness ACP。使用本机 DeepSeek Harness 的 ACP 命令。
+- CodeBuddy ACP。使用本机 CodeBuddy 的 ACP 命令。
+
+保存后可在连接列表中点“检测”，再点“设为默认”指定新面试使用的模型。
 
 API 密钥由本地服务保存，不会回传到浏览器或桌面渲染进程。面试连接与语音转写
 设置相互独立。每轮开始时固定模型路由，报告记录对话配置和实际评估模型。
@@ -130,9 +141,11 @@ $env:INTERVIEWALL_E2E_PORT = "4201"
 npm run test:e2e:desktop
 ```
 
-Playwright 根进程会在未提供 `INTERVIEWALL_E2E_DATA_DIR` 时用 `mkdtemp` 创建本次运行
-专用的临时工作区，worker 复用继承的同一目录。调用方显式提供该变量时，测试启动器和
-测试服务都不会删除该目录。
+每次 Playwright 运行都用 `mkdtemp` 创建专用临时工作区。worker 和测试服务只接受继承的
+本次运行标识及其匹配目录，创建者负责清理。运行前请清除
+`INTERVIEWALL_E2E_DATA_DIR` 和 `INTERVIEWALL_E2E_RUN_ID`；目录或标识不匹配时，
+测试服务会在打开数据库前退出。直接运行 `node tests/e2e/start-fixture.mjs` 同样会
+分配新的临时工作区。
 
 完整验收说明见 [docs/verification/phase-one.md](docs/verification/phase-one.md)。
 

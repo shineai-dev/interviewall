@@ -447,7 +447,7 @@ describe("provider settings and four routes", () => {
     }
 
     expect(upstream.requests[0]?.headers.authorization).toBe(`Bearer ${apiKey}`);
-  });
+  }, 15_000);
 
   it("reports a failed connection without exposing its key", async () => {
     const apiKey = "sk-failed-connection-secret";

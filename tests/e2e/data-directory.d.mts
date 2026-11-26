@@ -1,6 +1,7 @@
 export interface E2eDataDirectoryHandle {
-  owned: boolean;
-  path: string;
+  readonly owned: boolean;
+  readonly path: string;
+  readonly runId: string;
 }
 
 export function resolveE2eDataDirectory(

@@ -1,6 +1,5 @@
 import { defineConfig } from "@playwright/test";
 import { writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
@@ -8,7 +7,7 @@ import {
   resolveE2eDataDirectory
 } from "./tests/e2e/data-directory.mjs";
 
-function createSyntheticAudioFixture(): string {
+function writeSyntheticAudioFixture(path: string): void {
   const sampleRate = 16_000;
   const durationSeconds = 3;
   const sampleCount = sampleRate * durationSeconds;
@@ -33,20 +32,19 @@ function createSyntheticAudioFixture(): string {
     );
     buffer.writeInt16LE(sample, 44 + index * 2);
   }
-  const path = join(tmpdir(), "interviewall-e2e-synthetic-microphone.wav");
   writeFileSync(path, buffer);
-  return path;
 }
 
-const syntheticAudioFile = createSyntheticAudioFixture();
 const e2ePort = Number(process.env.INTERVIEWALL_E2E_PORT ?? 4199);
 const e2eDataDirectory = resolveE2eDataDirectory();
-const e2eDataDir = e2eDataDirectory.path;
-process.env.INTERVIEWALL_E2E_AUDIO_FILE = syntheticAudioFile;
-process.env.INTERVIEWALL_E2E_DATA_DIR = e2eDataDir;
+const syntheticAudioFile = join(e2eDataDirectory.path, "synthetic-microphone.wav");
 if (e2eDataDirectory.owned) {
   process.once("exit", () => cleanupE2eDataDirectory(e2eDataDirectory));
+  writeSyntheticAudioFixture(syntheticAudioFile);
 }
+process.env.INTERVIEWALL_E2E_AUDIO_FILE = syntheticAudioFile;
+process.env.INTERVIEWALL_E2E_DATA_DIR = e2eDataDirectory.path;
+process.env.INTERVIEWALL_E2E_RUN_ID = e2eDataDirectory.runId;
 
 const fakeMediaOptions = {
   args: [
@@ -91,7 +89,8 @@ export default defineConfig({
   webServer: {
     command: "node tests/e2e/start-fixture.mjs",
     env: {
-      INTERVIEWALL_E2E_DATA_DIR: e2eDataDir,
+      INTERVIEWALL_E2E_DATA_DIR: e2eDataDirectory.path,
+      INTERVIEWALL_E2E_RUN_ID: e2eDataDirectory.runId,
       INTERVIEWALL_E2E_PORT: String(e2ePort)
     },
     reuseExistingServer: false,

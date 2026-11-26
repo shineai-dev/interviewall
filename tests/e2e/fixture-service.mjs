@@ -1,10 +1,13 @@
-import { startServer } from "../../dist/service/apps/service/src/server.js";
 import {
   cleanupE2eDataDirectory,
   resolveE2eDataDirectory
 } from "./data-directory.mjs";
 
 const dataDirectory = resolveE2eDataDirectory();
+if (dataDirectory.owned) {
+  process.once("exit", () => cleanupE2eDataDirectory(dataDirectory));
+}
+const { startServer } = await import("../../dist/service/apps/service/src/server.js");
 const dataDir = dataDirectory.path;
 const port = Number(process.env.INTERVIEWALL_E2E_PORT ?? 4199);
 const topics = Array.from({ length: 6 }, (_, index) => ({

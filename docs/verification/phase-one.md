@@ -2,8 +2,7 @@
 
 ## 环境
 
-- 分支：`feature/phase-one-desktop`
-- 基线：`dce7e0e`
+- 本次 E2E 审查修订在 `feature/phase-one` 上进行，起点为集成提交 `b0f3d16`。
 - Windows x64
 - 实际验收开发运行时：Node `26.13.0`
 - 桌面运行时：Electron `45.4.1`，内嵌 Node `24.22.3`
@@ -30,20 +29,25 @@ Electron 官方 Windows x64 ZIP 的已认证 SHA-256 为
 - 麦克风只允许可信窗口、主框架、精确同源和纯音频请求。
 - 其他来源、非主框架、摄像头、混合媒体和非媒体权限均拒绝。
 - 渲染端启用 context isolation 和 sandbox，禁用 Node 集成。
-- Playwright 根进程创建并持有本次运行的工作区；worker 复用继承路径，调用方提供的
-  目录不会被测试启动器或测试服务删除。
+
+`tests/e2e-data-directory.test.ts` 验证已有调用方工作区在解析阶段被拒绝，合成哨兵
+及目录内容保持原样。Playwright 根进程为每次运行创建临时工作区，worker 和测试服务
+使用继承的标识验证目录，只有创建者负责清理。测试服务在启动本地服务、打开 SQLite
+之前完成验证。直接启动测试服务时会分配一个新工作区。
 
 `tests/e2e/desktop.spec.ts` 使用临时工作区和合成数据覆盖：
 
 - Web 创建简历 v1、创建面试并开始第 1 轮。
-- Web 上传合成录音并形成未提交转写草稿。
-- Web 保存简历 v2；Electron 恢复第 1 轮，读取同一转写草稿。
+- Web 上传合成录音。第一次转写失败，录音仍保存在未提交草稿中。
+- Web 保存简历 v2。Electron 恢复第 1 轮并重试同一草稿。断言草稿 ID 一致、没有新增
+  草稿，且两次 ASR 请求的 WAV 文件字节完全相同。比较仅使用 multipart 的文件内容。
 - Electron 实际申请合成麦克风、转写、校对并提交回答。
 - 实际应用页面可见后，从应用文档注入指向独立回环 HTTP 监听器的合成链接；可信 URL
   保持不变，监听器收到零请求，摄像头媒体请求被拒绝。
-- 第 1 轮始终使用 v1；桌面报告生成后以 v2 为基线、v1 为证据保存 v3。
+- 第 1 轮始终使用 v1。桌面报告生成后以 v2 为基线、v1 为证据生成 AI 草稿。在 Electron
+  修改生成内容并核对实时 diff 后保存 v3。
 - 关闭 Electron 后，Web 使用的独立服务仍可访问。
-- Web 看到 v3，并开始使用 v3 的第 2 轮，显示 v1 → v3 提示。
+- Edge 打开 v3 并核对保存后的完整 Markdown，再使用 v3 开始第 2 轮，显示 v1 → v3 提示。
 - 第 2 轮进行中保存 v4，查看 v3 → v4 的实际版本 diff；第 2 轮继续固定 v3。
 - 从第 1 轮报告完成并打开一个故障处置重练报告；重练使用 v4、父轮为 v1。
 - 两轮正式报告显示趋势，比较区域包含重练子轮。
@@ -60,6 +64,13 @@ Electron 官方 Windows x64 ZIP 的已认证 SHA-256 为
 `ffmpeg`。
 
 ## 真实连接范围
+
+集成验收使用 Electron `45.4.1` 做了一次独立的生产入口冒烟测试。Electron 通过实际编译的
+本地 CLI `dist/service/apps/service/src/cli.js` 在新建的 `mkdtemp` 工作区和随机回环
+端口自启服务。通过 Edge 界面创建含合成
+Markdown 的简历 v1 后，重新加载 Electron 页面，看到相同的标题。关闭 Electron 后，
+它持有的服务停止响应。该冒烟验收只用到文字工作流，没有调用模型或语音转写适配器。
+专用桌面 E2E 使用合成模型网关与本地 ASR 协议替身。
 
 本任务验证了真实 Electron 运行时、真实 Edge、真实本地 HTTP 服务、SQLite
 共享存储、Electron IPC 生命周期和 Chromium 合成麦克风。没有向外部模型提供商
@@ -80,7 +91,9 @@ Electron 官方 Windows x64 ZIP 的已认证 SHA-256 为
   `webSecurity: true`。
 - 服务保持 `127.0.0.1` 监听和同源写入限制。
 
-## 命令结果
+## 桌面交付基线命令记录
+
+以下结果来自原桌面交付分支 `feature/phase-one-desktop`，其开发基线为 `dce7e0e`。
 
 ```text
 npm ci

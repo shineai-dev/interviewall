@@ -11,7 +11,13 @@ import {
   type Page
 } from "@playwright/test";
 
+import type {
+  VoiceDraft,
+  VoiceDraftListResponse
+} from "../../packages/contracts/src/index.js";
+
 const baseURL = `http://127.0.0.1:${process.env.INTERVIEWALL_E2E_PORT ?? 4199}`;
+const asrText = "这是由桌面端到端验收转写替身返回的合成回答。";
 const asrServers: Server[] = [];
 const temporaryDirectories: string[] = [];
 const electronApplications: ElectronApplication[] = [];
@@ -38,14 +44,32 @@ async function reserveLoopbackPort(): Promise<number> {
   return address.port;
 }
 
-async function startAsrFixture(): Promise<string> {
-  const server = createServer((_request, response) => {
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(
-      JSON.stringify({
-        text: "这是由桌面端到端验收转写替身返回的合成回答。"
-      })
-    );
+async function startAsrFixture() {
+  const wavPayloads: Buffer[] = [];
+  const server = createServer(async (request, response) => {
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) {
+        chunks.push(chunk as Buffer);
+      }
+      const form = await new Response(Uint8Array.from(Buffer.concat(chunks)), {
+        headers: { "Content-Type": request.headers["content-type"] ?? "" }
+      }).formData();
+      const file = form.get("file");
+      if (!(file instanceof File) || file.type !== "audio/wav") {
+        throw new Error("Expected a WAV file in the ASR request");
+      }
+      wavPayloads.push(Buffer.from(await file.arrayBuffer()));
+
+      if (wavPayloads.length === 1) {
+        response.writeHead(503).end("Synthetic first-attempt ASR failure");
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ text: asrText }));
+    } catch {
+      response.writeHead(400).end("Invalid ASR fixture request");
+    }
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -56,12 +80,12 @@ async function startAsrFixture(): Promise<string> {
   if (address === null || typeof address === "string") {
     throw new Error("ASR fixture did not expose an address");
   }
-  return `http://127.0.0.1:${address.port}/inference`;
+  return { endpoint: `http://127.0.0.1:${address.port}/inference`, wavPayloads };
 }
 
 async function configureSyntheticServices(
   request: APIRequestContext
-): Promise<void> {
+): Promise<Buffer[]> {
   const route = await request.put(
     `${baseURL}/api/settings/connections/e2e-api`,
     {
@@ -77,15 +101,17 @@ async function configureSyntheticServices(
   );
   expect(route.status()).toBe(200);
 
+  const { endpoint, wavPayloads } = await startAsrFixture();
   const voice = await request.put(`${baseURL}/api/settings/voice`, {
     data: {
       backend: "whisper_http",
-      endpoint: await startAsrFixture(),
+      endpoint,
       language: "zh",
       timeoutMs: 5_000
     }
   });
   expect(voice.status()).toBe(200);
+  return wavPayloads;
 }
 
 async function createResumeInWeb(page: Page, name: string): Promise<string> {
@@ -125,16 +151,12 @@ async function startRoundInWeb(page: Page, role: string): Promise<string> {
   return page.url();
 }
 
-async function recordDraft(page: Page): Promise<void> {
+async function recordAudio(page: Page): Promise<void> {
   await page.getByRole("button", { name: "语音回答" }).click();
   await page.getByRole("button", { name: "开始录音" }).click();
   await expect(page.getByText("录音中")).toBeVisible();
   await page.waitForTimeout(350);
   await page.getByRole("button", { name: "停止并转写" }).click();
-  await expect(page.getByLabel("转写文字")).toHaveValue(
-    "这是由桌面端到端验收转写替身返回的合成回答。",
-    { timeout: 15_000 }
-  );
 }
 
 async function saveV2InWeb(page: Page, resumeName: string): Promise<void> {
@@ -250,7 +272,7 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
   request
 }) => {
   test.setTimeout(120_000);
-  await configureSyntheticServices(request);
+  const wavPayloads = await configureSyntheticServices(request);
   const web = await browser.newPage();
   const resumeName = `Web 与 Electron 共享验收简历 ${Date.now()}`;
   const resumeId = await createResumeInWeb(web, resumeName);
@@ -259,7 +281,32 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
     new URL(firstRoundUrl).hash.split("/")[2]!
   );
 
-  await recordDraft(web);
+  const upload = web.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname.endsWith("/recordings")
+  );
+  await recordAudio(web);
+  const uploaded = await upload;
+  expect(uploaded.status()).toBe(201);
+  const originalDraft = (await uploaded.json()) as VoiceDraft;
+  await expect(web.getByRole("alert")).toContainText("转写失败");
+  await expect(
+    web.getByRole("button", { name: "重试同一录音" })
+  ).toBeEnabled();
+  const draftUrl = `${baseURL}/api/voice-drafts/${originalDraft.id}`;
+  const failedDraft = await request.get(draftUrl);
+  expect(failedDraft.status()).toBe(200);
+  expect(await failedDraft.json()).toMatchObject({
+    id: originalDraft.id,
+    audioAvailable: true,
+    status: "failed"
+  });
+  expect(wavPayloads).toHaveLength(1);
+  const originalWav = wavPayloads[0]!;
+  expect(originalWav.length).toBeGreaterThan(44);
+  expect(originalWav.toString("ascii", 0, 4)).toBe("RIFF");
+  expect(originalWav.toString("ascii", 8, 12)).toBe("WAVE");
   await saveV2InWeb(web, resumeName);
   await web.goto(firstRoundUrl);
 
@@ -339,9 +386,29 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
     )
   ).toBeVisible();
   await desktop.page.getByRole("button", { name: "语音回答" }).click();
-  await expect(desktop.page.getByLabel("转写文字")).toHaveValue(
-    "这是由桌面端到端验收转写替身返回的合成回答。"
-  );
+  const retry = desktop.page.getByRole("button", { name: "重试同一录音" });
+  await expect(retry).toBeEnabled();
+  expect(wavPayloads).toHaveLength(1);
+  const [retried] = await Promise.all([
+    desktop.page.waitForResponse(
+      (response) =>
+        response.url() === `${draftUrl}/transcribe` &&
+        response.request().method() === "POST"
+    ),
+    retry.click()
+  ]);
+  expect(retried.status()).toBe(200);
+  expect(await retried.json()).toMatchObject({
+    id: originalDraft.id,
+    status: "ready"
+  });
+  await expect(desktop.page.getByLabel("转写文字")).toHaveValue(asrText);
+  expect(wavPayloads).toHaveLength(2);
+  expect(wavPayloads[1]!.equals(originalWav)).toBe(true);
+  const persisted = await request.get(uploaded.url());
+  expect(persisted.status()).toBe(200);
+  const { drafts } = (await persisted.json()) as VoiceDraftListResponse;
+  expect(drafts.map((draft) => draft.id)).toEqual([originalDraft.id]);
   await desktop.page
     .getByRole("button", { name: "确认并提交语音回答" })
     .click();
@@ -349,7 +416,10 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
   await expect(
     desktop.page.getByTestId("interview-question")
   ).toContainText("容量治理");
-  await recordDraft(desktop.page);
+  await recordAudio(desktop.page);
+  await expect(desktop.page.getByLabel("转写文字")).toHaveValue(asrText, {
+    timeout: 15_000
+  });
   await desktop.page
     .getByLabel("转写文字")
     .fill("Electron 麦克风权限与合成语音回答共享成功。");
@@ -385,13 +455,25 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
   await optimization
     .getByRole("button", { name: "开始生成优化草稿" })
     .click();
-  await expect(
-    optimization.getByLabel("优化后的简历 Markdown")
-  ).toBeVisible();
+  const draftEditor = optimization.getByLabel("优化后的简历 Markdown");
+  const generatedLine = "- 优化表述：负责交易系统的可靠性与容量治理。";
+  const editedLine = "- 人工校对：负责合成交易系统的容量治理与故障演练。";
+  await expect(draftEditor).toHaveValue(/优化表述：负责交易系统的可靠性与容量治理。/);
   await expect(optimization.getByText("证据版本 v1")).toBeVisible();
   await expect(
     optimization.getByText("基线 v2", { exact: true })
   ).toBeVisible();
+  const liveDiff = optimization.getByRole("region", {
+    name: "基线 v2 → 当前优化草稿"
+  });
+  const insertedLines = liveDiff.locator(".diff-line--insert code");
+  await expect(insertedLines).toHaveText([generatedLine]);
+  const editedMarkdown = (await draftEditor.inputValue()).replace(
+    generatedLine,
+    editedLine
+  );
+  await draftEditor.fill(editedMarkdown);
+  await expect(insertedLines).toHaveText([editedLine]);
   const saveVersion = optimization.getByRole("button", {
     name: "保存为新版本"
   });
@@ -408,6 +490,7 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
     .filter({ hasText: resumeName })
     .click();
   await expect(web.getByText("当前 v3")).toBeVisible();
+  await expect(web.getByLabel("简历 Markdown 正文")).toHaveValue(editedMarkdown);
 
   await web.getByRole("tab", { name: "面试" }).click();
   const interviewCard = web
