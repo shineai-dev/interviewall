@@ -1,5 +1,6 @@
 import type {
   ProviderConnectionCheck,
+  ProbeProviderConnectionRequest,
   ProviderSettings,
   SaveProviderConnectionRequest,
   SaveVoiceSettingsRequest,
@@ -79,6 +80,26 @@ export function checkConnection(
     {
       body: JSON.stringify({ model }),
       method: "POST"
+    }
+  );
+}
+
+export function discoverConnectionModels(
+  id: string
+): Promise<ProviderConnectionCheck> {
+  return checkConnection(id, "");
+}
+
+export function probeProviderConnection(
+  input: ProbeProviderConnectionRequest,
+  signal: AbortSignal
+): Promise<ProviderConnectionCheck> {
+  return requestJson<ProviderConnectionCheck>(
+    "/api/settings/provider-probe",
+    {
+      body: JSON.stringify(input),
+      method: "POST",
+      signal
     }
   );
 }

@@ -1270,10 +1270,58 @@ select {
   margin: 1.1rem 0 0;
   color: #17251e;
   font-family: "Source Sans 3", "Segoe UI", sans-serif;
-  font-size: clamp(1.45rem, 3.2vw, 2.15rem);
+  font-size: clamp(1.18rem, 2.4vw, 1.65rem);
   font-weight: 550;
   letter-spacing: -0.025em;
   line-height: 1.4;
+}
+
+.question-reading {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid #d6e1d8;
+}
+
+.question-reading__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.question-reading__controls .button {
+  min-height: 2rem;
+  padding: 0.35rem 0.7rem;
+  font-size: 0.78rem;
+}
+
+.question-auto-read {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  margin-left: 0.25rem;
+  color: #4d5f54;
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+
+.question-auto-read input {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--green);
+}
+
+.question-reading__status {
+  color: #50685a;
+  font-size: 0.76rem;
+}
+
+.question-reading__error {
+  margin: 0;
+  color: #8b3e35;
+  font-size: 0.78rem;
 }
 
 .generation-note {
@@ -1318,6 +1366,33 @@ select {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.7rem;
+}
+
+.answer-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-top: 0.8rem;
+  border-top: 1px solid var(--line);
+}
+
+.answer-action-bar__navigation,
+.answer-action-bar__submit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.answer-action-bar__submit {
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.answer-action-bar__submit span {
+  color: var(--muted);
+  font-size: 0.72rem;
 }
 
 .answer-mode-switch {
@@ -1373,6 +1448,19 @@ select {
   font-size: 1.05rem;
 }
 
+.voice-provider-note {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: -0.2rem 0 0;
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.voice-provider-note strong {
+  color: #315843;
+}
+
 .recording-duration {
   color: #345a44;
   font-family: "Cascadia Code", Consolas, monospace;
@@ -1382,6 +1470,20 @@ select {
 
 .voice-transcript textarea {
   min-height: 9rem;
+}
+
+.voice-actions {
+  justify-content: flex-end;
+}
+
+.voice-actions .button--primary {
+  margin-left: 0;
+}
+
+.voice-submit-hint {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.72rem;
 }
 
 .voice-draft-note {
@@ -2477,6 +2579,24 @@ select {
 
   .round-controls {
     flex-wrap: wrap;
+  }
+
+  .answer-action-bar,
+  .answer-action-bar__submit {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .answer-action-bar__navigation {
+    align-items: stretch;
+  }
+
+  .answer-action-bar__submit {
+    margin-left: 0;
+  }
+
+  .answer-action-bar__submit span {
+    order: 2;
   }
 
   .form-row {

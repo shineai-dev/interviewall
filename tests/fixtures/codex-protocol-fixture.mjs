@@ -23,6 +23,12 @@ function responseText(params) {
   if (material.includes("provider_stage_resume")) {
     return "RESUME";
   }
+  if (material.includes("interview_intro")) {
+    return JSON.stringify({
+      text: "请用一分钟介绍最相关的项目、职责和结果。",
+      version: 1
+    });
+  }
   if (material.includes("interview_plan")) {
     const priorPlanTurns = existsSync(logPath)
       ? readFileSync(logPath, "utf8")

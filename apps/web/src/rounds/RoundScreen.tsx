@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent
+} from "react";
 
 import type {
   ProviderSettings,
@@ -17,7 +23,10 @@ import {
   skipPrompt,
   switchRoundRoute
 } from "../interviews/api.js";
+import { shouldSubmitAnswerOnKeyDown } from "./interaction.js";
 import { Recorder } from "./Recorder.js";
+
+export { shouldSubmitAnswerOnKeyDown } from "./interaction.js";
 
 interface RoundScreenProps {
   roundId: string;
@@ -25,6 +34,439 @@ interface RoundScreenProps {
   onOpenRound: (roundId: string) => void;
   onBack: () => void;
   onOpenSettings: () => void;
+}
+
+const AUTO_READ_STORAGE_KEY = "interviewall.auto-read-questions";
+
+type AutoReadStorage = Pick<Storage, "getItem" | "setItem">;
+
+interface AutoReadPromptInput {
+  available: boolean;
+  enabled: boolean;
+  recordingActive: boolean;
+  text: string;
+}
+
+interface QuestionAudio {
+  src: string;
+  play(): Promise<void>;
+  pause(): void;
+  removeAttribute(name: string): void;
+  load?(): void;
+  onended?: (() => void) | null;
+}
+
+type AudioFetcher = (
+  path: string,
+  init?: RequestInit
+) => Promise<Response>;
+
+interface QuestionAudioControllerOptions {
+  createAudio?: () => QuestionAudio;
+  createObjectURL?: (blob: Blob) => string;
+  fetcher?: AudioFetcher;
+  onEnded?: () => void;
+  requestId?: () => string;
+  revokeObjectURL?: (url: string) => void;
+}
+
+interface QuestionAudioPlayInput {
+  cacheKey: string;
+  text: string;
+}
+
+export function readAutoReadPreference(
+  storage: AutoReadStorage | null = typeof window === "undefined"
+    ? null
+    : window.localStorage
+): boolean {
+  try {
+    return storage?.getItem(AUTO_READ_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function writeAutoReadPreference(
+  storage: AutoReadStorage | null,
+  enabled: boolean
+): void {
+  try {
+    storage?.setItem(AUTO_READ_STORAGE_KEY, String(enabled));
+  } catch {
+    // A blocked storage area should not prevent changing this session.
+  }
+}
+
+export function shouldAutoReadPrompt(
+  input: AutoReadPromptInput
+): boolean {
+  return (
+    input.enabled &&
+    input.available &&
+    !input.recordingActive &&
+    input.text.trim().length > 0
+  );
+}
+
+export function questionPromptForReading(
+  round: Pick<RoundDetail, "currentPrompt" | "status"> | null
+): RoundDetail["currentPrompt"] {
+  if (
+    round?.currentPrompt === null ||
+    round?.currentPrompt === undefined ||
+    round.currentPrompt.status !== "awaiting" ||
+    round.status === "generating" ||
+    round.status === "needs_retry" ||
+    round.status === "ended"
+  ) {
+    return null;
+  }
+  return round.currentPrompt;
+}
+
+export function roundGenerationNote(
+  round: Pick<RoundDetail, "currentPrompt" | "plan">
+): string {
+  return round.plan === null && round.currentPrompt === null
+    ? "正在准备开场问题…"
+    : "正在准备下一问…";
+}
+
+export function isSpeechSynthesisConfigured(settings: unknown): boolean {
+  if (typeof settings !== "object" || settings === null) {
+    return false;
+  }
+  const tts = (settings as { tts?: unknown }).tts;
+  if (typeof tts !== "object" || tts === null) {
+    return false;
+  }
+  const connections = (tts as { connections?: unknown }).connections;
+  return (
+    Array.isArray(connections) &&
+    connections.some(
+      (connection) =>
+        typeof connection === "object" &&
+        connection !== null &&
+        (connection as { enabled?: unknown }).enabled === true
+    )
+  );
+}
+
+export function speechSynthesisCacheKey(settings: unknown): string {
+  if (typeof settings !== "object" || settings === null) {
+    return "";
+  }
+  const tts = (settings as { tts?: unknown }).tts;
+  if (typeof tts !== "object" || tts === null) {
+    return "";
+  }
+  const connections = (tts as { connections?: unknown }).connections;
+  if (!Array.isArray(connections)) {
+    return "";
+  }
+  return connections
+    .filter(
+      (connection): connection is Record<string, unknown> =>
+        typeof connection === "object" &&
+        connection !== null &&
+        (connection as { enabled?: unknown }).enabled === true
+    )
+    .map(
+      (connection) =>
+        `${String(connection.id ?? "")}:` +
+        `${String(connection.kind ?? "")}:` +
+        `${String(connection.voice ?? "")}`
+    )
+    .join("|");
+}
+
+export class QuestionAudioController {
+  readonly #cache = new Map<string, string>();
+  readonly #createAudio: () => QuestionAudio;
+  readonly #createObjectURL: (blob: Blob) => string;
+  readonly #fetcher: AudioFetcher;
+  readonly #onEnded?: () => void;
+  readonly #requestId: () => string;
+  readonly #revokeObjectURL: (url: string) => void;
+  #abortController: AbortController | null = null;
+  #audio: QuestionAudio | null = null;
+  #generation = 0;
+
+  constructor(options: QuestionAudioControllerOptions = {}) {
+    this.#createAudio =
+      options.createAudio ??
+      (() =>
+        new Audio() as unknown as QuestionAudio);
+    this.#createObjectURL =
+      options.createObjectURL ??
+      ((blob) => URL.createObjectURL(blob));
+    this.#fetcher =
+      options.fetcher ??
+      ((path, init) => fetch(path, init));
+    this.#onEnded = options.onEnded;
+    this.#requestId = options.requestId ?? (() => nextId("speech"));
+    this.#revokeObjectURL =
+      options.revokeObjectURL ??
+      ((url) => URL.revokeObjectURL(url));
+  }
+
+  async play(
+    input: QuestionAudioPlayInput
+  ): Promise<"played" | "cancelled"> {
+    this.stop();
+    const generation = this.#generation;
+    let objectUrl = this.#cache.get(input.cacheKey);
+    if (objectUrl === undefined) {
+      const controller = new AbortController();
+      this.#abortController = controller;
+      let response: Response;
+      try {
+        response = await this.#fetcher("/api/speech/synthesize", {
+          body: JSON.stringify({ text: input.text }),
+          headers: {
+            "Content-Type": "application/json",
+            "X-InterviewAll-Request-Id": this.#requestId()
+          },
+          method: "POST",
+          signal: controller.signal
+        });
+      } catch (error) {
+        if (generation !== this.#generation) {
+          return "cancelled";
+        }
+        throw error;
+      }
+      if (generation !== this.#generation) {
+        return "cancelled";
+      }
+      if (!response.ok) {
+        throw await this.#readSynthesisError(response);
+      }
+      const blob = await response.blob();
+      if (generation !== this.#generation) {
+        return "cancelled";
+      }
+      if (blob.size === 0) {
+        throw new Error("朗读服务没有返回音频。");
+      }
+      objectUrl = this.#createObjectURL(blob);
+      if (generation !== this.#generation) {
+        this.#revokeObjectURL(objectUrl);
+        return "cancelled";
+      }
+      this.#cache.set(input.cacheKey, objectUrl);
+      this.#abortController = null;
+    }
+    if (generation !== this.#generation) {
+      return "cancelled";
+    }
+    const audio = this.#createAudio();
+    this.#audio = audio;
+    audio.onended = () => {
+      if (this.#audio === audio) {
+        this.#audio = null;
+        this.#onEnded?.();
+      }
+    };
+    audio.src = objectUrl;
+    try {
+      await audio.play();
+    } catch (error) {
+      if (generation !== this.#generation) {
+        return "cancelled";
+      }
+      throw error;
+    }
+    return generation === this.#generation ? "played" : "cancelled";
+  }
+
+  stop(): void {
+    this.#generation += 1;
+    this.#abortController?.abort();
+    this.#abortController = null;
+    if (this.#audio) {
+      this.#audio.pause();
+      this.#audio.removeAttribute("src");
+      this.#audio.load?.();
+      this.#audio = null;
+    }
+  }
+
+  dispose(): void {
+    this.stop();
+    for (const objectUrl of this.#cache.values()) {
+      this.#revokeObjectURL(objectUrl);
+    }
+    this.#cache.clear();
+  }
+
+  async #readSynthesisError(response: Response): Promise<Error> {
+    try {
+      const payload = (await response.json()) as {
+        error?: { code?: unknown; message?: unknown };
+      };
+      if (typeof payload.error?.message === "string") {
+        return new WorkspaceApiError(
+          response.status,
+          typeof payload.error.code === "string"
+            ? payload.error.code
+            : "SPEECH_SYNTHESIS_FAILED",
+          payload.error.message
+        );
+      }
+    } catch {
+      // Use the generic message when the server did not return JSON.
+    }
+    return new WorkspaceApiError(
+      response.status,
+      "SPEECH_SYNTHESIS_FAILED",
+      `题目朗读暂不可用（${response.status}）。`
+    );
+  }
+}
+
+interface RoundAnswerActionsProps {
+  canSubmit: boolean;
+  canSkip: boolean;
+  endDisabled: boolean;
+  onEnd: () => void;
+  onSkip: () => void;
+  onSubmit?: () => void;
+  skipDisabled: boolean;
+  submitting: boolean;
+}
+
+interface QuestionReadingControlsProps {
+  autoReadEnabled: boolean;
+  canRespond: boolean;
+  onChangeAutoRead: (enabled: boolean) => void;
+  onReplay: () => void;
+  onStop: () => void;
+  readingError: string;
+  readingState: "idle" | "loading" | "playing";
+  recordingActive: boolean;
+  speechAvailable: boolean;
+}
+
+export function QuestionReadingControls({
+  autoReadEnabled,
+  canRespond,
+  onChangeAutoRead,
+  onReplay,
+  onStop,
+  readingError,
+  readingState,
+  recordingActive,
+  speechAvailable
+}: QuestionReadingControlsProps) {
+  return (
+    <div className="question-reading">
+      <div className="question-reading__controls">
+        <button
+          className="button button--quiet"
+          type="button"
+          onClick={onStop}
+          disabled={readingState === "idle"}
+        >
+          停止
+        </button>
+        <button
+          className="button button--quiet"
+          type="button"
+          onClick={onReplay}
+          disabled={
+            !speechAvailable ||
+            recordingActive ||
+            !canRespond ||
+            readingState === "loading"
+          }
+        >
+          {readingState === "idle" ? "朗读题目" : "重播题目"}
+        </button>
+        <label className="question-auto-read">
+          <input
+            type="checkbox"
+            checked={autoReadEnabled}
+            onChange={(event) => onChangeAutoRead(event.target.checked)}
+          />
+          自动朗读新题目
+        </label>
+        {recordingActive ? (
+          <span className="question-reading__status">
+            录音期间暂停题目朗读
+          </span>
+        ) : !speechAvailable ? (
+          <span className="question-reading__status">
+            请先在语音设置中启用朗读连接
+          </span>
+        ) : null}
+      </div>
+      {readingState === "loading" ? (
+        <span className="question-reading__status" role="status">
+          正在合成音频…
+        </span>
+      ) : readingState === "playing" ? (
+        <span className="question-reading__status" role="status">
+          正在朗读
+        </span>
+      ) : null}
+      {readingError ? (
+        <p className="question-reading__error" role="alert">
+          {readingError} 可以继续阅读文字并作答。
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+export function RoundAnswerActions({
+  canSubmit,
+  canSkip,
+  endDisabled,
+  onEnd,
+  onSkip,
+  onSubmit,
+  skipDisabled,
+  submitting
+}: RoundAnswerActionsProps) {
+  return (
+    <div className="answer-action-bar">
+      <div className="answer-action-bar__navigation">
+        {canSkip ? (
+          <button
+            className="button button--quiet"
+            type="button"
+            onClick={onSkip}
+            disabled={skipDisabled}
+          >
+            {skipDisabled ? "正在跳过…" : "跳过本题"}
+          </button>
+        ) : null}
+        <button
+          className="text-button text-button--danger"
+          type="button"
+          onClick={onEnd}
+          disabled={endDisabled}
+        >
+          结束本轮
+        </button>
+      </div>
+      {onSubmit ? (
+        <div className="answer-action-bar__submit">
+          <span>Ctrl+Enter 提交</span>
+          <button
+            className="button button--primary"
+            type="button"
+            onClick={onSubmit}
+            disabled={!canSubmit || submitting}
+          >
+            {submitting ? "正在提交…" : "提交回答"}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function formatElapsed(milliseconds: number): string {
@@ -78,9 +520,27 @@ function RoundSession({
   const [clock, setClock] = useState(Date.now());
   const [showError, setShowError] = useState("");
   const [showRetryKey, setShowRetryKey] = useState(0);
+  const [autoReadEnabled, setAutoReadEnabled] = useState(() =>
+    readAutoReadPreference()
+  );
+  const [speechAvailable, setSpeechAvailable] = useState(false);
+  const [speechProfileKey, setSpeechProfileKey] = useState("");
+  const [recordingActive, setRecordingActive] = useState(false);
+  const [readingState, setReadingState] = useState<
+    "idle" | "loading" | "playing"
+  >("idle");
+  const [readingError, setReadingError] = useState("");
   const roundTransition = useRef(0);
   const requestIds = useRef(new Map<string, string>());
   const anchor = useRef({ elapsedMs: 0, at: Date.now() });
+  const autoReadPromptId = useRef<string | null>(null);
+  const questionAudio = useRef<QuestionAudioController | null>(null);
+  const readingRequest = useRef(0);
+  if (questionAudio.current === null) {
+    questionAudio.current = new QuestionAudioController({
+      onEnded: () => setReadingState("idle")
+    });
+  }
 
   function stableRequestId(key: string, prefix: string): string {
     const existing = requestIds.current.get(key);
@@ -131,6 +591,33 @@ function RoundSession({
   }, [roundId]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    void fetch("/api/speech/settings", { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error("无法读取朗读设置。");
+        }
+        return (await response.json()) as unknown;
+      })
+      .then((speechSettings) => {
+        if (!controller.signal.aborted) {
+          setSpeechAvailable(
+            isSpeechSynthesisConfigured(speechSettings)
+          );
+          setSpeechProfileKey(
+            speechSynthesisCacheKey(speechSettings)
+          );
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setSpeechAvailable(false);
+        }
+      });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
     if (round === null || round.status === "ended") {
       return;
     }
@@ -176,6 +663,60 @@ function RoundSession({
     setAnswerMode("text");
     setShowError("");
   }, [round?.currentPrompt?.id]);
+
+  useEffect(
+    () => () => {
+      questionAudio.current?.dispose();
+    },
+    []
+  );
+
+  const promptForReading = questionPromptForReading(round);
+  const isOpeningGeneration =
+    round?.status === "generating" &&
+    round.plan === null &&
+    round.currentPrompt === null;
+  const readingPaused =
+    round?.status === "paused" || round?.timing.pausedAt !== null;
+
+  useEffect(() => {
+    setRecordingActive(false);
+    stopQuestionReading();
+  }, [promptForReading?.id]);
+
+  useEffect(() => {
+    if (recordingActive) {
+      stopQuestionReading();
+    }
+  }, [recordingActive]);
+
+  useEffect(() => {
+    if (!autoReadEnabled) {
+      autoReadPromptId.current = null;
+      return;
+    }
+    if (
+      promptForReading === null ||
+      readingPaused ||
+      autoReadPromptId.current === promptForReading.id ||
+      !shouldAutoReadPrompt({
+        available: speechAvailable,
+        enabled: autoReadEnabled,
+        recordingActive,
+        text: promptForReading.text
+      })
+    ) {
+      return;
+    }
+    autoReadPromptId.current = promptForReading.id;
+    void playQuestion(promptForReading.text, promptForReading.id);
+  }, [
+    autoReadEnabled,
+    promptForReading?.id,
+    readingPaused,
+    recordingActive,
+    speechAvailable
+  ]);
 
   const pollingGeneration = round !== null && isPollingGeneration(round);
   useEffect(() => {
@@ -302,6 +843,72 @@ function RoundSession({
     }
   }
 
+  function stopQuestionReading(): void {
+    readingRequest.current += 1;
+    questionAudio.current?.stop();
+    setReadingState("idle");
+  }
+
+  async function playQuestion(
+    text: string,
+    promptId: string
+  ): Promise<void> {
+    if (!text.trim() || !speechAvailable || recordingActive) {
+      return;
+    }
+    const request = ++readingRequest.current;
+    setReadingError("");
+    setReadingState("loading");
+    try {
+      const result = await questionAudio.current?.play({
+        cacheKey: `${promptId}:${speechProfileKey}`,
+        text
+      });
+      if (readingRequest.current !== request) {
+        return;
+      }
+      if (result === "played") {
+        setSpeechAvailable(true);
+        setReadingState("playing");
+      } else if (result === "cancelled") {
+        setReadingState("idle");
+      }
+    } catch (error) {
+      if (readingRequest.current !== request) {
+        return;
+      }
+      setSpeechAvailable(false);
+      setReadingState("idle");
+      setReadingError(
+        error instanceof Error
+          ? error.message
+          : "题目朗读暂不可用，可以继续阅读文字并作答。"
+      );
+    }
+  }
+
+  function changeAutoRead(enabled: boolean): void {
+    writeAutoReadPreference(window.localStorage, enabled);
+    setAutoReadEnabled(enabled);
+    autoReadPromptId.current = null;
+    if (!enabled) {
+      stopQuestionReading();
+    }
+  }
+
+  function finishRound(): void {
+    if (
+      round !== null &&
+      window.confirm("结束本轮并保留当前回答？")
+    ) {
+      void runAction("finish", "结束本轮", () =>
+        controlRound(round.id, "finish", {
+          requestId: stableRequestId("finish", "finish-round")
+        })
+      );
+    }
+  }
+
   if (round === null) {
     return (
       <section className="round-page">
@@ -325,7 +932,8 @@ function RoundSession({
       : round.timing.roundElapsedMs + (clock - anchor.current.at);
   const reminderDue = isRoundReminderDue(round.timing, elapsed);
   const currentPrompt = round.currentPrompt;
-  const isIntro = currentPrompt?.kind === "intro";
+  const isIntro =
+    currentPrompt?.kind === "intro" || isOpeningGeneration;
   const canRespond =
     currentPrompt !== null &&
     currentPrompt.status === "awaiting" &&
@@ -532,12 +1140,32 @@ function RoundSession({
               <span>{round.route.model}</span>
             </div>
             {round.status === "generating" ? (
-              <p className="generation-note" role="status">正在准备下一问…</p>
+              <p className="generation-note" role="status">
+                {roundGenerationNote(round)}
+              </p>
             ) : (
               <h3 data-testid={isIntro ? undefined : "interview-question"}>
                 {currentPrompt?.text}
               </h3>
             )}
+            {promptForReading !== null ? (
+              <QuestionReadingControls
+                autoReadEnabled={autoReadEnabled}
+                canRespond={canRespond && currentPrompt !== null}
+                onChangeAutoRead={changeAutoRead}
+                onReplay={() => {
+                  void playQuestion(
+                    promptForReading.text,
+                    promptForReading.id
+                  );
+                }}
+                onStop={stopQuestionReading}
+                readingError={readingError}
+                readingState={readingState}
+                recordingActive={recordingActive}
+                speechAvailable={speechAvailable}
+              />
+            ) : null}
             {currentPrompt?.answer ? (
               <p className="submitted-answer">{currentPrompt.answer.text}</p>
             ) : null}
@@ -582,25 +1210,30 @@ function RoundSession({
                   <textarea
                     value={answer}
                     onChange={(event) => setAnswer(event.target.value)}
+                    onKeyDown={(event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+                      if (
+                        shouldSubmitAnswerOnKeyDown({
+                          ctrlKey: event.ctrlKey,
+                          isComposing: event.nativeEvent.isComposing,
+                          key: event.key,
+                          keyCode: event.nativeEvent.keyCode
+                        })
+                      ) {
+                        event.preventDefault();
+                        if (
+                          canRespond &&
+                          answer.trim() &&
+                          busyAction === ""
+                        ) {
+                          void submitAnswer();
+                        }
+                      }
+                    }}
                     placeholder="按真实经历作答，提交后原文会保留。"
                     disabled={!canRespond}
                     rows={8}
                   />
                 </label>
-                <div className="answer-actions">
-                  <button
-                    className="button button--primary"
-                    type="button"
-                    onClick={() => void submitAnswer()}
-                    disabled={
-                      !canRespond || !answer.trim() || busyAction !== ""
-                    }
-                  >
-                    {busyAction.startsWith("answer:")
-                      ? "正在提交…"
-                      : "提交回答"}
-                  </button>
-                </div>
               </>
             ) : currentPrompt ? (
               <Recorder
@@ -621,43 +1254,40 @@ function RoundSession({
                     setAnswerMode("text");
                   }
                 }}
+                onRecordingActiveChange={setRecordingActive}
+                onRecordingStart={() => {
+                  setRecordingActive(true);
+                  stopQuestionReading();
+                }}
                 onOpenSettings={onOpenSettings}
               />
             ) : null}
-            <div className="answer-secondary-actions">
-              {currentPrompt && !isIntro ? (
-                <button
-                  className="button button--quiet"
-                  type="button"
-                  onClick={() =>
-                    void runAction("skip", "跳过本题", () =>
-                      skipPrompt(round.id, currentPrompt.id, {
-                        requestId: stableRequestId("skip", "skip-prompt")
-                      })
-                    )
-                  }
-                  disabled={busyAction !== ""}
-                >
-                  {busyAction === "skip" ? "正在跳过…" : "跳过本题"}
-                </button>
-              ) : null}
-              <button
-                className="text-button text-button--danger"
-                type="button"
-                onClick={() => {
-                  if (window.confirm("结束本轮并保留当前回答？")) {
-                    void runAction("finish", "结束本轮", () =>
-                      controlRound(round.id, "finish", {
-                        requestId: stableRequestId("finish", "finish-round")
-                      })
-                    );
-                  }
-                }}
-                disabled={busyAction !== ""}
-              >
-                结束本轮
-              </button>
-            </div>
+            <RoundAnswerActions
+              canSubmit={
+                answerMode === "text" &&
+                canRespond &&
+                answer.trim().length > 0
+              }
+              canSkip={currentPrompt !== null && !isIntro}
+              endDisabled={busyAction !== ""}
+              onEnd={finishRound}
+              onSkip={() => {
+                if (currentPrompt) {
+                  void runAction("skip", "跳过本题", () =>
+                    skipPrompt(round.id, currentPrompt.id, {
+                      requestId: stableRequestId("skip", "skip-prompt")
+                    })
+                  );
+                }
+              }}
+              onSubmit={
+                answerMode === "text"
+                  ? () => void submitAnswer()
+                  : undefined
+              }
+              skipDisabled={busyAction !== ""}
+              submitting={busyAction.startsWith("answer:")}
+            />
           </div>
         </>
       )}

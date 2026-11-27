@@ -7,6 +7,10 @@ import {
 } from "@playwright/test";
 
 import type { RoundDetail, VoiceDraft } from "../../packages/contracts/src/index.js";
+import {
+  installMediaCaptureProbe,
+  waitForCapturedMedia
+} from "./media-capture.js";
 
 interface VoiceRound {
   roundId: string;
@@ -55,6 +59,31 @@ async function configureVoice(
   expect(response.status()).toBe(200);
 }
 
+async function waitForCurrentPrompt(
+  request: APIRequestContext,
+  baseURL: string,
+  roundId: string,
+  kind?: NonNullable<RoundDetail["currentPrompt"]>["kind"]
+): Promise<RoundDetail> {
+  const deadline = Date.now() + 8_000;
+  let detail: RoundDetail | undefined;
+  while (Date.now() < deadline) {
+    const response = await request.get(
+      `${baseURL}/api/rounds/${encodeURIComponent(roundId)}`
+    );
+    expect(response.status()).toBe(200);
+    detail = (await response.json()) as RoundDetail;
+    if (
+      detail.currentPrompt !== null &&
+      (kind === undefined || detail.currentPrompt.kind === kind)
+    ) {
+      return detail;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Round did not expose the expected prompt: ${JSON.stringify(detail)}`);
+}
+
 async function createVoiceRound(
   request: APIRequestContext,
   baseURL: string,
@@ -96,11 +125,27 @@ async function createVoiceRound(
   );
   expect(round.status()).toBe(201);
   const roundPayload = (await round.json()) as RoundDetail;
+  const current = await waitForCurrentPrompt(
+    request,
+    baseURL,
+    roundPayload.id,
+    "intro"
+  );
   return {
     roundId: roundPayload.id,
     interviewId: interviewPayload.id,
-    promptId: roundPayload.currentPrompt!.id
+    promptId: current.currentPrompt!.id
   };
+}
+
+async function startVoiceRecording(page: Page) {
+  await page.getByRole("button", { name: "语音回答" }).click();
+  await installMediaCaptureProbe(page);
+  await page.getByRole("button", { name: "开始录音" }).click();
+  const stop = page.getByRole("button", { name: "停止并转写" });
+  await expect(stop).toBeVisible();
+  await waitForCapturedMedia(page);
+  return stop;
 }
 
 async function holdResponse(
@@ -185,9 +230,10 @@ test.afterEach(async () => {
 
 test("records with MediaRecorder, transcribes, edits, and submits a voice answer", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const asrEndpoint = await startAsrFixture();
   await configureVoice(request, baseURL, asrEndpoint);
   const created = await createVoiceRound(request, baseURL, "record");
@@ -197,24 +243,66 @@ test("records with MediaRecorder, transcribes, edits, and submits a voice answer
   );
   await expect(
     page.getByText(
-      "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。"
+      "请用一分钟介绍最相关的项目、职责和结果。"
     )
   ).toBeVisible();
-  await page.getByRole("button", { name: "语音回答" }).click();
-  await page.getByRole("button", { name: "开始录音" }).click();
-  await expect(page.getByText("录音中")).toBeVisible();
-  await page.waitForTimeout(350);
-  await page.getByRole("button", { name: "停止并转写" }).click();
+  const stop = await startVoiceRecording(page);
+  await stop.click();
 
   const transcript = page.getByLabel("转写文字");
   await expect(transcript).toHaveValue(
     "这是由本地转写替身返回的合成回答。",
     { timeout: 15_000 }
   );
+  let answerRequests = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/answer"),
+    async (route) => {
+      answerRequests += 1;
+      await route.continue();
+    }
+  );
+  await transcript.fill("   ");
+  await transcript.press("Control+Enter");
+  await expect.poll(() => answerRequests).toBe(0);
   await transcript.fill("手工校对后的合成语音回答。");
-  await page
-    .getByRole("button", { name: "确认并提交语音回答" })
-    .click();
+  await transcript.evaluate((element) => {
+    element.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        key: "Enter",
+        keyCode: 229,
+        which: 229
+      })
+    );
+  });
+  await expect.poll(() => answerRequests).toBe(0);
+  const submitButton = page.getByRole("button", {
+    name: "确认并提交语音回答"
+  });
+  const actionAlignment = await page.locator(".voice-actions").evaluate(
+    (actions) => {
+      const button = actions.querySelector(".button--primary");
+      const actionBounds = actions.getBoundingClientRect();
+      const buttonBounds = button?.getBoundingClientRect();
+      return {
+        gap:
+          buttonBounds === undefined
+            ? Number.POSITIVE_INFINITY
+            : actionBounds.right - buttonBounds.right,
+        justifyContent: getComputedStyle(actions).justifyContent
+      };
+    }
+  );
+  expect(["flex-end", "flow-end"]).toContain(
+    actionAlignment.justifyContent
+  );
+  expect(actionAlignment.gap).toBeLessThan(2);
+  await expect(submitButton).toBeVisible();
+  await transcript.press("Control+Enter");
+  await expect.poll(() => answerRequests).toBe(1);
   await expect(page.getByTestId("interview-question")).toContainText(
     "容量治理"
   );
@@ -245,11 +333,89 @@ test("records with MediaRecorder, transcribes, edits, and submits a voice answer
   expect(detail.answers[0]!.timing.recordedMs).toBeGreaterThan(0);
 });
 
+test("rejects an empty capture without uploading and makes recording usable again", async ({
+  page,
+  request,
+  baseURL: testBaseURL
+}) => {
+  const baseURL = testBaseURL!;
+  await configureVoice(request, baseURL, await startAsrFixture());
+  const created = await createVoiceRound(request, baseURL, "empty-capture");
+
+  await page.addInitScript(() => {
+    class EmptyMediaRecorder extends EventTarget {
+      static isTypeSupported(): boolean {
+        return true;
+      }
+
+      mimeType = "audio/webm";
+      state: RecordingState = "inactive";
+
+      start(): void {
+        this.state = "recording";
+      }
+
+      stop(): void {
+        if (this.state === "inactive") {
+          return;
+        }
+        this.state = "inactive";
+        queueMicrotask(() => {
+          this.dispatchEvent(
+            new BlobEvent("dataavailable", {
+              data: new Blob([], { type: this.mimeType })
+            })
+          );
+          this.dispatchEvent(new Event("stop"));
+        });
+      }
+    }
+
+    Object.defineProperty(window, "MediaRecorder", {
+      configurable: true,
+      value: EmptyMediaRecorder
+    });
+  });
+
+  let uploadRequests = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/recordings"),
+    async (route) => {
+      if (route.request().method() === "POST") {
+        uploadRequests += 1;
+      }
+      await route.continue();
+    }
+  );
+
+  await page.goto(
+    `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
+  );
+  await expect(
+    page.getByText("请用一分钟介绍最相关的项目、职责和结果。")
+  ).toBeVisible();
+  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "开始录音" }).click();
+  await page.getByRole("button", { name: "停止并转写" }).click();
+
+  await expect(page.getByRole("alert")).toContainText(
+    "未捕获到有效音频，请重新录音。"
+  );
+  await expect(
+    page.getByRole("button", { name: "开始录音" })
+  ).toBeEnabled();
+  await expect(
+    page.getByRole("button", { name: "重试上传" })
+  ).toHaveCount(0);
+  await expect.poll(() => uploadRequests).toBe(0);
+});
+
 test("shows microphone refusal and lets the same prompt fall back to text", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const created = await createVoiceRound(request, baseURL, "denied");
   await page.addInitScript(() => {
     Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
@@ -278,9 +444,10 @@ test("shows microphone refusal and lets the same prompt fall back to text", asyn
 
 test("ignores microphone permission that resolves after switching to text", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const created = await createVoiceRound(request, baseURL, "stale-mic");
   await page.addInitScript(() => {
     const originalGetUserMedia =
@@ -357,9 +524,10 @@ test("ignores microphone permission that resolves after switching to text", asyn
 
 test("follows an existing transcription and recovers one transient poll failure", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const created = await createVoiceRound(request, baseURL, "follow-asr");
   const draft = {
     audioAvailable: true,
@@ -437,7 +605,7 @@ test("follows an existing transcription and recovers one transient poll failure"
     `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
   );
   await page.getByRole("button", { name: "语音回答" }).click();
-  await expect(page.getByText("正在本机转写…")).toBeVisible();
+  await expect(page.getByText("正在转写…")).toBeVisible();
   await expect(page.getByLabel("转写文字")).toHaveValue(
     "轮询恢复后的合成转写。",
     { timeout: 10_000 }
@@ -447,9 +615,10 @@ test("follows an existing transcription and recovers one transient poll failure"
 
 test("invalidates a resumed transcription poll when a new recording replaces the draft", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const created = await createVoiceRound(request, baseURL, "stale-follow");
   const draft = {
     audioAvailable: true,
@@ -533,7 +702,7 @@ test("invalidates a resumed transcription poll when a new recording replaces the
     `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
   );
   await page.getByRole("button", { name: "语音回答" }).click();
-  await expect(page.getByText("正在本机转写…")).toBeVisible();
+  await expect(page.getByText("正在转写…")).toBeVisible();
   page.once("dialog", (dialog) => void dialog.accept());
   await page.getByRole("button", { name: "放弃录音" }).click();
   await page.getByRole("button", { name: "开始录音" }).click();
@@ -549,9 +718,10 @@ test("invalidates a resumed transcription poll when a new recording replaces the
 
 test("uses text fallback when the first prompt-show request fails", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const created = await createVoiceRound(request, baseURL, "show-text-fallback");
   await page.route(
     `**/api/rounds/${created.roundId}/prompts/*/show`,
@@ -589,9 +759,10 @@ test("uses text fallback when the first prompt-show request fails", async ({
 
 test("retries prompt show and keeps paused controls disabled", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const created = await createVoiceRound(request, baseURL, "show-retry");
   let showAttempts = 0;
   await page.route(
@@ -632,9 +803,10 @@ test("retries prompt show and keeps paused controls disabled", async ({
 
 test("disables voice recording before the prompt is shown and while paused", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const created = await createVoiceRound(request, baseURL, "record-gates");
   await page.route(
     `**/api/rounds/${created.roundId}/prompts/*/show`,
@@ -675,7 +847,14 @@ for (const action of ["answer", "skip"] as const) {
         }
       });
       expect(intro.ok()).toBeTruthy();
-      promptId = ((await intro.json()) as RoundDetail).currentPrompt!.id;
+      promptId = (
+        await waitForCurrentPrompt(
+          request,
+          baseURL!,
+          roundId,
+          "question"
+        )
+      ).currentPrompt!.id;
     }
     const heldShow = await holdResponse(page, `**/api/rounds/${roundId}/prompts/${promptId}/show`);
     await page.goto(`/#/rounds/${roundId}`);
@@ -798,7 +977,7 @@ test("keeps the voice gate open when a stale generation poll arrives after show"
   }, { times: 1 });
 
   await page.goto(`/#/rounds/${roundId}`);
-  await expect(page.getByText("正在准备下一问…")).toBeVisible();
+  await expect(page.getByText("正在准备开场问题…")).toBeVisible();
   await heldPoll.captured;
   const voiceMode = page.getByRole("button", { name: "语音回答" });
   await expect(voiceMode).toBeEnabled();
@@ -811,13 +990,11 @@ const asrText = "这是由本地转写替身返回的合成回答。";
 
 async function openReadyVoiceDraft(page: Page, roundId: string) {
   await page.goto(`/#/rounds/${roundId}`);
-  await page.getByRole("button", { name: "语音回答" }).click();
-  await page.getByRole("button", { name: "开始录音" }).click();
-  const stop = page.getByRole("button", { name: "停止并转写" });
-  await expect(stop).toBeVisible();
-  await page.waitForTimeout(350); // Give the fake microphone time to produce a sample.
+  const stop = await startVoiceRecording(page);
   await stop.click();
-  await expect(page.getByLabel("转写文字")).toHaveValue(asrText);
+  await expect(page.getByLabel("转写文字")).toHaveValue(asrText, {
+    timeout: 15_000
+  });
 }
 
 for (const action of ["save", "discard", "switch to text"] as const) {
@@ -857,10 +1034,10 @@ for (const action of ["save", "discard", "switch to text"] as const) {
     await heldDraft.release();
 
     await expect(stop).toBeVisible({ timeout: 2_000 });
-    await page.waitForTimeout(350);
+    await waitForCapturedMedia(page);
     await stop.click();
     await expect(page.getByRole("button", { name: "重新录音" })).toBeEnabled();
-    await expect(transcript).toHaveValue(asrText);
+    await expect(transcript).toHaveValue(asrText, { timeout: 15_000 });
     const replacement = await request.get(draftPath);
     const { drafts } = (await replacement.json()) as { drafts: VoiceDraft[] };
     expect(drafts.some((draft) => draft.id !== original.id && draft.status === "ready")).toBe(true);
@@ -883,7 +1060,14 @@ test("recovers the current prompt after Skip conflicts with a committed voice an
     }
   });
   expect(intro.ok()).toBeTruthy();
-  const promptId = ((await intro.json()) as RoundDetail).currentPrompt!.id;
+  const promptId = (
+    await waitForCurrentPrompt(
+      request,
+      baseURL!,
+      roundId,
+      "question"
+    )
+  ).currentPrompt!.id;
   const promptPath = `${roundPath}/prompts/${promptId}`;
   const heldAnswer = await holdResponse(page, `**${promptPath}/answer`);
   await openReadyVoiceDraft(page, roundId);

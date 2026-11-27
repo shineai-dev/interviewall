@@ -22,6 +22,12 @@ const failedOptimizationResumes = new Set();
 
 const modelGateway = {
   async complete(input) {
+    if (input.purpose === "intro") {
+      return JSON.stringify({
+        text: "请用一分钟介绍最相关的项目、职责和结果。",
+        version: 1
+      });
+    }
     if (input.purpose === "plan") {
       return JSON.stringify({ topics, version: 1 });
     }

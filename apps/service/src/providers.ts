@@ -29,6 +29,7 @@ import type {
   ProviderKind,
   ProviderModel,
   ProviderSettings,
+  ProbeProviderConnectionRequest,
   Route,
   SaveProviderConnectionRequest
 } from "../../../packages/contracts/src/index.js";
@@ -36,6 +37,7 @@ import type {
 const MAX_MODELS = 200;
 const MAX_MODEL_LENGTH = 240;
 const MAX_NAME_LENGTH = 120;
+const AUTO_MODEL_ID = "auto";
 const PROVIDER_TIMEOUT_MS = 85_000;
 const SQLITE_BUSY = 5;
 const PROVIDER_KINDS = new Set<ProviderKind>([
@@ -44,6 +46,7 @@ const PROVIDER_KINDS = new Set<ProviderKind>([
   "dsh",
   "codebuddy"
 ]);
+const ACP_PROVIDER_KINDS = new Set<ProviderKind>(["dsh", "codebuddy"]);
 
 interface PersistedConnection {
   id: string;
@@ -493,13 +496,14 @@ export class ProviderSettingsService {
     const name = normalizeName(input.name);
     const defaultModel =
       typeof input.defaultModel === "string" ? input.defaultModel.trim() : "";
-    if (!defaultModel || defaultModel.length > MAX_MODEL_LENGTH) {
+    if (defaultModel.length > MAX_MODEL_LENGTH) {
       throw new ProviderSettingsError(
         400,
         "INVALID_PROVIDER_INPUT",
-        "Default model is required"
+        "Default model is too long"
       );
     }
+    const storedDefaultModel = defaultModel || AUTO_MODEL_ID;
     const apiKey = input.apiKey?.trim();
 
     let endpoint: string | null = null;
@@ -589,12 +593,12 @@ export class ProviderSettingsService {
         const next: PersistedConnection = {
           credentialOrigin,
           credentialReference,
-          defaultModel,
+          defaultModel: storedDefaultModel,
           endpoint,
           id,
           incarnation: prior?.incarnation ?? randomUUID(),
           kind,
-          models: normalizeModels(input.models, defaultModel),
+          models: normalizeModels(input.models, storedDefaultModel),
           name,
           updatedAt: this.#now()
         };
@@ -605,9 +609,9 @@ export class ProviderSettingsService {
         connections.sort((left, right) => left.id.localeCompare(right.id));
         const defaultRoute =
           settings.defaultRoute === null
-            ? { connectionId: id, model: defaultModel }
+            ? { connectionId: id, model: storedDefaultModel }
             : settings.defaultRoute.connectionId === id
-              ? { connectionId: id, model: defaultModel }
+              ? { connectionId: id, model: storedDefaultModel }
               : settings.defaultRoute;
         return {
           connections,
@@ -679,14 +683,32 @@ export class ProviderSettingsService {
     await this.#updateSettings(
       (settings) => {
         const connection = this.#findConnection(settings, id);
-        const normalized = normalizeModels(models, connection.defaultModel);
+        const discovered = normalizeModels(models, "");
+        const preservedDefault =
+          connection.defaultModel === AUTO_MODEL_ID
+            ? connection.kind === "api"
+              ? discovered[0] ?? AUTO_MODEL_ID
+              : AUTO_MODEL_ID
+            : connection.defaultModel;
+        const normalized = normalizeModels(discovered, preservedDefault);
+        const defaultRoute =
+          settings.defaultRoute?.connectionId === id &&
+          !normalized.includes(settings.defaultRoute.model)
+            ? { connectionId: id, model: preservedDefault }
+            : settings.defaultRoute;
         return {
           ...settings,
           connections: settings.connections.map((candidate) =>
             candidate.id === id
-              ? { ...candidate, models: normalized, updatedAt: this.#now() }
+              ? {
+                  ...candidate,
+                  defaultModel: preservedDefault,
+                  models: normalized,
+                  updatedAt: this.#now()
+                }
               : candidate
-          )
+          ),
+          defaultRoute
         };
       },
       signal
@@ -947,6 +969,23 @@ export class ProviderGateway implements ModelGateway {
     timeout.unref();
 
     const attemptId = this.#newId();
+    let model: string;
+    try {
+      model = await this.#resolveCompletionModel(input.route, controller.signal);
+    } catch (error) {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", abortFromCaller);
+      if (timedOut) {
+        throw new Error("MODEL_TIMEOUT", { cause: error });
+      }
+      if (signal.aborted) {
+        throw new Error("MODEL_CANCELLED", { cause: error });
+      }
+      if (error instanceof ModelClientError) {
+        throw new Error(`MODEL_${error.code.toUpperCase()}`, { cause: error });
+      }
+      throw error;
+    }
     const runtime = new ConversationRuntime({
       historyBudget: {
         maxBytes: 128 * 1024,
@@ -962,7 +1001,7 @@ export class ProviderGateway implements ModelGateway {
           conversationId: `transport_conversation_${attemptId}`,
           history: [],
           messages: [...input.messages],
-          model: input.route.model,
+          model,
           requestId: `transport_${attemptId}`
         },
         controller.signal
@@ -1026,18 +1065,60 @@ export class ProviderGateway implements ModelGateway {
         this.#settings.readConnection(connectionId, signal),
         signal
       );
-      if (typeof model !== "string" || !model.trim()) {
+      if (typeof model !== "string") {
         throw new ProviderSettingsError(
           400,
           "INVALID_PROVIDER_INPUT",
-          "Model is required"
+          "Model must be a string"
         );
       }
       connection = snapshot.connection;
-      models =
+      const discovery =
         connection.kind === "api"
-          ? await this.#listApiModels(connection, signal)
+          ? {
+              currentModel: null,
+              models: await this.#listApiModels(connection, signal)
+            }
           : await this.#listAgentModels(connection, signal);
+      models = discovery.models;
+      const requestedModel = model.trim();
+      if (!requestedModel) {
+        if (models.length === 0) {
+          throw new ProviderSettingsError(
+            400,
+            "INVALID_PROVIDER_INPUT",
+            "The provider did not return an available model"
+          );
+        }
+        await raceWithSignal(
+          this.#settings.setModels(
+            connectionId,
+            models.map((item) => item.id),
+            signal
+          ),
+          signal
+        );
+        return {
+          message: `已发现 ${models.length} 个可用模型`,
+          models,
+          valid: true
+        };
+      }
+      if (!models.some((item) => item.id === requestedModel)) {
+        await raceWithSignal(
+          this.#settings.setModels(
+            connectionId,
+            models.map((item) => item.id),
+            signal
+          ),
+          signal
+        );
+        return {
+          message: `请求的模型 ${requestedModel} 当前不可用。`,
+          models,
+          valid: false
+        };
+      }
       const answer = await this.complete(
         {
           conversationId: `provider_check_${this.#newId()}`,
@@ -1050,7 +1131,7 @@ export class ProviderGateway implements ModelGateway {
           ],
           purpose: "plan",
           requestId: `provider_check_${this.#newId()}`,
-          route: { connectionId, model: model.trim() }
+          route: { connectionId, model: requestedModel }
         },
         signal
       );
@@ -1084,6 +1165,91 @@ export class ProviderGateway implements ModelGateway {
       };
     } finally {
       clearTimeout(checkTimeout);
+    }
+  }
+
+  async probeConnection(
+    input: ProbeProviderConnectionRequest,
+    signal: AbortSignal
+  ): Promise<ProviderConnectionCheck> {
+    if (!PROVIDER_KINDS.has(input.kind)) {
+      throw new ProviderSettingsError(
+        400,
+        "INVALID_PROVIDER_INPUT",
+        "Provider kind must be api, codex, dsh, or codebuddy"
+      );
+    }
+    const apiKey = input.apiKey?.trim();
+    let endpoint: string | null = null;
+    if (input.kind === "api") {
+      try {
+        endpoint = normalizeOpenAIEndpoint(input.endpoint ?? "", {
+          credentialed: Boolean(apiKey)
+        });
+      } catch {
+        throw new ProviderSettingsError(
+          400,
+          "INVALID_PROVIDER_INPUT",
+          "API endpoint must be a clean HTTP loopback or HTTPS URL"
+        );
+      }
+    } else if (input.endpoint) {
+      throw new ProviderSettingsError(
+        400,
+        "INVALID_PROVIDER_INPUT",
+        "Local agent connections do not accept an endpoint"
+      );
+    }
+    if (apiKey && input.kind !== "api") {
+      throw new ProviderSettingsError(
+        400,
+        "INVALID_PROVIDER_INPUT",
+        "Only API connections accept an API key"
+      );
+    }
+
+    const connection: PersistedConnection = {
+      credentialOrigin: null,
+      credentialReference: null,
+      defaultModel: AUTO_MODEL_ID,
+      endpoint,
+      id: `probe-${this.#newId()}`,
+      incarnation: "probe",
+      kind: input.kind,
+      models: [],
+      name: "Draft provider",
+      updatedAt: 0
+    };
+    try {
+      const discovery =
+        input.kind === "api"
+          ? {
+              currentModel: null,
+              models: await this.#listApiModels(connection, signal, apiKey)
+            }
+          : await this.#listAgentModels(connection, signal);
+      signal.throwIfAborted();
+      if (discovery.models.length === 0) {
+        throw new ProviderSettingsError(
+          400,
+          "INVALID_PROVIDER_INPUT",
+          "The provider did not return an available model"
+        );
+      }
+      return {
+        message: `已发现 ${discovery.models.length} 个可用模型`,
+        models: discovery.models,
+        valid: true
+      };
+    } catch (error) {
+      if (signal.aborted || error instanceof ProviderSettingsError) {
+        throw error;
+      }
+      return {
+        message: "未能读取该草稿连接的模型列表。",
+        models: [],
+        valid: false
+      };
     }
   }
 
@@ -1197,15 +1363,18 @@ export class ProviderGateway implements ModelGateway {
 
   async #listApiModels(
     connection: PersistedConnection,
-    signal: AbortSignal
+    signal: AbortSignal,
+    apiKeyOverride?: string
   ): Promise<ProviderModel[]> {
     if (!connection.endpoint) {
       throw new Error("API endpoint is missing");
     }
-    const apiKey = await raceWithSignal(
-      this.#settings.getApiKey(connection.id, signal),
-      signal
-    );
+    const apiKey =
+      apiKeyOverride ??
+      (await raceWithSignal(
+        this.#settings.getApiKey(connection.id, signal),
+        signal
+      ));
     signal.throwIfAborted();
     const api = new OpenAICompatibleConnection({
       apiKey,
@@ -1224,7 +1393,7 @@ export class ProviderGateway implements ModelGateway {
   async #listAgentModels(
     connection: PersistedConnection,
     signal: AbortSignal
-  ): Promise<ProviderModel[]> {
+  ): Promise<{ currentModel: string | null; models: ProviderModel[] }> {
     const kind = connection.kind as AgentKind;
     const cwd = join(
       this.#dataDir,
@@ -1249,10 +1418,13 @@ export class ProviderGateway implements ModelGateway {
       if (!capabilities.available) {
         throw new Error(capabilities.error ?? "Agent unavailable");
       }
-      return capabilities.models.map((item) => ({
-        id: item.id,
-        label: item.label
-      }));
+      return {
+        currentModel: capabilities.currentModel ?? null,
+        models: capabilities.models.map((item) => ({
+          id: item.id,
+          label: item.label
+        }))
+      };
     } finally {
       if (signal.aborted) {
         closeWithoutWaiting({ close: () => agent.close() });
@@ -1260,6 +1432,37 @@ export class ProviderGateway implements ModelGateway {
         await raceWithSignal(agent.close(), signal).catch(() => undefined);
       }
     }
+  }
+
+  async #resolveCompletionModel(
+    route: Route,
+    signal: AbortSignal
+  ): Promise<string> {
+    if (route.model !== AUTO_MODEL_ID) {
+      return route.model;
+    }
+    const { connection } = await raceWithSignal(
+      this.#settings.readConnection(route.connectionId, signal),
+      signal
+    );
+    if (ACP_PROVIDER_KINDS.has(connection.kind)) {
+      // The ACP adapter consumes this bridge-only marker after session/new.
+      // It resolves the model from that exact session and never transmits it.
+      return AUTO_MODEL_ID;
+    }
+    const models =
+      connection.kind === "api"
+        ? await this.#listApiModels(connection, signal)
+        : (await this.#listAgentModels(connection, signal)).models;
+    const firstModel = models[0]?.id;
+    if (!firstModel) {
+      throw new ProviderSettingsError(
+        400,
+        "INVALID_PROVIDER_INPUT",
+        "The provider did not return an available model"
+      );
+    }
+    return firstModel;
   }
 }
 

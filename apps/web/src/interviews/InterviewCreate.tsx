@@ -9,6 +9,19 @@ import type {
 import { readSettings } from "../settings/api.js";
 import { createInterview, startRound } from "./api.js";
 
+const AUTO_MODEL = "auto";
+const ACP_KINDS = new Set<ProviderSettings["connections"][number]["kind"]>([
+  "codex",
+  "dsh",
+  "codebuddy"
+]);
+
+interface RouteOption {
+  connection: ProviderSettings["connections"][number];
+  label: string;
+  model: string;
+}
+
 interface InterviewCreateProps {
   resume: ResumeSummary;
   interview?: Interview;
@@ -78,10 +91,29 @@ export function InterviewCreate({
       return [];
     }
     return settings.value.connections.flatMap((connection) =>
-      connection.models.map((model) => ({
-        connection,
-        model
-      }))
+      [
+        ...(ACP_KINDS.has(connection.kind) &&
+        (connection.defaultModel === AUTO_MODEL ||
+          connection.models.includes(AUTO_MODEL))
+          ? [
+              {
+                connection,
+                label:
+                  connection.kind === "codex"
+                    ? "跟随本机当前默认"
+                    : "跟随 ACP 当前默认",
+                model: AUTO_MODEL
+              } satisfies RouteOption
+            ]
+          : []),
+        ...connection.models
+          .filter((model) => model !== AUTO_MODEL)
+          .map((model) => ({
+            connection,
+            label: model,
+            model
+          }))
+      ]
     );
   }, [settings]);
 
@@ -218,7 +250,7 @@ export function InterviewCreate({
                   value={`${option.connection.id}\n${option.model}`}
                   key={`${option.connection.id}:${option.model}`}
                 >
-                  {option.connection.name} · {option.model}
+                  {option.connection.name} · {option.label}
                 </option>
               ))}
             </select>

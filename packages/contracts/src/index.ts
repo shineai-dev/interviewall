@@ -149,7 +149,12 @@ export interface Route {
   model: string;
 }
 
-export type ModelPurpose = "plan" | "question" | "report" | "resume";
+export type ModelPurpose =
+  | "intro"
+  | "plan"
+  | "question"
+  | "report"
+  | "resume";
 
 export interface ModelMessage {
   role: "system" | "user" | "assistant";
@@ -196,6 +201,12 @@ export interface SaveProviderConnectionRequest {
   apiKey?: string;
   defaultModel: string;
   models?: string[];
+}
+
+export interface ProbeProviderConnectionRequest {
+  kind: ProviderKind;
+  endpoint?: string | null;
+  apiKey?: string;
 }
 
 export interface SetDefaultRouteRequest {
@@ -323,6 +334,7 @@ export interface VoiceDraftTimings {
 }
 
 export interface VoiceDraft {
+  transcriptionProvider?: string | null;
   id: string;
   roundId: string;
   promptId: string;

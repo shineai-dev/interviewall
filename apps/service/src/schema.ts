@@ -1085,6 +1085,28 @@ const migrations: Migration[] = [
           CHECK (rubric_version = 1);
       `);
     }
+  },
+  {
+    version: 14,
+    name: "speech_connections",
+    apply(database) {
+      database.exec(`
+        CREATE TABLE speech_policy (
+          category TEXT PRIMARY KEY CHECK(category IN ('asr', 'tts')),
+          fallback INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO speech_policy(category) VALUES ('asr'), ('tts');
+        CREATE TABLE speech_connections (
+          id TEXT PRIMARY KEY, category TEXT NOT NULL REFERENCES speech_policy(category),
+          kind TEXT NOT NULL, name TEXT NOT NULL, enabled INTEGER NOT NULL,
+          position INTEGER NOT NULL, voice TEXT NOT NULL DEFAULT '',
+          secret_ref TEXT, source_id TEXT REFERENCES speech_connections(id) ON DELETE RESTRICT
+        );
+        INSERT INTO speech_connections(id,category,kind,name,enabled,position)
+        VALUES ('edge-default','tts','edge','Edge TTS',1,0);
+        ALTER TABLE voice_drafts ADD COLUMN transcription_provider TEXT;
+      `);
+    }
   }
 ];
 

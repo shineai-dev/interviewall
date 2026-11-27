@@ -15,6 +15,10 @@ import type {
   VoiceDraft,
   VoiceDraftListResponse
 } from "../../packages/contracts/src/index.js";
+import {
+  installMediaCaptureProbe,
+  waitForCapturedMedia
+} from "./media-capture.js";
 
 const baseURL = `http://127.0.0.1:${process.env.INTERVIEWALL_E2E_PORT ?? 4199}`;
 const asrText = "这是由桌面端到端验收转写替身返回的合成回答。";
@@ -145,7 +149,7 @@ async function startRoundInWeb(page: Page, role: string): Promise<string> {
   await page.getByRole("button", { name: "开始面试" }).click();
   await expect(
     page.getByText(
-      "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。"
+      "请用一分钟介绍最相关的项目、职责和结果。"
     )
   ).toBeVisible();
   return page.url();
@@ -153,9 +157,10 @@ async function startRoundInWeb(page: Page, role: string): Promise<string> {
 
 async function recordAudio(page: Page): Promise<void> {
   await page.getByRole("button", { name: "语音回答" }).click();
+  await installMediaCaptureProbe(page);
   await page.getByRole("button", { name: "开始录音" }).click();
   await expect(page.getByText("录音中")).toBeVisible();
-  await page.waitForTimeout(350);
+  await waitForCapturedMedia(page);
   await page.getByRole("button", { name: "停止并转写" }).click();
 }
 
@@ -355,6 +360,7 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
   }
   const foreignOrigin = `http://127.0.0.1:${foreignAddress.port}`;
   try {
+    await expect(desktop.page).toHaveURL(`${baseURL}/#/resumes`);
     const trustedUrl = desktop.page.url();
     expect(new URL(trustedUrl).origin).toBe(baseURL);
     await desktop.page.evaluate((url) => {
@@ -390,7 +396,7 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
   await desktop.page.goto(firstRoundUrl);
   await expect(
     desktop.page.getByText(
-      "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。"
+      "请用一分钟介绍最相关的项目、职责和结果。"
     )
   ).toBeVisible();
   await desktop.page.getByRole("button", { name: "语音回答" }).click();

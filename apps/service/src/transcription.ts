@@ -27,6 +27,7 @@ import type {
   VoiceSettings
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
+import { SpeechError, type SpeechConnections } from "./speech-connections.js";
 import { readClock, type Clock } from "./timing.js";
 
 const execFileAsync = promisify(execFile);
@@ -110,6 +111,7 @@ interface VoiceSettingsRow {
 }
 
 interface VoiceDraftRow {
+  transcription_provider: string | null;
   id: string;
   round_id: string;
   prompt_id: string;
@@ -178,6 +180,7 @@ interface AudioDeletionTarget {
 }
 
 export interface VoiceDraftStoreOptions {
+  speech?: SpeechConnections;
   ownerId: string;
   /** The physical workspace path used to open the database. */
   dataDir: string;
@@ -676,6 +679,7 @@ function hashRequest(value: unknown): string {
 
 function mapDraft(row: VoiceDraftRow): VoiceDraft {
   return {
+    transcriptionProvider: row.transcription_provider,
     id: row.id,
     roundId: row.round_id,
     promptId: row.prompt_id,
@@ -953,6 +957,7 @@ export class VoiceDraftStore {
     AbortController
   >();
   private readonly sweepIntervalMs: number;
+  private readonly speech?: SpeechConnections;
   private readonly beforeUploadCommit:
     | (() => Promise<void>)
     | undefined;
@@ -969,6 +974,7 @@ export class VoiceDraftStore {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
     this.audioDirectory = join(options.dataDir, "voice-audio");
+    this.speech = options.speech;
     this.sweepIntervalMs =
       options.sweepIntervalMs ?? DEFAULT_VOICE_SWEEP_INTERVAL_MS;
     this.beforeUploadCommit = options.beforeUploadCommit;
@@ -1667,6 +1673,7 @@ export class VoiceDraftStore {
       ) as Array<{ id: string; audio_file_name: string | null }>;
     await Promise.all(
       rows.map(async (row) => {
+        this.transcriptionControllers.get(row.id)?.abort();
         try {
           await this.removeAudio(row.audio_file_name);
         } catch {
@@ -1872,7 +1879,20 @@ export class VoiceDraftStore {
     try {
       const settings = this.settings.read();
       let transcript: string;
-      if (settings.backend === "system_speech") {
+      let provider: string | null = null;
+      if (this.speech?.hasCloudAsr()) {
+        const audio = await readFile(
+          join(this.audioDirectory, initial.audio_file_name),
+          { signal }
+        );
+        const result = await this.speech.transcribe(
+          audio,
+          initial.content_type,
+          signal
+        );
+        transcript = result.value;
+        provider = result.provider;
+      } else if (settings.backend === "system_speech") {
         transcript = await transcribeSystemSpeechFile({
           inputPath: join(this.audioDirectory, initial.audio_file_name),
           language: settings.language,
@@ -1885,10 +1905,7 @@ export class VoiceDraftStore {
         );
         const wavPath = join(conversionDirectory, "recording.wav");
         await convertAudioToStandardWav({
-          inputPath: join(
-            this.audioDirectory,
-            initial.audio_file_name
-          ),
+          inputPath: join(this.audioDirectory, initial.audio_file_name),
           outputPath: wavPath,
           signal,
           timeoutMs: settings.timeoutMs
@@ -1912,6 +1929,7 @@ export class VoiceDraftStore {
             SET
               transcript = ?,
               status = 'ready',
+              transcription_provider = ?,
               revision = revision + 1,
               transcription_ms = ?,
               calibration_ms = 0,
@@ -1929,6 +1947,7 @@ export class VoiceDraftStore {
           `)
           .run(
             transcript.trim(),
+            provider,
             Math.max(0, completedAt - startedAt),
             completedAt,
             completedAt + AUDIO_DRAFT_TTL_MS,
@@ -1960,7 +1979,7 @@ export class VoiceDraftStore {
       const timeout =
         error instanceof TranscriptionTimeoutError ||
         (error instanceof Error && /timed? ?out/i.test(error.message));
-      const message = timeout
+      const message = error instanceof SpeechError ? error.message : timeout
         ? "Transcription timeout; retry the same recording"
         : "Local transcription failed; retry the same recording";
       this.database.transaction((database) => {
@@ -2172,6 +2191,7 @@ export function createVoiceDraftStore(
     options.settings,
     {
       beforeUploadCommit: options.beforeUploadCommit,
+      speech: options.speech,
       dataDir: options.dataDir,
       now: options.now,
       newId: options.newId,

@@ -561,6 +561,12 @@ describe("real service CLI", () => {
       port: 0,
       modelGateway: {
         async complete({ purpose }) {
+          if (purpose === "intro") {
+            return JSON.stringify({
+              text: "请用一分钟介绍最相关的项目、职责和结果。",
+              version: 1
+            });
+          }
           if (purpose === "plan") {
             return JSON.stringify({
               version: 1,
@@ -594,11 +600,28 @@ describe("real service CLI", () => {
     const interview = await (await post("/api/interviews", {
       resumeId: resume.id, role: "Synthetic role", requestId: "interview"
     })).json() as { id: string };
-    const round = await (await post(`/api/interviews/${interview.id}/rounds`, {
+    const initialRound = await (await post(`/api/interviews/${interview.id}/rounds`, {
       route: { connectionId: "synthetic", model: "synthetic" },
       ignoreHistory: false,
       requestId: "round"
-    })).json() as { id: string; currentPrompt: { id: string } };
+    })).json() as {
+      id: string;
+      currentPrompt: { id: string } | null;
+    };
+    let round = initialRound;
+    const roundDeadline = Date.now() + 3_000;
+    while (
+      Date.now() < roundDeadline &&
+      round.currentPrompt === null
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const response = await fetch(
+        `${existing.origin}/api/rounds/${initialRound.id}`
+      );
+      expect(response.status).toBe(200);
+      round = (await response.json()) as typeof initialRound;
+    }
+    expect(round.currentPrompt).not.toBeNull();
 
     const settingsResponse = await fetch(`${existing.origin}/api/settings/voice`, {
       method: "PUT",
@@ -627,7 +650,7 @@ describe("real service CLI", () => {
           'synthetic-draft', 'local-owner', ?, ?, 'synthetic-request', 'synthetic-hash',
           'transcribing', 4, 'audio/wav', 64, 400, ?, ?, ?, ?, 'synthetic-claim', ?
         )
-      `).run(round.id, round.currentPrompt.id, claimedAt, claimedAt + 60_000,
+      `).run(round.id, round.currentPrompt!.id, claimedAt, claimedAt + 60_000,
         claimedAt, claimedAt, claimedAt);
       const loser = spawn(process.execPath, [cliPath], {
         env: {

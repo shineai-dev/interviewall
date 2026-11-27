@@ -272,7 +272,24 @@ async function startRound(
     input
   );
   expect(response.status).toBe(201);
-  return response.data;
+  const deadline = Date.now() + 3_000;
+  let detail = response.data;
+  while (Date.now() < deadline) {
+    if (
+      detail.status === "awaiting_intro" &&
+      detail.currentPrompt?.kind === "intro"
+    ) {
+      return detail;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const current = await callJson<RoundDetail>(
+      server,
+      "GET",
+      `/api/rounds/${roundIdPath(detail.id)}`
+    );
+    detail = current.data;
+  }
+  throw new Error(`generated intro timed out: ${JSON.stringify(detail)}`);
 }
 
 async function answerIntro(
@@ -356,6 +373,56 @@ async function startOpenAIUpstream(
 
 function responseJson(value: unknown): string {
   return JSON.stringify(value);
+}
+
+function roundIdPath(roundId: string): string {
+  return encodeURIComponent(roundId);
+}
+
+function createHeldPlanUpstream(
+  onStarted: () => void,
+  onClosed: () => void
+): Server {
+  return createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) {
+      chunks.push(Buffer.from(chunk));
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+      messages?: Array<{ content?: string }>;
+    };
+    const context = JSON.parse(body.messages?.[1]?.content ?? "{}") as {
+      task?: string;
+    };
+    if (context.task === "interview_intro") {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.end(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                content: responseJson({
+                  text: "请用一分钟介绍最相关的项目、职责和结果。",
+                  version: 1
+                })
+              },
+              finish_reason: "stop"
+            }
+          ]
+        })}\n\ndata: [DONE]\n\n`
+      );
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: "partial" } }]
+      })}\n\n`
+    );
+    response.flushHeaders();
+    onStarted();
+    response.once("close", onClosed);
+  });
 }
 
 afterEach(async () => {
@@ -533,6 +600,12 @@ describe("provider settings and four routes", () => {
   it("keeps an active round on its locked model after same-destination edits", async () => {
     const upstream = await startOpenAIUpstream((request) => {
       const task = readTask(request);
+      if (task === "interview_intro") {
+        return responseJson({
+          text: "请用一分钟介绍最相关的项目、职责和结果。",
+          version: 1
+        });
+      }
       if (task === "interview_plan") {
         return responseJson({
           topics: Array.from({ length: 6 }, (_, index) => ({
@@ -588,7 +661,7 @@ describe("provider settings and four routes", () => {
     const completions = upstream.requests.filter(
       (request) => request.body.messages !== undefined
     );
-    expect(completions).toHaveLength(2);
+    expect(completions).toHaveLength(3);
     expect(
       completions.every((request) => request.body.model === "locked-model")
     ).toBe(true);
@@ -954,7 +1027,7 @@ describe("model transport integration", () => {
     expect(advanced.data.answers).toHaveLength(1);
 
     const methods = entries.map((entry) => entry.method);
-    expect(methods.filter((method) => method === "thread/start").length).toBe(3);
+    expect(methods.filter((method) => method === "thread/start").length).toBe(4);
     expect(methods).not.toContain("thread/resume");
     const planTurns = entries.filter(
       (entry) =>
@@ -1025,6 +1098,12 @@ describe("model transport integration", () => {
     let questionCalls = 0;
     const firstUpstream = await startOpenAIUpstream((request) => {
       const task = readTask(request);
+      if (task === "interview_intro") {
+        return responseJson({
+          text: "请用一分钟介绍最相关的项目、职责和结果。",
+          version: 1
+        });
+      }
       if (task === "interview_plan") {
         planCalls += 1;
         return planCalls === 1
@@ -1160,31 +1239,37 @@ describe("model transport integration", () => {
     expect(refreshed.data.currentPrompt?.id).toBe(
       recovered.data.currentPrompt?.id
     );
-    expect(firstUpstream.requests).toHaveLength(3);
+    expect(firstUpstream.requests).toHaveLength(4);
     expect(secondUpstream.requests).toHaveLength(1);
   });
 
   it("sends explicit empty history so cached SDK exchanges do not enter a new model call", async () => {
-    let calls = 0;
-    const upstream = await startOpenAIUpstream(() => {
-      calls += 1;
-      return calls === 1
-        ? responseJson({
-            topics: Array.from({ length: 6 }, (_, index) => ({
-              id: `topic_${index + 1}`,
-              objective: `目标 ${index + 1}`,
-              title: `主题 ${index + 1}`
-            })),
-            version: 1
-          })
-        : responseJson({
-            action: "ask",
-            followUpNumber: 0,
-            kind: "question",
-            text: "请说明第一题的验证结果。",
-            topicId: "topic_1",
-            version: 1
-          });
+    const upstream = await startOpenAIUpstream((request) => {
+      const task = readTask(request);
+      if (task === "interview_intro") {
+        return responseJson({
+          text: "请用一分钟介绍最相关的项目、职责和结果。",
+          version: 1
+        });
+      }
+      if (task === "interview_plan") {
+        return responseJson({
+          topics: Array.from({ length: 6 }, (_, index) => ({
+            id: `topic_${index + 1}`,
+            objective: `目标 ${index + 1}`,
+            title: `主题 ${index + 1}`
+          })),
+          version: 1
+        });
+      }
+      return responseJson({
+        action: "ask",
+        followUpNumber: 0,
+        kind: "question",
+        text: "请说明第一题的验证结果。",
+        topicId: "topic_1",
+        version: 1
+      });
     });
     const workspace = await startWorkspace(await createWorkspace());
     await saveConnection(workspace, "history-api", {
@@ -1209,7 +1294,7 @@ describe("model transport integration", () => {
     const completionBodies = upstream.requests.filter(
       (request) => request.body.model === "fixture-api"
     );
-    expect(completionBodies).toHaveLength(2);
+    expect(completionBodies).toHaveLength(3);
     for (const request of completionBodies) {
       expect(request.body.messages).toHaveLength(2);
       expect(
@@ -1227,17 +1312,10 @@ describe("model transport integration", () => {
     const closed = new Promise<void>((resolve) => {
       signalClosed = resolve;
     });
-    const upstream = createServer((_request, response) => {
-      response.writeHead(200, { "Content-Type": "text/event-stream" });
-      response.write(
-        `data: ${JSON.stringify({
-          choices: [{ delta: { content: "partial" } }]
-        })}\n\n`
-      );
-      response.flushHeaders();
-      signalStarted?.();
-      response.once("close", () => signalClosed?.());
-    });
+    const upstream = createHeldPlanUpstream(
+      () => signalStarted?.(),
+      () => signalClosed?.()
+    );
     await new Promise<void>((resolve) =>
       upstream.listen(0, "127.0.0.1", resolve)
     );
@@ -1299,17 +1377,10 @@ describe("round route changes", () => {
     const closed = new Promise<void>((resolve) => {
       signalClosed = resolve;
     });
-    const upstream = createServer((_request, response) => {
-      response.writeHead(200, { "Content-Type": "text/event-stream" });
-      response.write(
-        `data: ${JSON.stringify({
-          choices: [{ delta: { content: "partial" } }]
-        })}\n\n`
-      );
-      response.flushHeaders();
-      signalStarted?.();
-      response.once("close", () => signalClosed?.());
-    });
+    const upstream = createHeldPlanUpstream(
+      () => signalStarted?.(),
+      () => signalClosed?.()
+    );
     await new Promise<void>((resolve) =>
       upstream.listen(0, "127.0.0.1", resolve)
     );

@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-const baseURL = "http://127.0.0.1:4199";
+const baseURL = `http://127.0.0.1:${process.env.INTERVIEWALL_E2E_PORT ?? 4199}`;
 
 interface RoundDetail {
   currentPrompt: {

@@ -30,6 +30,7 @@ import type {
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
 import {
+  buildInterviewIntroMessages,
   buildInterviewPlanMessages,
   buildInterviewQuestionMessages,
   FIXED_INTRO,
@@ -47,6 +48,9 @@ import {
 import type { VoiceDraftStore } from "./transcription.js";
 
 const GENERATION_LEASE_MS = 120_000;
+const OPENING_GENERATION_MAX_ATTEMPTS = 2;
+const OPENING_GENERATION_RETRY_ERROR = "MODEL_OPENING_RETRY";
+const OPENING_GENERATION_FALLBACK_ERROR = "MODEL_OPENING_FALLBACK";
 
 interface ReceiptRow {
   request_hash: string;
@@ -204,6 +208,13 @@ class ModelOutputError extends Error {
   }
 }
 
+class OpeningCompatibilityError extends ModelOutputError {
+  constructor(message: string) {
+    super(message);
+    this.name = "OpeningCompatibilityError";
+  }
+}
+
 class UnconfiguredModelGateway implements ModelGateway {
   async complete(): Promise<string> {
     throw new Error("MODEL_GATEWAY_NOT_CONFIGURED");
@@ -355,6 +366,31 @@ function parsePlan(raw: string): InterviewPlanModelOutput {
   });
 
   return { version: 1, topics };
+}
+
+function parseIntro(raw: string): string {
+  const parsed = parseObjectJson(raw);
+  if (Array.isArray(parsed.topics)) {
+    throw new OpeningCompatibilityError(
+      "Legacy plan output cannot be used as an introduction"
+    );
+  }
+  const candidate =
+    typeof parsed.text === "string"
+      ? parsed.text
+      : typeof parsed.intro === "string"
+        ? parsed.intro
+        : undefined;
+  if (parsed.version !== 1 || candidate === undefined) {
+    throw new ModelOutputError("Intro output does not match version 1");
+  }
+  const text = candidate.trim();
+  if (text.length === 0 || text.length > 240) {
+    throw new ModelOutputError(
+      "Intro text must contain between 1 and 240 characters"
+    );
+  }
+  return text;
 }
 
 function parseQuestion(raw: string): InterviewQuestionModelOutput {
@@ -897,9 +933,23 @@ export class RoundStore {
     const answerByPrompt = new Map(
       answers.map((answer) => [answer.promptId, answer])
     );
-    const prompts = promptRows.map((prompt) =>
-      mapPrompt(prompt, answerByPrompt.get(prompt.id) ?? null)
+    const currentPromptRow = promptRows.find(
+      (prompt) => prompt.id === round.current_prompt_id
     );
+    const openingPromptPending =
+      round.status === "generating" &&
+      currentPromptRow?.kind === "intro" &&
+      currentPromptRow.source === "fixed" &&
+      currentPromptRow.status === "awaiting" &&
+      !answerByPrompt.has(currentPromptRow.id);
+    const prompts = promptRows
+      .filter(
+        (prompt) =>
+          !openingPromptPending || prompt.id !== currentPromptRow?.id
+      )
+      .map((prompt) =>
+        mapPrompt(prompt, answerByPrompt.get(prompt.id) ?? null)
+      );
     const promptsByTopic = new Map<string, RoundPrompt[]>();
     const answersByTopic = new Map<string, RoundAnswer[]>();
     for (const prompt of prompts) {
@@ -938,9 +988,6 @@ export class RoundStore {
             generatedAt: planGeneratedAt
           };
 
-    const currentPromptRow = promptRows.find(
-      (prompt) => prompt.id === round.current_prompt_id
-    );
     const job = this.readJob(database, round.id);
     const status: RoundStatus =
       round.status === "generating" &&
@@ -1026,12 +1073,13 @@ export class RoundStore {
         updated: previous.id !== snapshot.id
       },
       plan,
-      currentPrompt: currentPromptRow
-        ? mapPrompt(
-            currentPromptRow,
-            answerByPrompt.get(currentPromptRow.id) ?? null
-          )
-        : null,
+      currentPrompt:
+        currentPromptRow && !openingPromptPending
+          ? mapPrompt(
+              currentPromptRow,
+              answerByPrompt.get(currentPromptRow.id) ?? null
+            )
+          : null,
       prompts,
       answers,
       timing,
@@ -1101,7 +1149,7 @@ export class RoundStore {
     };
     const hash = hashRequest(normalized);
 
-    return this.database.transaction((database) => {
+    const started = this.database.transaction((database) => {
       const receipt = this.readReceipt(
         database,
         "start_round",
@@ -1193,7 +1241,7 @@ export class RoundStore {
             updated_at
           )
           VALUES (
-            ?, ?, ?, 'formal', ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'awaiting_intro',
+            ?, ?, ?, 'formal', ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'generating',
             NULL, NULL, NULL, ?, NULL, NULL, 0, 1, ?, ?
           )
         `)
@@ -1247,6 +1295,32 @@ export class RoundStore {
 
       database
         .prepare(`
+          INSERT INTO round_generation_jobs (
+            round_id,
+            owner_id,
+            stage,
+            status,
+            topic_id,
+            after_prompt_id,
+            request_id,
+            token,
+            owner_instance_id,
+            lease_expires_at,
+            attempt,
+            last_error,
+            updated_at
+          )
+          VALUES (?, ?, 'plan', 'pending', NULL, NULL, ?, NULL, NULL, NULL, 0, NULL, ?)
+        `)
+        .run(
+          roundId,
+          this.ownerId,
+          `generation_${this.newId()}`,
+          now
+        );
+
+      database
+        .prepare(`
           UPDATE interviews
           SET default_version_id = ?, updated_at = ?
           WHERE id = ? AND owner_id = ?
@@ -1269,6 +1343,10 @@ export class RoundStore {
       );
       return detail;
     });
+    if (started.generation.status === "pending") {
+      void this.driveRound(started.id).catch(() => undefined);
+    }
+    return started;
   }
 
   createRetest(input: StartRetestRequest): RoundDetail {
@@ -2747,7 +2825,11 @@ export class RoundStore {
         if (this.closed) {
           return;
         }
-        this.recordGenerationFailure(roundId, claim.token);
+        if (this.isOpeningGeneration(claim.round)) {
+          this.recordOpeningFailure(roundId, claim.token);
+        } else {
+          this.recordGenerationFailure(roundId, claim.token);
+        }
         if (this.hasPendingJob(roundId)) {
           continue;
         }
@@ -2765,11 +2847,22 @@ export class RoundStore {
       let shouldContinue: boolean;
       try {
         shouldContinue =
-          claim.job.stage === "plan"
+          claim.job.stage === "plan" &&
+          this.isOpeningGeneration(claim.round)
+            ? this.commitOpening(roundId, claim.token, raw)
+            : claim.job.stage === "plan"
             ? this.commitPlan(roundId, claim.token, raw)
             : this.commitQuestion(roundId, claim.token, raw);
-      } catch {
-        this.recordGenerationFailure(roundId, claim.token);
+      } catch (error) {
+        if (this.isOpeningGeneration(claim.round)) {
+          this.recordOpeningFailure(
+            roundId,
+            claim.token,
+            error instanceof OpeningCompatibilityError
+          );
+        } else {
+          this.recordGenerationFailure(roundId, claim.token);
+        }
         if (this.hasPendingJob(roundId)) {
           continue;
         }
@@ -2892,12 +2985,53 @@ export class RoundStore {
       },
       conversationId: round.conversation_id,
       requestId: job.request_id,
-      purpose: job.stage,
+      purpose: this.isOpeningGeneration(round) ? "intro" : job.stage,
       messages
     };
     const controller = new AbortController();
     this.activeControllers.set(round.id, controller);
     return this.modelGateway.complete(request, controller.signal);
+  }
+
+  private isOpeningGeneration(round: RoundRow): boolean {
+    if (round.current_prompt_id === null) {
+      return false;
+    }
+    const opening = this.database.transaction((database) =>
+      database
+        .prepare(`
+          SELECT
+            prompt.kind,
+            prompt.source,
+            prompt.status,
+            answer.id AS answer_id
+          FROM round_prompts AS prompt
+          LEFT JOIN round_answers AS answer
+            ON answer.prompt_id = prompt.id
+           AND answer.owner_id = prompt.owner_id
+          WHERE prompt.id = ?
+            AND prompt.round_id = ?
+            AND prompt.owner_id = ?
+        `)
+        .get(
+          round.current_prompt_id,
+          round.id,
+          this.ownerId
+        )
+    ) as
+      | {
+          kind: RoundPromptKind;
+          source: "fixed" | "model";
+          status: RoundPromptStatus;
+          answer_id: string | null;
+        }
+      | undefined;
+    return (
+      opening?.kind === "intro" &&
+      opening.source === "fixed" &&
+      opening.status === "awaiting" &&
+      opening.answer_id === null
+    );
   }
 
   private buildModelMessages(
@@ -2911,6 +3045,31 @@ export class RoundStore {
         readClock(this.now)
       )
     );
+
+    if (job.stage === "plan" && this.isOpeningGeneration(round)) {
+      const interview = this.database.transaction((database) =>
+        database
+          .prepare(`
+            SELECT role, company, jd, compensation
+            FROM interviews
+            WHERE id = ? AND owner_id = ?
+          `)
+          .get(round.interview_id, this.ownerId)
+      ) as {
+        role: string;
+        company: string | null;
+        jd: string | null;
+        compensation: string | null;
+      };
+      return buildInterviewIntroMessages({
+        company: interview.company,
+        compensation: interview.compensation,
+        jd: interview.jd,
+        resume: detail.resumeVersion.markdown,
+        resumeVersion: detail.resumeVersion.versionNumber,
+        role: interview.role
+      });
+    }
 
     if (job.stage === "plan") {
       const interview = this.database.transaction((database) =>
@@ -3038,6 +3197,85 @@ export class RoundStore {
       throw new ModelOutputError("Question generation has no current topic");
     }
     return buildInterviewQuestionMessages(detail, job.topic_id);
+  }
+
+  private commitOpening(
+    roundId: string,
+    token: string,
+    raw: string
+  ): boolean {
+    const text = parseIntro(raw);
+    return this.database.transaction((database) => {
+      const now = readClock(this.now);
+      const round = this.requireRound(database, roundId);
+      const job = this.readJob(database, roundId);
+      if (
+        !job ||
+        job.status !== "in_flight" ||
+        job.token !== token ||
+        !this.isOpeningGeneration(round)
+      ) {
+        return false;
+      }
+      if (round.status === "ended") {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'cancelled', token = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        return false;
+      }
+      if (round.status === "paused") {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'pending', token = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        return false;
+      }
+
+      database
+        .prepare(`
+          UPDATE round_prompts
+          SET source = 'model', text = ?
+          WHERE id = ? AND round_id = ? AND owner_id = ?
+        `)
+        .run(
+          text,
+          round.current_prompt_id,
+          roundId,
+          this.ownerId
+        );
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET
+            status = 'awaiting_intro',
+            paused_from_status = NULL,
+            state_version = state_version + 1,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
+      database
+        .prepare(`
+          UPDATE round_generation_jobs
+          SET
+            status = 'idle',
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            last_error = NULL,
+            updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
+      return false;
+    });
   }
 
   private commitPlan(
@@ -3328,6 +3566,100 @@ export class RoundStore {
         `)
         .run(now, roundId, this.ownerId);
       return false;
+    });
+  }
+
+  private recordOpeningFailure(
+    roundId: string,
+    token: string,
+    fallbackImmediately = false
+  ): void {
+    this.database.transaction((database) => {
+      const now = readClock(this.now);
+      const round = this.requireRound(database, roundId);
+      const job = this.readJob(database, roundId);
+      if (
+        !job ||
+        job.status !== "in_flight" ||
+        job.token !== token
+      ) {
+        return;
+      }
+      if (round.status === "ended") {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'cancelled', token = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        return;
+      }
+      if (round.status === "paused") {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET status = 'pending', token = NULL, updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+        return;
+      }
+
+      if (
+        !fallbackImmediately &&
+        job.attempt < OPENING_GENERATION_MAX_ATTEMPTS
+      ) {
+        database
+          .prepare(`
+            UPDATE round_generation_jobs
+            SET
+              status = 'pending',
+              token = NULL,
+              owner_instance_id = NULL,
+              lease_expires_at = NULL,
+              last_error = ?,
+              updated_at = ?
+            WHERE round_id = ? AND owner_id = ?
+          `)
+          .run(
+            OPENING_GENERATION_RETRY_ERROR,
+            now,
+            roundId,
+            this.ownerId
+          );
+        return;
+      }
+
+      database
+        .prepare(`
+          UPDATE round_generation_jobs
+          SET
+            status = 'idle',
+            token = NULL,
+            owner_instance_id = NULL,
+            lease_expires_at = NULL,
+            last_error = ?,
+            updated_at = ?
+          WHERE round_id = ? AND owner_id = ?
+        `)
+        .run(
+          OPENING_GENERATION_FALLBACK_ERROR,
+          now,
+          roundId,
+          this.ownerId
+        );
+      database
+        .prepare(`
+          UPDATE interview_rounds
+          SET
+            status = 'awaiting_intro',
+            paused_from_status = NULL,
+            state_version = state_version + 1,
+            updated_at = ?
+          WHERE id = ? AND owner_id = ?
+        `)
+        .run(now, roundId, this.ownerId);
     });
   }
 

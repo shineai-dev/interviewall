@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent
+} from "react";
 
 import type {
   RoundDetail,
@@ -14,6 +19,10 @@ import {
   uploadRecording
 } from "./api.js";
 import { WorkspaceApiError } from "../settings/api.js";
+import {
+  shouldSubmitAnswerOnKeyDown,
+  type AnswerShortcutEvent
+} from "./interaction.js";
 
 const MIME_CANDIDATES = [
   "audio/webm;codecs=opus",
@@ -49,7 +58,40 @@ interface RecorderProps {
   disabled: boolean;
   onAnswered: (detail: RoundDetail) => boolean;
   onSwitchToText: () => void;
+  onRecordingActiveChange: (active: boolean) => void;
+  onRecordingStart: () => void;
   onOpenSettings: () => void;
+}
+
+type TranscriptionProviderDraft = {
+  transcriptionProvider?: string | null;
+};
+
+export function transcriptionProviderLabel(
+  draft: TranscriptionProviderDraft
+): string {
+  const provider = draft.transcriptionProvider?.trim();
+  return provider ? provider : "服务未标注";
+}
+
+interface VoiceTranscriptShortcutInput {
+  canEdit: boolean;
+  disabled: boolean;
+  event: AnswerShortcutEvent;
+  submitting: boolean;
+  transcript: string;
+}
+
+export function shouldSubmitVoiceTranscriptOnKeyDown(
+  input: VoiceTranscriptShortcutInput
+): boolean {
+  return (
+    input.canEdit &&
+    !input.disabled &&
+    !input.submitting &&
+    input.transcript.trim().length > 0 &&
+    shouldSubmitAnswerOnKeyDown(input.event)
+  );
 }
 
 export function selectRecordingMimeType(
@@ -97,6 +139,8 @@ export function Recorder({
   disabled,
   onAnswered,
   onSwitchToText,
+  onRecordingActiveChange,
+  onRecordingStart,
   onOpenSettings
 }: RecorderProps) {
   const [draft, setDraft] = useState<VoiceDraft | null>(null);
@@ -108,6 +152,8 @@ export function Recorder({
     null
   );
   const [pending, setPending] = useState<PendingRecording | null>(null);
+  const captureActive =
+    phase === "requesting" || phase === "recording";
   const recorder = useRef<MediaRecorder | null>(null);
   const stream = useRef<MediaStream | null>(null);
   const answerRequestIds = useRef(new Map<string, string>());
@@ -176,8 +222,13 @@ export function Recorder({
       mounted.current = false;
       controller.abort();
       cancelRecorder();
+      onRecordingActiveChange(false);
     };
   }, [roundId, promptId]);
+
+  useEffect(() => {
+    onRecordingActiveChange(captureActive);
+  }, [captureActive]);
 
   useEffect(() => {
     eligible.current = !disabled;
@@ -185,6 +236,7 @@ export function Recorder({
       return;
     }
     cancelRecorder();
+    onRecordingActiveChange(false);
     setRecordingStartedAt(null);
     setPhase((current) =>
       current === "requesting" || current === "recording"
@@ -197,6 +249,8 @@ export function Recorder({
     if (!mounted.current || !eligible.current || disabled) {
       return;
     }
+    onRecordingStart();
+    onRecordingActiveChange(true);
     const operationGeneration = generation.current + 1;
     generation.current = operationGeneration;
     draftEpoch.current += 1;
@@ -253,8 +307,17 @@ export function Recorder({
           ) {
             return;
           }
+          const blob = new Blob(chunks, { type: contentType });
+          if (blob.size === 0) {
+            setPending(null);
+            setRecordingStartedAt(null);
+            setPhase("idle");
+            setError("未捕获到有效音频，请重新录音。");
+            onRecordingActiveChange(false);
+            return;
+          }
           const recording: PendingRecording = {
-            blob: new Blob(chunks, { type: contentType }),
+            blob,
             draftEpoch: draftEpoch.current,
             recordingDurationMs: duration,
             recordingStartedAt: captureStartedAt,
@@ -281,6 +344,7 @@ export function Recorder({
       stream.current = null;
       recorder.current = null;
       setPhase("failed");
+      onRecordingActiveChange(false);
       if (
         caught instanceof DOMException &&
         (caught.name === "NotAllowedError" ||
@@ -306,6 +370,7 @@ export function Recorder({
       recorder.current?.state === "recording"
     ) {
       setPhase("uploading");
+      onRecordingActiveChange(false);
       recorder.current.stop();
     }
   }
@@ -504,7 +569,7 @@ export function Recorder({
       if (latest.status === "failed") {
         setPhase("failed");
         setError(
-          latest.lastError ?? "本地转写失败，可以重试同一录音。"
+          latest.lastError ?? "转写失败，可以重试同一录音。"
         );
         return;
       }
@@ -653,9 +718,9 @@ export function Recorder({
   const editable =
     draft !== null &&
     (phase === "ready" || draft.status === "ready" || draft.status === "expired");
-  const captureActive = phase === "requesting" || phase === "recording";
   const canEdit =
     !disabled && !captureActive && phase !== "uploading" && phase !== "transcribing";
+  const submitting = phase === "uploading" || phase === "transcribing";
 
   return (
     <section className="voice-recorder" aria-label="语音回答">
@@ -665,7 +730,7 @@ export function Recorder({
 
       <div className="voice-recorder-heading">
         <div>
-          <p className="section-kicker">本机录音</p>
+          <p className="section-kicker">语音回答录音</p>
           <h4>
             {phase === "recording"
               ? "录音中"
@@ -682,6 +747,14 @@ export function Recorder({
           {formatDuration(recordingElapsed)}
         </time>
       </div>
+      {draft ? (
+        <p className="voice-provider-note">
+          转写服务
+          <strong>
+            {transcriptionProviderLabel(draft)}
+          </strong>
+        </p>
+      ) : null}
 
       {phase === "recording" ? (
         <button
@@ -701,7 +774,7 @@ export function Recorder({
         </button>
       ) : phase === "transcribing" ? (
         <button className="button button--quiet" type="button" disabled>
-          正在本机转写…
+          正在转写…
         </button>
       ) : phase === "failed" && pending ? (
         <button
@@ -736,11 +809,33 @@ export function Recorder({
             <span>转写文字</span>
             <textarea
               aria-label="转写文字"
+              aria-keyshortcuts="Control+Enter"
               value={transcript}
               onChange={(event) => setTranscript(event.target.value)}
+              onKeyDown={(
+                event: ReactKeyboardEvent<HTMLTextAreaElement>
+              ) => {
+                if (
+                  shouldSubmitVoiceTranscriptOnKeyDown({
+                    canEdit,
+                    disabled,
+                    event: {
+                      ctrlKey: event.ctrlKey,
+                      isComposing: event.nativeEvent.isComposing,
+                      key: event.key,
+                      keyCode: event.nativeEvent.keyCode
+                    },
+                    submitting,
+                    transcript
+                  })
+                ) {
+                  event.preventDefault();
+                  void submitAnswer();
+                }
+              }}
               rows={7}
               disabled={!canEdit}
-              placeholder="本地识别结果可能不准确，请校对后提交。"
+              placeholder="转写结果可能不准确，请校对后提交。"
             />
           </label>
           <p className="voice-draft-note">
@@ -757,9 +852,11 @@ export function Recorder({
             >
               {transcript === savedTranscript ? "校对已保存" : "保存校对"}
             </button>
+            <span className="voice-submit-hint">Ctrl+Enter 提交</span>
             <button
               className="button button--primary"
               type="button"
+              aria-keyshortcuts="Control+Enter"
               onClick={() => void submitAnswer()}
               disabled={!canEdit || transcript.trim().length === 0}
             >

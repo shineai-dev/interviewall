@@ -2,9 +2,10 @@ import { expect, test } from "@playwright/test";
 
 test("creates and resumes a one-question-at-a-time interview", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const settings = await request.put(
     `${baseURL}/api/settings/connections/e2e-api`,
     {
@@ -35,8 +36,14 @@ test("creates and resumes a one-question-at-a-time interview", async ({
   await expect(page.getByRole("tab", { name: "设置" })).toBeVisible();
   await page.getByRole("tab", { name: "设置" }).click();
   await expect(page.getByRole("heading", { name: "连接设置" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "转写与朗读" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "查看面试" })).toHaveCount(0);
   await expect(page.getByText("验收模型")).toBeVisible();
-  await page.getByRole("button", { name: "编辑" }).click();
+  await page
+    .locator(".connection-card")
+    .filter({ hasText: "验收模型" })
+    .getByRole("button", { name: "编辑", exact: true })
+    .click();
   await expect(page.getByLabel("连接类型")).toBeDisabled();
   await expect(page.getByLabel("接口地址")).toHaveAttribute("readonly");
   await expect(page.getByText("连接目标已固定")).toBeVisible();
@@ -76,7 +83,7 @@ test("creates and resumes a one-question-at-a-time interview", async ({
 
   await expect(
     page.getByText(
-      "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。"
+      "请用一分钟介绍最相关的项目、职责和结果。"
     )
   ).toBeVisible();
   await expect(page.getByTestId("interview-question")).toHaveCount(0);
@@ -145,9 +152,10 @@ test("creates and resumes a one-question-at-a-time interview", async ({
 
 test("switches to a working route after generation fails", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const primary = await request.put(
     `${baseURL}/api/settings/connections/e2e-api`,
     {
@@ -235,9 +243,10 @@ test("switches to a working route after generation fails", async ({
 
 test("starts the next formal round on the same interview and latest resume", async ({
   page,
-  request
+  request,
+  baseURL: testBaseURL
 }) => {
-  const baseURL = "http://127.0.0.1:4199";
+  const baseURL = testBaseURL!;
   const settings = await request.put(
     `${baseURL}/api/settings/connections/e2e-api`,
     {
@@ -270,7 +279,7 @@ test("starts the next formal round on the same interview and latest resume", asy
   await page.getByRole("button", { name: "开始面试" }).click();
   await expect(
     page.getByText(
-      "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。"
+      "请用一分钟介绍最相关的项目、职责和结果。"
     )
   ).toBeVisible();
 

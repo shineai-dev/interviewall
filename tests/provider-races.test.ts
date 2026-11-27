@@ -255,13 +255,14 @@ describe("provider deadline resources", () => {
         expect(atDeadline).toMatchObject({ valid: false, models: [{ id: "discovered" }] });
 
         expect(await gateway.checkConnection("api", api.defaultModel)).toMatchObject({
-          valid: true,
+          message: expect.stringContaining(api.defaultModel),
+          valid: false,
           models: [{ id: "discovered" }]
         });
-        expect((await settings.getPublicSettings()).connections[0]?.models).toEqual([
-          api.defaultModel,
-          "discovered"
-        ]);
+        expect((await settings.getPublicSettings()).connections[0]).toMatchObject({
+          defaultModel: api.defaultModel,
+          models: [api.defaultModel, "discovered"]
+        });
       } finally {
         release.resolve();
         await otherSave;

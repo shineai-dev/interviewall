@@ -96,6 +96,12 @@ class OptimizationModel implements ModelGateway {
       input.messages[1]?.content ?? "{}"
     ) as Record<string, any>;
 
+    if (input.purpose === "intro") {
+      return JSON.stringify({
+        text: "请用一分钟介绍最相关的项目、职责和结果。",
+        version: 1
+      });
+    }
     if (input.purpose === "plan") {
       return JSON.stringify({ topics, version: 1 });
     }
@@ -375,7 +381,19 @@ async function startRound(
     }
   );
   expect(response.status).toBe(201);
-  return response.data;
+  const deadline = Date.now() + 4_000;
+  let detail = response.data;
+  while (Date.now() < deadline) {
+    if (
+      detail.status === "awaiting_intro" &&
+      detail.currentPrompt?.kind === "intro"
+    ) {
+      return detail;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    detail = await readRound(server, detail.id);
+  }
+  throw new Error(`generated intro timed out: ${JSON.stringify(detail)}`);
 }
 
 async function answerCurrent(
@@ -398,7 +416,16 @@ async function answerCurrent(
     }
   );
   expect(response.status).toBe(200);
-  return response.data;
+  const deadline = Date.now() + 4_000;
+  let detail = response.data;
+  while (Date.now() < deadline) {
+    if (detail.currentPrompt !== null || detail.status === "ended") {
+      return detail;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    detail = await readRound(server, detail.id);
+  }
+  throw new Error(`next prompt timed out: ${JSON.stringify(detail)}`);
 }
 
 async function readRound(

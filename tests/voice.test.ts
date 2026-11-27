@@ -18,7 +18,8 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryCredentialVault } from "../apps/service/src/providers.js";
 
 import type {
   AnswerRequest,
@@ -85,6 +86,12 @@ function nextRequestId(prefix: string): string {
 
 class SyntheticInterviewModel implements ModelGateway {
   async complete(input: ModelCompletionRequest): Promise<string> {
+    if (input.purpose === "intro") {
+      return JSON.stringify({
+        text: "请用一分钟介绍最相关的项目、职责和结果。",
+        version: 1
+      });
+    }
     if (input.purpose === "plan") {
       return JSON.stringify({
         version: 1,
@@ -392,7 +399,23 @@ async function startRound(
     path: `/api/interviews/${interviewId}/rounds`
   });
   expect(response.status).toBe(201);
-  return response.data;
+  let detail = response.data;
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    if (
+      detail.status === "awaiting_intro" &&
+      detail.currentPrompt?.kind === "intro"
+    ) {
+      return detail;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const current = await callJson<RoundDetail>(port, {
+      path: `/api/rounds/${detail.id}`
+    });
+    expect(current.status).toBe(200);
+    detail = current.data;
+  }
+  throw new Error(`generated intro timed out: ${JSON.stringify(detail)}`);
 }
 
 async function showCurrentPrompt(
@@ -573,6 +596,70 @@ afterEach(async () => {
 });
 
 describe("voice drafts and local transcription", () => {
+  it("uses the configured cloud sequence for one uploaded answer and records the successful connection", async () => {
+    const server = await startServer({
+      dataDir: await createWorkspace(),
+      port: 0,
+      modelGateway: new SyntheticInterviewModel(),
+      credentialVault: new MemoryCredentialVault()
+    });
+    servers.add(server);
+    const port = server.address.port;
+    for (const name of ["主连接", "备用连接"]) {
+      expect(
+        (
+          await callJson(port, {
+            path: "/api/speech/connections",
+            method: "POST",
+            body: {
+              category: "asr",
+              kind: "groq",
+              name,
+              enabled: true,
+              credentials: { apiKey: "synthetic" }
+            }
+          })
+        ).status
+      ).toBe(200);
+    }
+    const settings = await callJson<{
+      asr: { connections: Array<{ id: string }> };
+    }>(port, { path: "/api/speech/settings" });
+    const ids = settings.data.asr.connections.map((item) => item.id);
+    expect(
+      (
+        await callJson(port, {
+          method: "PUT",
+          path: "/api/speech/order",
+          body: { category: "asr", ids, fallback: true }
+        })
+      ).status
+    ).toBe(200);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const draft = await uploadDraft(port, round);
+    const upstream = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ text: "本次回答。" }));
+    try {
+      expect((await transcribeDraft(port, draft.id)).status).toBe(200);
+      expect(await readDraft(port, draft.id)).toMatchObject({
+        id: draft.id,
+        recordingDurationMs: draft.recordingDurationMs,
+        status: "ready",
+        transcript: "本次回答。",
+        transcriptionProvider: "备用连接"
+      });
+      expect(upstream).toHaveBeenCalledTimes(2);
+    } finally {
+      upstream.mockRestore();
+    }
+  });
   it("persists an uploaded draft and replays the same upload request", async () => {
     const dataDir = await createWorkspace();
     const first = await startWorkspace(dataDir);

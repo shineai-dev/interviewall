@@ -33,11 +33,14 @@ import {
   MAX_AUDIO_BYTES
 } from "./transcription.js";
 import {
+  DpapiCredentialVault,
   openProviderSettings,
   ProviderGateway,
   type CredentialVault
 } from "./providers.js";
 import type { Clock } from "./timing.js";
+import { SpeechConnections } from "./speech-connections.js";
+import { ServerSpeechVault } from "./speech-vault.js";
 import { resolveWorkspaceIdentity } from "./workspace.js";
 
 export const DEFAULT_PORT = 4185;
@@ -232,7 +235,14 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       timeoutMs: options.providerTimeoutMs
     });
     stopStores.unshift(() => providerGateway.close());
+    const credentialDirectory = resolve(workspace.physicalPath, "credentials");
+    const speechVault = options.credentialVault ?? (process.platform === "win32"
+      ? new DpapiCredentialVault(credentialDirectory)
+      : new ServerSpeechVault(credentialDirectory, process.env.INTERVIEWALL_SPEECH_VAULT_KEY));
+    const speech = new SpeechConnections(database, speechVault);
+    stopStores.unshift(async () => speech.close());
     const voiceDrafts = createVoiceDraftStore(database, {
+      speech,
       dataDir: workspace.physicalPath,
       newId: options.newId,
       now: options.now,
@@ -278,6 +288,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       optimization,
       voiceDrafts,
       voiceSettings,
+      speech,
       providerGateway,
       providerSettings
     });

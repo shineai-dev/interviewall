@@ -14,6 +14,48 @@ import {
 export const FIXED_INTRO =
   "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";
 
+export const INTERVIEWER_PERSONA =
+  "你是一场中文模拟面试中的面试官。保持专业、直接、友善；" +
+  "每次只聚焦当前一个考察点，不展开教学，也不替候选人作答。" +
+  "提问通常一到两句，最多三句，每句保持简短。" +
+  "每次只问一个完整问题，不拆分或捆绑子问题。";
+
+export interface InterviewIntroContext {
+  role: string;
+  company: string | null;
+  jd: string | null;
+  compensation: string | null;
+  resumeVersion: number;
+  resume: string;
+}
+
+export function buildInterviewIntroMessages(
+  context: InterviewIntroContext
+): ModelMessage[] {
+  return [
+    {
+      content:
+        `${INTERVIEWER_PERSONA}\n\n` +
+        "Write one concise Chinese invitation for the candidate's self-introduction. " +
+        "Keep it to one sentence, focus on the experience most relevant to this role, " +
+        'and return only JSON with this shape: {"version":1,"text":string}.',
+      role: "system"
+    },
+    {
+      content: JSON.stringify({
+        company: context.company,
+        compensation: context.compensation,
+        jd: context.jd,
+        resume: context.resume,
+        resumeVersion: context.resumeVersion,
+        role: context.role,
+        task: "interview_intro"
+      }),
+      role: "user"
+    }
+  ];
+}
+
 export interface InterviewPlanHistoryEntry {
   prompt_text: string;
 }
@@ -51,7 +93,7 @@ export function buildInterviewPlanMessages(
         '{"version":1,"topics":[{"id":string,"title":string,"objective":string}]}. ' +
         "Use about six substantive, non-overlapping topics when the role and resume support them; never exceed six. " +
         "Do not generate full questions. " +
-        "when prior report summaries mark skipped or weak topics, " +
+        "When prior report summaries mark skipped or weak topics, " +
         "revisit some in a new scenario and vary old question wording.",
       role: "system"
     },
@@ -151,6 +193,7 @@ export function buildInterviewQuestionMessages(
   return [
     {
       content:
+        `${INTERVIEWER_PERSONA}\n\n` +
         "Ask at most one Chinese interview prompt. Return only JSON. " +
         'To ask use {"version":1,"action":"ask","topicId":string,' +
         '"kind":"question"|"follow_up","followUpNumber":0..3,"text":string}. ' +

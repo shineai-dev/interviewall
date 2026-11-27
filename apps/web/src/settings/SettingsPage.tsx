@@ -3,6 +3,7 @@ import { type FormEvent, useEffect, useState } from "react";
 import type {
   ProviderConnection,
   ProviderKind,
+  ProviderModel,
   ProviderSettings,
   SaveVoiceSettingsRequest,
   VoiceSettings
@@ -10,12 +11,15 @@ import type {
 import {
   checkConnection,
   deleteConnection,
+  discoverConnectionModels,
+  probeProviderConnection,
   readSettings,
   readVoiceSettings,
   saveConnection,
   saveVoiceSettings,
   setDefaultRoute
 } from "./api.js";
+import { SpeechSettings } from "./SpeechSettings.js";
 
 const KIND_LABELS: Record<ProviderKind, string> = {
   api: "OpenAI 兼容接口",
@@ -23,9 +27,31 @@ const KIND_LABELS: Record<ProviderKind, string> = {
   dsh: "DeepSeek Harness ACP",
   codebuddy: "CodeBuddy ACP"
 };
+const AUTO_MODEL = "auto";
+const ACP_KINDS = new Set<ProviderKind>(["dsh", "codebuddy"]);
+
+function isNativeModel(kind: ProviderKind): boolean {
+  return ACP_KINDS.has(kind) || kind === "codex";
+}
+
+function modelLabel(kind: ProviderKind, model: string): string {
+  if (model !== AUTO_MODEL) {
+    return model;
+  }
+  return kind === "codex" ? "跟随本机当前默认" : "跟随 ACP 当前默认";
+}
+
+function isProbeEndpoint(value: string): boolean {
+  try {
+    const endpoint = new URL(value);
+    return endpoint.protocol === "http:" || endpoint.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 interface SettingsPageProps {
-  onOpenInterviews: () => void;
+  onOpenInterviews?: () => void;
 }
 
 interface Draft {
@@ -48,7 +74,7 @@ function newDraft(): Draft {
   };
 }
 
-export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
+export function SettingsPage(_props: SettingsPageProps = {}) {
   const [state, setState] = useState<
     | { status: "loading" }
     | { status: "error"; message: string }
@@ -67,6 +93,12 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
   const [voiceSaving, setVoiceSaving] = useState(false);
   const [voiceMessage, setVoiceMessage] = useState("");
   const [voiceError, setVoiceError] = useState("");
+  const [probeState, setProbeState] = useState<
+    | { status: "idle"; message: ""; models: ProviderModel[] }
+    | { status: "loading"; message: ""; models: ProviderModel[] }
+    | { status: "ready"; message: string; models: ProviderModel[] }
+    | { status: "error"; message: string; models: ProviderModel[] }
+  >({ message: "", models: [], status: "idle" });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -108,7 +140,13 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
   }, []);
 
   function update<K extends keyof Draft>(key: K, value: Draft[K]): void {
-    setDraft((current) => ({ ...current, [key]: value }));
+    setDraft((current) => ({
+      ...current,
+      [key]: value,
+      ...(key === "endpoint" || key === "apiKey"
+        ? { defaultModel: "" }
+        : {})
+    }));
   }
 
   async function refresh(): Promise<ProviderSettings> {
@@ -123,18 +161,45 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
     setMessage("");
     setErrorMessage("");
     try {
-      const settings = await saveConnection(draft.id, {
+      const model = draft.defaultModel.trim();
+      await saveConnection(draft.id, {
         apiKey:
           draft.kind === "api" ? draft.apiKey || undefined : undefined,
-        defaultModel: draft.defaultModel,
+        defaultModel: model === AUTO_MODEL ? "" : model,
         endpoint: draft.kind === "api" ? draft.endpoint : undefined,
         kind: draft.kind,
-        models: draft.defaultModel ? [draft.defaultModel] : [],
+        models: [
+          ...new Set([
+            ...probeState.models.map((item) => item.id),
+            ...(model && model !== AUTO_MODEL ? [model] : [])
+          ])
+        ],
         name: draft.name
       });
-      setState({ settings, status: "ready" });
-      setDraft((current) => ({ ...current, apiKey: "" }));
-      setMessage("连接已保存。");
+      const result = await discoverConnectionModels(draft.id);
+      const settings = await refresh();
+      const savedConnection = settings.connections.find(
+        (connection) => connection.id === draft.id
+      );
+      setDraft((current) => ({
+        ...current,
+        apiKey: "",
+        defaultModel: savedConnection?.defaultModel ?? model
+      }));
+      if (result.valid) {
+        setMessage(
+          result.models.length > 0
+            ? `连接已保存。已自动发现 ${result.models.length} 个可用模型。`
+            : "连接已保存。"
+        );
+      } else {
+        setMessage(
+          `连接已保存。${result.message}` +
+            (result.models.length > 0
+              ? `已读取 ${result.models.length} 个模型。`
+              : "")
+        );
+      }
     } catch (error) {
       setErrorMessage(
         error instanceof Error ? error.message : "无法保存连接设置。"
@@ -151,13 +216,34 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
     try {
       const result = await checkConnection(
         connection.id,
-        connection.defaultModel
+        connection.defaultModel === AUTO_MODEL ? "" : connection.defaultModel
       );
-      await refresh();
+      const settings = await refresh();
+      const refreshedConnection = settings.connections.find(
+        (candidate) => candidate.id === connection.id
+      );
+      if (draft.id === connection.id && refreshedConnection) {
+        setDraft((current) => ({
+          ...current,
+          defaultModel: refreshedConnection.defaultModel
+        }));
+      }
       if (result.valid) {
-        setMessage(`${connection.name}：${result.message}`);
+        setMessage(
+          `${connection.name}：${result.message}。` +
+            (result.models.length > 0
+              ? `已读取 ${result.models.length} 个当前可用模型。`
+              : "")
+        );
       } else {
-        setErrorMessage(`${connection.name}：${result.message}`);
+        setErrorMessage(
+          `${connection.name}：${result.message}` +
+            (result.models.length > 0
+              ? `已读取 ${result.models.length} 个模型，请检查检测失败原因。`
+              : refreshedConnection?.credentialStored === false
+                ? "请补充连接凭据后重试。"
+                : "")
+        );
       }
     } catch (error) {
       setErrorMessage(
@@ -249,6 +335,16 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
     setErrorMessage("");
   }
 
+  function selectKind(kind: ProviderKind): void {
+    setDraft((current) => ({
+      ...current,
+      defaultModel: isNativeModel(kind) ? AUTO_MODEL : "",
+      kind
+    }));
+    setMessage("");
+    setErrorMessage("");
+  }
+
   const connections =
     state.status === "ready" ? state.settings.connections : [];
   const defaultRoute =
@@ -256,6 +352,122 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
   const editingExisting = connections.some(
     (connection) => connection.id === draft.id
   );
+  const draftConnection = connections.find(
+    (connection) => connection.id === draft.id
+  );
+  const discoveredModels = new Map<string, string>();
+  for (const model of [
+    ...(draftConnection?.models ?? []),
+    draft.defaultModel
+  ]) {
+    if (model && model !== AUTO_MODEL) {
+      discoveredModels.set(model, model);
+    }
+  }
+  for (const model of probeState.models) {
+    if (model.id !== AUTO_MODEL) {
+      discoveredModels.set(model.id, model.label ?? model.id);
+    }
+  }
+  const modelOptions = isNativeModel(draft.kind)
+    ? [
+        {
+          id: AUTO_MODEL,
+          label: modelLabel(draft.kind, AUTO_MODEL)
+        },
+        ...[...discoveredModels].map(([id, label]) => ({ id, label }))
+      ]
+    : [...discoveredModels].map(([id, label]) => ({ id, label }));
+  const apiProbeReady =
+    !editingExisting &&
+    draft.kind === "api" &&
+    isProbeEndpoint(draft.endpoint) &&
+    Boolean(draft.apiKey.trim());
+  const agentProbeReady =
+    !editingExisting &&
+    draft.kind !== "api";
+  const shouldProbe = apiProbeReady || agentProbeReady;
+
+  useEffect(() => {
+    if (!shouldProbe) {
+      setProbeState((current) =>
+        current.status === "idle"
+          ? current
+          : { message: "", models: [], status: "idle" }
+      );
+      return;
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    setProbeState({ message: "", models: [], status: "loading" });
+    timer = setTimeout(
+      () => {
+        void probeProviderConnection(
+          {
+            ...(draft.kind === "api"
+              ? {
+                  apiKey: draft.apiKey.trim(),
+                  endpoint: draft.endpoint
+                }
+              : {}),
+            kind: draft.kind
+          },
+          controller.signal
+        )
+          .then((result) => {
+            if (controller.signal.aborted) {
+              return;
+            }
+            setProbeState({
+              message: result.message,
+              models: result.models,
+              status: result.valid ? "ready" : "error"
+            });
+            if (
+              result.valid &&
+              draft.kind === "api" &&
+              result.models[0]
+            ) {
+              setDraft((current) =>
+                current.kind === "api" && !current.defaultModel
+                  ? {
+                      ...current,
+                      defaultModel: result.models[0]!.id
+                    }
+                  : current
+              );
+            }
+          })
+          .catch((error: unknown) => {
+            if (controller.signal.aborted) {
+              return;
+            }
+            setProbeState({
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "无法读取草稿连接的模型列表。",
+              models: [],
+              status: "error"
+            });
+          });
+      },
+      draft.kind === "api" ? 450 : 0
+    );
+    return () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      controller.abort();
+    };
+  }, [
+    apiProbeReady,
+    agentProbeReady,
+    draft.apiKey,
+    draft.endpoint,
+    draft.kind,
+    shouldProbe
+  ]);
 
   return (
     <section className="settings-workspace" aria-labelledby="settings-title">
@@ -331,7 +543,7 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
                           ) : null}
                         </div>
                         <p className="connection-model">
-                          {connection.defaultModel}
+                          {modelLabel(connection.kind, connection.defaultModel)}
                         </p>
                         <div className="connection-actions">
                           <button
@@ -395,7 +607,7 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
                   value={draft.kind}
                   disabled={editingExisting}
                   onChange={(event) =>
-                    update("kind", event.target.value as ProviderKind)
+                    selectKind(event.target.value as ProviderKind)
                   }
                 >
                   {Object.entries(KIND_LABELS).map(([kind, label]) => (
@@ -464,29 +676,50 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
               ) : null}
               <label className="field">
                 <span>模型</span>
-                <input
-                  value={draft.defaultModel}
-                  onChange={(event) =>
-                    update("defaultModel", event.target.value)
-                  }
-                  placeholder="保存后可检测并发现模型"
-                  required
-                />
+                {isNativeModel(draft.kind) || modelOptions.length > 0 ? (
+                  <select
+                    value={
+                      draft.defaultModel ||
+                      (isNativeModel(draft.kind) ? AUTO_MODEL : "")
+                    }
+                    onChange={(event) =>
+                      update("defaultModel", event.target.value)
+                    }
+                  >
+                    {modelOptions.map((model) => (
+                      <option value={model.id} key={model.id}>
+                        {model.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    value={draft.defaultModel}
+                    onChange={(event) =>
+                      update("defaultModel", event.target.value)
+                    }
+                    placeholder="保存时自动发现可用模型"
+                  />
+                )}
               </label>
+              <p className="setup-note">
+                {draft.kind === "api"
+                  ? apiProbeReady
+                    ? probeState.status === "loading"
+                      ? "正在使用草稿中的接口地址和凭据读取模型列表，尚未保存凭据。"
+                      : probeState.status === "error"
+                        ? probeState.message
+                        : "已读取模型列表。保存连接后才会持久化凭据和模型。"
+                    : "填写接口地址和 API 密钥后会自动读取模型列表，保存连接时才会写入设置。"
+                  : "保存时会建立新的本机 Agent 会话。默认跟随该会话当前的原生模型，每次请求都会重新读取。"}
+              </p>
               <div className="form-actions">
                 <button
                   className="button button--primary"
                   type="submit"
                   disabled={saving}
                 >
-                  {saving ? "正在保存…" : "保存连接"}
-                </button>
-                <button
-                  className="button button--quiet"
-                  type="button"
-                  onClick={onOpenInterviews}
-                >
-                  查看面试
+                  {saving ? "正在自动发现…" : "保存连接"}
                 </button>
               </div>
             </form>
@@ -624,6 +857,7 @@ export function SettingsPage({ onOpenInterviews }: SettingsPageProps) {
           </section>
         </>
       ) : null}
+      <SpeechSettings />
     </section>
   );
 }

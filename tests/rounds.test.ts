@@ -28,6 +28,9 @@ interface HttpResponse {
 
 const FIXED_INTRO =
   "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";
+const GENERATED_INTRO =
+  "请用一分钟介绍你最相关的项目，重点说明你的职责和结果。";
+const PERSONA_MARKER = "每次只聚焦当前一个考察点";
 
 let requestSequence = 0;
 
@@ -39,6 +42,7 @@ function nextRequestId(prefix: string): string {
 class DeterministicModel implements ModelGateway {
   readonly calls: ModelCompletionRequest[] = [];
   readonly questionCounts = new Map<string, number>();
+  openingCalls = 0;
   planCalls = 0;
   questionCalls = 0;
 
@@ -78,6 +82,20 @@ class DeterministicModel implements ModelGateway {
     signal: AbortSignal
   ): Promise<string> {
     this.calls.push(input);
+    const context = JSON.parse(
+      input.messages[1]?.content ?? "{}"
+    ) as Record<string, any>;
+
+    if (
+      input.purpose === "intro" &&
+      context.task === "interview_intro"
+    ) {
+      this.openingCalls += 1;
+      return JSON.stringify({
+        text: GENERATED_INTRO,
+        version: 1
+      });
+    }
 
     if (input.purpose === "plan") {
       this.planCalls += 1;
@@ -224,7 +242,13 @@ class AdvancingModel extends DeterministicModel {
     signal: AbortSignal
   ): Promise<string> {
     const previous = this.clock.value;
-    if (input.purpose === "plan") {
+    const context = JSON.parse(
+      input.messages[1]?.content ?? "{}"
+    ) as { task?: string };
+    if (
+      input.purpose === "plan" &&
+      context.task === "interview_plan"
+    ) {
       this.clock.value += this.advanceBy;
     }
     try {
@@ -396,7 +420,13 @@ async function startRound(
     body: input
   });
   expect(response.status).toBe(201);
-  return response.data;
+  return waitFor(
+    () => readRound(port, response.data.id),
+    (detail) =>
+      detail.status === "awaiting_intro" &&
+      detail.currentPrompt?.kind === "intro",
+    "model-generated intro"
+  );
 }
 
 async function readRound(port: number, roundId: string): Promise<RoundDetail> {
@@ -501,7 +531,7 @@ describe("interviews and recoverable rounds", () => {
     });
   });
 
-  it("shows one fixed intro, then persists a plan and one prompt at a time", async () => {
+  it("generates one focused intro, then persists a plan and one prompt at a time", async () => {
     const model = new DeterministicModel();
     const restarted = await startWorkspace(await createWorkspace(), {
       modelGateway: model
@@ -515,13 +545,21 @@ describe("interviews and recoverable rounds", () => {
     expect(round.plan).toBeNull();
     expect(round.currentPrompt).toMatchObject({
       kind: "intro",
-      source: "fixed",
-      text: FIXED_INTRO,
+      source: "model",
+      text: GENERATED_INTRO,
       status: "awaiting"
     });
     expect(round.prompts).toHaveLength(1);
     expect(round.answers).toHaveLength(0);
-    expect(model.calls).toHaveLength(0);
+    expect(model.calls.map((entry) => entry.purpose)).toEqual(["intro"]);
+    expect(model.openingCalls).toBe(1);
+    const openingContext = JSON.parse(
+      model.calls[0]!.messages[1]!.content
+    ) as Record<string, unknown>;
+    expect(openingContext).toMatchObject({
+      role: "高级 SRE",
+      task: "interview_intro"
+    });
 
     const roundsResponse = await callJson<RoundListResponse>(port, {
       path: `/api/interviews/${interview.id}/rounds`
@@ -540,9 +578,18 @@ describe("interviews and recoverable rounds", () => {
     const afterIntro = JSON.parse(answerResponse.body) as RoundDetail;
 
     expect(model.calls.map((entry) => entry.purpose)).toEqual([
+      "intro",
       "plan",
       "question"
     ]);
+    const [openingCall, planCall, questionCall] = model.calls;
+    expect(openingCall!.messages[0]?.content).toContain(
+      "提问通常一到两句，最多三句"
+    );
+    expect(questionCall!.messages[0]?.content).toContain(
+      "提问通常一到两句，最多三句"
+    );
+    expect(planCall!.messages[0]?.content).not.toContain(PERSONA_MARKER);
     expect(afterIntro.status).toBe("awaiting_answer");
     expect(afterIntro.plan?.topics).toHaveLength(2);
     expect(afterIntro.currentPrompt).toMatchObject({
@@ -779,6 +826,7 @@ describe("interviews and recoverable rounds", () => {
     expect(afterIntro.answers).toHaveLength(1);
     expect(afterIntro.plan?.topics).toHaveLength(2);
     expect(model.calls.map((entry) => entry.purpose)).toEqual([
+      "intro",
       "plan",
       "question"
     ]);
@@ -792,6 +840,7 @@ describe("interviews and recoverable rounds", () => {
     expect(advanced.data.answers).toHaveLength(1);
     expect(advanced.data.plan?.topics).toHaveLength(2);
     expect(model.calls.map((entry) => entry.purpose)).toEqual([
+      "intro",
       "plan",
       "question",
       "question"

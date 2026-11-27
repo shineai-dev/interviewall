@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-const baseURL = "http://127.0.0.1:4199";
+const baseURL = `http://127.0.0.1:${process.env.INTERVIEWALL_E2E_PORT ?? 4199}`;
 const LONG_ANSWER_PREFIX = Array.from(
   { length: 80 },
   (_, index) =>
@@ -298,7 +298,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(page.getByText("本轮使用简历 v2，父轮为 v1。")).toBeVisible();
   await expect(
     page.getByText(
-      "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。"
+      "请用一分钟介绍最相关的项目、职责和结果。"
     )
   ).toHaveCount(0);
   await expect(page.getByTestId("interview-question")).toContainText("故障处置");

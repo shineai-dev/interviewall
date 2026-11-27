@@ -17,6 +17,7 @@ import {
   type InterviewListResponse,
   type CheckProviderConnectionRequest,
   type OptimizationDraftListResponse,
+  type ProbeProviderConnectionRequest,
   type ResumeListResponse,
   type ReportState,
   type RoundComparison,
@@ -35,6 +36,7 @@ import {
   type VoiceDraftListResponse
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
+import { SpeechError, type SpeechConnections } from "./speech-connections.js";
 import {
   InterviewServiceError,
   type InterviewStore
@@ -98,6 +100,7 @@ export class ApiRequestError extends Error {
 }
 
 export interface ApiHandlerContext {
+  speech: SpeechConnections;
   workspaceId: string;
   database: LocalDatabase;
   resumes: ResumeStore;
@@ -317,7 +320,7 @@ function readJsonObject(body: Buffer): Record<string, unknown> {
 
 function assertMethod(
   request: IncomingMessage,
-  expected: "GET" | "POST"
+  expected: "GET" | "POST" | "DELETE" | "PUT"
 ): void {
   if ((request.method ?? "GET").toUpperCase() !== expected) {
     throw new ApiRequestError(
@@ -501,12 +504,87 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
       return true;
     }
 
+    if (requestUrl.pathname.startsWith("/api/speech/")) {
+      const path = requestUrl.pathname.slice("/api/speech/".length);
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      response.once("close", abort);
+      try {
+        let payload: unknown;
+        if (path === "settings") {
+          assertMethod(request, "GET");
+          payload = context.speech.settings();
+        } else if (path === "connections") {
+          assertMethod(request, "POST");
+          payload = await context.speech.save(readJsonObject(body));
+        } else if (/^connections\/[^/]+$/.test(path)) {
+          assertMethod(request, "DELETE");
+          payload = await context.speech.remove(
+            decodePathSegment(path.split("/")[1]!)
+          );
+        } else if (path === "order") {
+          assertMethod(request, "PUT");
+          payload = context.speech.order(readJsonObject(body));
+        } else if (path === "synthesize" || path === "test") {
+          assertMethod(request, "POST");
+          const input = readJsonObject(body);
+          const result =
+            path === "test"
+              ? await context.speech.test(input.id, controller.signal)
+              : (await context.speech.synthesize(input.text, controller.signal))
+                  .value;
+          if ("audio" in result) {
+            response.writeHead(200, {
+              "Content-Type": result.mime,
+              "Cache-Control": "no-store"
+            });
+            response.end(result.audio);
+            return true;
+          }
+          payload = result;
+        } else {
+          throw new ApiRequestError(404, "NOT_FOUND", "语音接口不存在。");
+        }
+        sendJson(response, 200, payload);
+        return true;
+      } catch (error) {
+        if (error instanceof SpeechError)
+          throw new ApiRequestError(
+            error.status,
+            "SPEECH_ERROR",
+            error.message
+          );
+        throw error;
+      } finally {
+        response.off("close", abort);
+      }
+    }
+
     if (requestUrl.pathname === "/api/settings") {
       assertMethod(request, "GET");
       const settings = await withServiceErrorsAsync(() =>
         context.providerSettings.getPublicSettings()
       );
       sendJson(response, 200, settings);
+      return true;
+    }
+
+    if (requestUrl.pathname === "/api/settings/provider-probe") {
+      assertMethod(request, "POST");
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      response.once("close", abort);
+      try {
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as ProbeProviderConnectionRequest;
+        const result = await withServiceErrorsAsync(() =>
+          context.providerGateway.probeConnection(requestBody, controller.signal)
+        );
+        sendJson(response, 200, result);
+      } finally {
+        response.off("close", abort);
+      }
       return true;
     }
 
