@@ -625,6 +625,25 @@ describe("voice drafts and local transcription", () => {
     const settings = await callJson<{
       asr: { connections: Array<{ id: string }> };
     }>(port, { path: "/api/speech/settings" });
+    const local = settings.data.asr.connections.find(
+      (item) => item.id === "local-default"
+    );
+    expect(local).toBeDefined();
+    expect(
+      (
+        await callJson(port, {
+          body: {
+            category: "asr",
+            enabled: false,
+            id: local!.id,
+            kind: "local",
+            name: "本机转写"
+          },
+          method: "POST",
+          path: "/api/speech/connections"
+        })
+      ).status
+    ).toBe(200);
     const ids = settings.data.asr.connections.map((item) => item.id);
     expect(
       (
@@ -647,7 +666,11 @@ describe("voice drafts and local transcription", () => {
       .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
       .mockResolvedValueOnce(Response.json({ text: "本次回答。" }));
     try {
-      expect((await transcribeDraft(port, draft.id)).status).toBe(200);
+      const transcribed = await transcribeDraft(port, draft.id);
+      expect(
+        transcribed.status,
+        transcribed.body.toString("utf8")
+      ).toBe(200);
       expect(await readDraft(port, draft.id)).toMatchObject({
         id: draft.id,
         recordingDurationMs: draft.recordingDurationMs,
@@ -659,6 +682,117 @@ describe("voice drafts and local transcription", () => {
     } finally {
       upstream.mockRestore();
     }
+  });
+  it("uses the configured local ASR connection and records its provider name", async () => {
+    const fixture = await startWhisperFixture(async () => ({
+      status: 200,
+      text: "这是本机连接返回的合成回答。"
+    }));
+    const server = await startServer({
+      dataDir: await createWorkspace(),
+      port: 0,
+      modelGateway: new SyntheticInterviewModel(),
+      credentialVault: new MemoryCredentialVault()
+    });
+    servers.add(server);
+    const port = server.address.port;
+    const speech = await callJson<{
+      asr: {
+        connections: Array<{
+          id: string;
+          kind: string;
+          name: string;
+        }>;
+      };
+    }>(port, { path: "/api/speech/settings" });
+    const local = speech.data.asr.connections.find(
+      (connection) => connection.kind === "local"
+    );
+    expect(local).toBeDefined();
+    const configured = await callJson(port, {
+      body: {
+        category: "asr",
+        enabled: true,
+        id: local!.id,
+        kind: "local",
+        local: {
+          backend: "whisper_http",
+          endpoint: fixture.endpoint,
+          language: "zh",
+          timeoutMs: 5_000
+        },
+        name: "本机 whisper"
+      },
+      method: "POST",
+      path: "/api/speech/connections"
+    });
+    expect(configured.status).toBe(200);
+    const additional = await callJson<{
+      asr: { connections: Array<{ id: string; kind: string; name: string; local?: unknown }> };
+    }>(port, {
+      body: {
+        category: "asr",
+        enabled: true,
+        kind: "local",
+        local: {
+          backend: "system_speech",
+          endpoint: null,
+          language: "zh-CN",
+          timeoutMs: 8_000
+        },
+        name: "Windows 本机"
+      },
+      method: "POST",
+      path: "/api/speech/connections"
+    });
+    expect(additional.status).toBe(200);
+    const localConnections = additional.data.asr.connections.filter(
+      (connection) => connection.kind === "local"
+    );
+    expect(localConnections).toHaveLength(2);
+    expect(
+      localConnections.find((connection) => connection.id === local!.id)
+    ).toMatchObject({
+      local: {
+        backend: "whisper_http",
+        endpoint: fixture.endpoint,
+        language: "zh",
+        timeoutMs: 5_000
+      }
+    });
+    expect(
+      localConnections.find((connection) => connection.name === "Windows 本机")
+    ).toMatchObject({
+      local: {
+        backend: "system_speech",
+        endpoint: null,
+        language: "zh-CN",
+        timeoutMs: 8_000
+      }
+    });
+
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const draft = await uploadDraft(port, round);
+    const transcribed = await transcribeDraft(port, draft.id);
+    expect(
+      transcribed.status,
+      transcribed.body.toString("utf8")
+    ).toBe(200);
+    expect(
+      JSON.parse(transcribed.body.toString("utf8")) as VoiceDraft
+    ).toMatchObject({
+      status: "ready",
+      transcript: "这是本机连接返回的合成回答。",
+      transcriptionProvider: "本机 whisper"
+    });
+    expect(fixture.requests).toHaveLength(1);
+    expect(fixture.requests[0]!.body).toContain('name="language"');
+    expect(fixture.requests[0]!.body).toContain("zh");
   });
   it("persists an uploaded draft and replays the same upload request", async () => {
     const dataDir = await createWorkspace();

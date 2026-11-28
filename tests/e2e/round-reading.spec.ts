@@ -66,17 +66,6 @@ test("reads, replays, remembers, and stops question audio before recording", asy
   );
   expect(connection.status()).toBe(200);
 
-  const speech = await request.post(`${baseURL}/api/speech/connections`, {
-    data: {
-      category: "tts",
-      enabled: true,
-      kind: "edge",
-      name: "Edge 自动朗读",
-      voice: "zh-CN-XiaoxiaoNeural"
-    }
-  });
-  expect(speech.status()).toBe(200);
-
   const roundId = await createRound(request, baseURL);
   const audio = readFileSync(process.env.INTERVIEWALL_E2E_AUDIO_FILE!);
   const synthesisRequests: Array<{

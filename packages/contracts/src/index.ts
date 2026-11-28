@@ -315,6 +315,60 @@ export interface SaveVoiceSettingsRequest {
   timeoutMs: number;
 }
 
+export type SpeechCategory = "asr" | "tts";
+export type SpeechConnectionKind =
+  | "local"
+  | "tencent"
+  | "groq"
+  | "google"
+  | "edge";
+
+export interface SpeechCredentials {
+  apiKey?: string;
+  appId?: string;
+  secretId?: string;
+  secretKey?: string;
+}
+
+export interface SpeechConnection {
+  id: string;
+  kind: SpeechConnectionKind;
+  name: string;
+  enabled: boolean;
+  voice?: string;
+  hasCredentials: boolean;
+  credentialSourceId?: string;
+  local?: VoiceSettings;
+}
+
+export interface SpeechCategorySettings {
+  fallback: boolean;
+  connections: SpeechConnection[];
+}
+
+export interface SpeechSettings {
+  asr: SpeechCategorySettings;
+  tts: SpeechCategorySettings;
+}
+
+export interface SaveSpeechConnectionRequest {
+  category: SpeechCategory;
+  id?: string;
+  kind: SpeechConnectionKind;
+  name: string;
+  enabled: boolean;
+  voice?: string;
+  credentials?: SpeechCredentials;
+  credentialSourceId?: string;
+  local?: SaveVoiceSettingsRequest;
+}
+
+export interface OrderSpeechConnectionsRequest {
+  category: SpeechCategory;
+  ids: string[];
+  fallback: boolean;
+}
+
 export type VoiceDraftStatus =
   | "uploaded"
   | "transcribing"

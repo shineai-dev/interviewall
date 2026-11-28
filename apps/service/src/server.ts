@@ -239,7 +239,18 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     const speechVault = options.credentialVault ?? (process.platform === "win32"
       ? new DpapiCredentialVault(credentialDirectory)
       : new ServerSpeechVault(credentialDirectory, process.env.INTERVIEWALL_SPEECH_VAULT_KEY));
-    const speech = new SpeechConnections(database, speechVault);
+    const speech = new SpeechConnections(database, speechVault, {
+      local: {
+        describe: (config) => voiceSettings.describe(config),
+        normalize: (input) => voiceSettings.normalize(input),
+        saveLegacy: (config) =>
+          voiceSettings.save({
+            ...config
+          }),
+        transcribe: (config, audio, mime, signal) =>
+          voiceSettings.transcribeConfigured(config, audio, mime, signal)
+      }
+    });
     stopStores.unshift(async () => speech.close());
     const voiceDrafts = createVoiceDraftStore(database, {
       speech,

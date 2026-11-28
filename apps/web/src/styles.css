@@ -863,31 +863,6 @@ select {
   border-radius: 0.95rem;
 }
 
-.voice-settings-panel {
-  display: grid;
-  gap: 1rem;
-  margin-top: 1rem;
-  padding: 1.2rem;
-  border: 1px solid var(--line);
-  border-radius: 0.95rem;
-  background: #fff;
-}
-
-.voice-settings-form {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(12rem, 1fr));
-  gap: 1rem;
-}
-
-.voice-settings-form .form-actions {
-  grid-column: 1 / -1;
-  align-items: center;
-}
-
-.voice-settings-form .setup-note {
-  margin: 0;
-}
-
 .connection-list {
   padding: 1rem;
   border-right: 1px solid var(--line);

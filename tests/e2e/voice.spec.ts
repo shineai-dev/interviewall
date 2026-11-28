@@ -48,15 +48,61 @@ async function configureVoice(
   baseURL: string,
   endpoint: string
 ): Promise<void> {
-  const response = await request.put(`${baseURL}/api/settings/voice`, {
+  const currentResponse = await request.get(`${baseURL}/api/speech/settings`);
+  expect(currentResponse.status()).toBe(200);
+  const current = (await currentResponse.json()) as {
+    asr: {
+      connections: Array<{
+        id: string;
+        kind: string;
+        name: string;
+      }>;
+    };
+  };
+  const existing = current.asr.connections.find(
+    (connection) => connection.kind === "local"
+  );
+  const response = await request.post(`${baseURL}/api/speech/connections`, {
     data: {
-      backend: "whisper_http",
-      endpoint,
-      language: "zh",
-      timeoutMs: 5_000
+      category: "asr",
+      enabled: true,
+      ...(existing ? { id: existing.id } : {}),
+      kind: "local",
+      local: {
+        backend: "whisper_http",
+        endpoint,
+        language: "zh",
+        timeoutMs: 5_000
+      },
+      name: existing?.name ?? "E2E 本地转写"
     }
   });
   expect(response.status()).toBe(200);
+  const saved = (await response.json()) as {
+    asr: {
+      connections: Array<{
+        id: string;
+        kind: string;
+      }>;
+    };
+  };
+  const local = saved.asr.connections.find(
+    (connection) => connection.kind === "local"
+  );
+  expect(local).toBeDefined();
+  const ordered = await request.put(`${baseURL}/api/speech/order`, {
+    data: {
+      category: "asr",
+      fallback: false,
+      ids: [
+        local!.id,
+        ...saved.asr.connections
+          .filter((connection) => connection.id !== local!.id)
+          .map((connection) => connection.id)
+      ]
+    }
+  });
+  expect(ordered.status()).toBe(200);
 }
 
 async function waitForCurrentPrompt(

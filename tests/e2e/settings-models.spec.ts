@@ -37,10 +37,10 @@ test("discovers API models and uses them in the new interview form", async ({
     ).toBeVisible();
     await expect(
       page.getByRole("heading", { name: "语音转写", exact: true })
-    ).toBeVisible();
-    await expect(page.getByLabel("转写后端")).toBeVisible();
-    await expect(page.getByLabel("语言")).toBeVisible();
-    await expect(page.getByLabel("超时毫秒")).toBeVisible();
+    ).toHaveCount(0);
+    await expect(page.getByLabel("转写后端")).toHaveCount(0);
+    await expect(page.getByLabel("语言")).toHaveCount(0);
+    await expect(page.getByLabel("超时毫秒")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "查看面试", exact: true })
     ).toHaveCount(0);

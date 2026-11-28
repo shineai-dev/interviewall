@@ -101,10 +101,10 @@ API 密钥由本地服务保存，不会回传到浏览器或桌面渲染进程�
 设置页分别保存朗读与转写的连接。可以启停连接，用拖动或上下移动调整优先级。第一条已启用连接为首选。打开对应类别的自动降级后，首选服务发生连接错误时，同一条问题或同一份录音会按顺序发给下一家已启用服务。使用“测试”发送合成样本。
 
 - 问题朗读支持 Edge 在线语音和 Google Gemini TTS。Google 可引用已有 Google 转写连接的密钥。题目旁可朗读、停止或重播；自动朗读新问题可单独开启。
-- 录音文件转写支持腾讯云录音文件识别极速版（AppID、SecretId、SecretKey）、Groq Whisper（API Key）和 Google Gemini（API Key）。停录后校对文字再提交，识别等待时间单独记录。想使用 Google 月度 Cloud 额度，请将 API 项目关联到领取该额度的结算账号。
+- 录音文件转写支持本地转写、腾讯云录音文件识别极速版（AppID、SecretId、SecretKey）、Groq Whisper（API Key）和 Google Gemini（API Key）。停录后校对文字再提交，识别等待时间单独记录。想使用 Google 月度 Cloud 额度，请将 API 项目关联到领取该额度的结算账号。
 - Windows 使用当前用户的 DPAPI 保护服务密钥。其他服务端系统可通过密钥管理器注入 `INTERVIEWALL_SPEECH_VAULT_KEY`，其值为 32 个随机字节的 Base64 编码，重启应使用同一密钥。应用服务目前仍以本机工作区模式启动。
 
-没有启用云转写连接时，录音走原有本机转写设置。
+在「设置」的「录音转写」里添加本地连接。它和在线服务共用优先级与自动降级设置。希望录音始终留在本机时，只启用本地连接。本地连接使用 InterviewAll 服务所在机器上的识别工具。
 
 - `Windows System.Speech`：使用本机 Windows 语言包，需要可用的中文识别器和
   FFmpeg。

@@ -27,8 +27,8 @@ describe("SpeechSettings", () => {
     );
 
     expect(markup).toContain("自动朗读默认关闭");
-    expect(markup).toContain("当前没有启用的云端转写");
-    expect(markup).toContain("本地转写设置保持生效");
+    expect(markup).toContain("当前没有启用的录音转写");
+    expect(markup).toContain("录音后仍可转为文字输入");
     expect(markup).not.toContain("Edge TTS");
   });
 
@@ -164,6 +164,46 @@ describe("SpeechSettings", () => {
     expect(markup).toContain('draggable="true"');
     expect(markup).toContain("复用 ASR 凭据（Google 转写）");
     expect(markup).toContain('aria-label="朗读自动降级"');
+  });
+
+  it("renders the integrated local recording provider with existing local configuration", () => {
+    const settings: SpeechSettingsData = {
+      asr: {
+        connections: [
+          {
+            enabled: true,
+            hasCredentials: false,
+            id: "local-default",
+            kind: "local",
+            local: {
+              available: true,
+              backend: "whisper_http",
+              endpoint: "http://127.0.0.1:8080/inference",
+              language: "zh-CN",
+              message: "本机回环服务可用。",
+              timeoutMs: 45000
+            },
+            name: "本机转写"
+          }
+        ],
+        fallback: false
+      },
+      tts: {
+        connections: [],
+        fallback: false
+      }
+    };
+    const markup = renderToStaticMarkup(
+      createElement(SpeechSettings, { initialSettings: settings })
+    );
+
+    expect(markup).toContain("本机转写");
+    expect(markup).toContain("本地转写");
+    expect(markup).toContain("whisper.cpp HTTP");
+    expect(markup).toContain("zh-CN");
+    expect(markup).toContain('aria-label="启用 本机转写"');
+    expect(markup).toContain('aria-label="下移 本机转写"');
+    expect(markup).not.toContain("本地转写设置保持生效");
   });
 
   it("marks the first enabled connection as preferred", () => {

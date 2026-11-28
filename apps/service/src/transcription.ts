@@ -27,7 +27,11 @@ import type {
   VoiceSettings
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
-import { SpeechError, type SpeechConnections } from "./speech-connections.js";
+import {
+  SpeechError,
+  type LocalSpeechConfig,
+  type SpeechConnections
+} from "./speech-connections.js";
 import { readClock, type Clock } from "./timing.js";
 
 const execFileAsync = promisify(execFile);
@@ -617,7 +621,7 @@ export class VoiceSettingsStore {
     };
   }
 
-  save(input: SaveVoiceSettingsRequest): VoiceSettings {
+  normalize(input: SaveVoiceSettingsRequest): LocalSpeechConfig {
     if (
       input.backend !== "whisper_http" &&
       input.backend !== "system_speech"
@@ -636,6 +640,27 @@ export class VoiceSettingsStore {
             input.endpoint ?? "http://127.0.0.1:8080/inference"
           )
         : null;
+    return {
+      backend: input.backend,
+      endpoint,
+      language,
+      timeoutMs
+    };
+  }
+
+  describe(
+    config: LocalSpeechConfig
+  ): Pick<VoiceSettings, "available" | "message"> {
+    return settingsAvailability({
+      backend: config.backend,
+      endpoint: config.endpoint,
+      language: config.language,
+      timeout_ms: config.timeoutMs
+    });
+  }
+
+  save(input: SaveVoiceSettingsRequest): VoiceSettings {
+    const config = this.normalize(input);
     const now = readClock(this.now);
     this.database.transaction((database) => {
       database
@@ -645,15 +670,105 @@ export class VoiceSettingsStore {
           WHERE owner_id = ?
         `)
         .run(
-          input.backend,
-          endpoint,
-          language,
-          timeoutMs,
+          config.backend,
+          config.endpoint,
+          config.language,
+          config.timeoutMs,
           now,
           this.ownerId
         );
+      database
+        .prepare(`
+          UPDATE speech_connections
+          SET
+            local_backend = ?,
+            local_endpoint = ?,
+            local_language = ?,
+            local_timeout_ms = ?
+          WHERE id = 'local-default'
+            AND category = 'asr'
+            AND kind = 'local'
+        `)
+        .run(
+          config.backend,
+          config.endpoint,
+          config.language,
+          config.timeoutMs
+        );
     });
     return this.read();
+  }
+
+  async transcribe(
+    audio: Buffer,
+    mime: string,
+    signal: AbortSignal
+  ): Promise<string> {
+    const settings = this.read();
+    return this.transcribeConfigured(
+      {
+        backend: settings.backend,
+        endpoint: settings.endpoint,
+        language: settings.language,
+        timeoutMs: settings.timeoutMs
+      },
+      audio,
+      mime,
+      signal
+    );
+  }
+
+  async transcribeConfigured(
+    config: LocalSpeechConfig,
+    audio: Buffer,
+    mime: string,
+    signal: AbortSignal
+  ): Promise<string> {
+    const availability = this.describe(config);
+    if (!availability.available) {
+      throw new SpeechError(availability.message, 409);
+    }
+    const contentType = normalizeContentType(mime);
+    const directory = await mkdtemp(
+      join(tmpdir(), "interviewall-local-transcription-")
+    );
+    try {
+      const inputPath = join(
+        directory,
+        `input${AUDIO_EXTENSIONS[contentType] ?? ".audio"}`
+      );
+      await writeFile(inputPath, audio);
+      if (config.backend === "system_speech") {
+        return await transcribeSystemSpeechFile({
+          inputPath,
+          language: config.language,
+          signal,
+          timeoutMs: config.timeoutMs
+        });
+      }
+      if (!config.endpoint) {
+        throw new SpeechError("whisper.cpp HTTP 地址尚未配置。", 409);
+      }
+      const wavPath = join(directory, "recording.wav");
+      await convertAudioToStandardWav({
+        inputPath,
+        outputPath: wavPath,
+        signal,
+        timeoutMs: config.timeoutMs
+      });
+      return await transcribeWithWhisperHttp({
+        bytes: await readFile(wavPath),
+        contentType: "audio/wav",
+        endpoint: config.endpoint,
+        language: config.language,
+        signal,
+        timeoutMs: config.timeoutMs
+      });
+    } finally {
+      await rm(directory, { force: true, recursive: true }).catch(
+        () => undefined
+      );
+    }
   }
 
   private requireRow(): VoiceSettingsRow {
@@ -1875,12 +1990,10 @@ export class VoiceDraftStore {
       return initial.revision + 1;
     });
 
-    let conversionDirectory: string | undefined;
     try {
-      const settings = this.settings.read();
       let transcript: string;
       let provider: string | null = null;
-      if (this.speech?.hasCloudAsr()) {
+      if (this.speech) {
         const audio = await readFile(
           join(this.audioDirectory, initial.audio_file_name),
           { signal }
@@ -1892,34 +2005,15 @@ export class VoiceDraftStore {
         );
         transcript = result.value;
         provider = result.provider;
-      } else if (settings.backend === "system_speech") {
-        transcript = await transcribeSystemSpeechFile({
-          inputPath: join(this.audioDirectory, initial.audio_file_name),
-          language: settings.language,
-          signal,
-          timeoutMs: settings.timeoutMs
-        });
-      } else if (settings.endpoint) {
-        conversionDirectory = await mkdtemp(
-          join(tmpdir(), "interviewall-whisper-wav-")
-        );
-        const wavPath = join(conversionDirectory, "recording.wav");
-        await convertAudioToStandardWav({
-          inputPath: join(this.audioDirectory, initial.audio_file_name),
-          outputPath: wavPath,
-          signal,
-          timeoutMs: settings.timeoutMs
-        });
-        transcript = await transcribeWithWhisperHttp({
-          endpoint: settings.endpoint,
-          bytes: await readFile(wavPath),
-          contentType: "audio/wav",
-          language: settings.language,
-          signal,
-          timeoutMs: settings.timeoutMs
-        });
       } else {
-        throw new Error("Whisper endpoint is not configured");
+        transcript = await this.settings.transcribe(
+          await readFile(
+            join(this.audioDirectory, initial.audio_file_name),
+            { signal }
+          ),
+          initial.content_type,
+          signal
+        );
       }
       const completedAt = readClock(this.now);
       return this.database.transaction((database) => {
@@ -2029,13 +2123,6 @@ export class VoiceDraftStore {
         message,
         { currentDraft: mapDraft(this.requireDraft(this.database.connection, draftId)) }
       );
-    } finally {
-      if (conversionDirectory) {
-        await rm(conversionDirectory, {
-          force: true,
-          recursive: true
-        }).catch(() => undefined);
-      }
     }
   }
 

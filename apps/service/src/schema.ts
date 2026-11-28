@@ -1107,6 +1107,124 @@ const migrations: Migration[] = [
         ALTER TABLE voice_drafts ADD COLUMN transcription_provider TEXT;
       `);
     }
+  },
+  {
+    version: 15,
+    name: "local_asr_provider",
+    apply(database) {
+      const columns = database
+        .prepare("PRAGMA table_info(speech_connections)")
+        .all() as Array<{ name: string }>;
+      const names = new Set(columns.map((column) => column.name));
+      if (!names.has("local_backend")) {
+        database.exec(`
+          ALTER TABLE speech_connections
+            ADD COLUMN local_backend TEXT
+            CHECK (
+              local_backend IS NULL OR
+              local_backend IN ('whisper_http', 'system_speech')
+            );
+          ALTER TABLE speech_connections
+            ADD COLUMN local_endpoint TEXT;
+          ALTER TABLE speech_connections
+            ADD COLUMN local_language TEXT;
+          ALTER TABLE speech_connections
+            ADD COLUMN local_timeout_ms INTEGER
+            CHECK (
+              local_timeout_ms IS NULL OR
+              (local_timeout_ms >= 50 AND local_timeout_ms <= 120000)
+            );
+        `);
+      }
+      const legacy = database
+        .prepare(`
+          SELECT backend, endpoint, language, timeout_ms
+          FROM voice_settings
+          ORDER BY updated_at DESC
+          LIMIT 1
+        `)
+        .get() as
+        | {
+            backend: "whisper_http" | "system_speech";
+            endpoint: string | null;
+            language: string;
+            timeout_ms: number;
+          }
+        | undefined;
+      const fallback =
+        process.platform === "win32"
+          ? {
+              backend: "system_speech" as const,
+              endpoint: null,
+              language: "zh-CN",
+              timeout_ms: 45_000
+            }
+          : {
+              backend: "whisper_http" as const,
+              endpoint: "http://127.0.0.1:8080/inference",
+              language: "zh",
+              timeout_ms: 45_000
+            };
+      const config = legacy ?? fallback;
+      database
+        .prepare(`
+          INSERT INTO speech_connections(
+            id,
+            category,
+            kind,
+            name,
+            enabled,
+            position,
+            local_backend,
+            local_endpoint,
+            local_language,
+            local_timeout_ms
+          )
+          SELECT
+            'local-default',
+            'asr',
+            'local',
+            '本机转写',
+            1,
+            COALESCE(
+              (SELECT MAX(position) FROM speech_connections WHERE category = 'asr'),
+              -1
+            ) + 1,
+            ?,
+            ?,
+            ?,
+            ?
+          WHERE NOT EXISTS (
+            SELECT 1
+            FROM speech_connections
+            WHERE category = 'asr' AND kind = 'local'
+          )
+        `)
+        .run(
+          config.backend,
+          config.endpoint,
+          config.language,
+          config.timeout_ms
+        );
+      database
+        .prepare(`
+          UPDATE speech_connections
+          SET
+            local_backend = ?,
+            local_endpoint = ?,
+            local_language = ?,
+            local_timeout_ms = ?
+          WHERE category = 'asr'
+            AND kind = 'local'
+            AND local_backend IS NULL
+        `)
+        .run(
+          config.backend,
+          config.endpoint,
+          config.language,
+          config.timeout_ms
+        );
+    }
   }
 ];
 

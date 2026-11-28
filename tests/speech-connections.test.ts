@@ -10,6 +10,9 @@ import { SpeechConnections } from "../apps/service/src/speech-connections.js";
 import { CloudSpeechError } from "../apps/service/src/cloud-speech.js";
 import { migrateDatabase } from "../apps/service/src/schema.js";
 import { runInTransaction } from "../apps/service/src/db.js";
+import type {
+  SaveVoiceSettingsRequest
+} from "../packages/contracts/src/index.js";
 
 test("cloud speech persists independent order, hides keys and respects explicit fallback", async () => {
   const connection = new DatabaseSync(":memory:");
@@ -20,6 +23,17 @@ test("cloud speech persists independent order, hides keys and respects explicit 
     transaction: <T>(op: Parameters<typeof runInTransaction<T>>[1]) =>
       runInTransaction(connection, op)
   };
+  connection
+    .prepare(`
+      UPDATE speech_connections
+      SET
+        local_backend = 'whisper_http',
+        local_endpoint = 'http://127.0.0.1:8080/inference',
+        local_language = 'zh-CN',
+        local_timeout_ms = 45000
+      WHERE id = 'local-default'
+    `)
+    .run();
   const vault = new MemoryCredentialVault();
   const transcribe = vi
     .fn()
@@ -30,6 +44,20 @@ test("cloud speech persists independent order, hides keys and respects explicit 
     transcribe,
     synthesize: vi.fn()
   });
+  const initial = service.settings();
+  const local = initial.asr.connections.find((item) => item.kind === "local");
+  expect(local).toMatchObject({
+    enabled: true,
+    hasCredentials: false,
+    id: "local-default"
+  });
+  await service.save({
+    category: "asr",
+    enabled: false,
+    id: local!.id,
+    kind: "local",
+    name: local!.name
+  });
   const first = await service.save({
     category: "asr",
     kind: "google",
@@ -37,7 +65,9 @@ test("cloud speech persists independent order, hides keys and respects explicit 
     enabled: true,
     credentials: { apiKey: "test-secret" }
   });
-  const google = first.asr.connections[0]!.id;
+  const google = first.asr.connections.find(
+    (connection) => connection.kind === "google"
+  )!.id;
   const state = await service.save({
     category: "asr",
     kind: "groq",
@@ -82,6 +112,353 @@ test("cloud speech persists independent order, hides keys and respects explicit 
   ).toThrow();
   db.close();
 });
+
+test("local ASR is configurable, ordered, disabled, and dispatched through fallback", async () => {
+  const connection = new DatabaseSync(":memory:");
+  migrateDatabase(connection, 1);
+  const db = {
+    connection,
+    close: () => connection.close(),
+    transaction: <T>(op: Parameters<typeof runInTransaction<T>>[1]) =>
+      runInTransaction(connection, op)
+  };
+  connection
+    .prepare(`
+      UPDATE speech_connections
+      SET
+        local_backend = 'whisper_http',
+        local_endpoint = 'http://127.0.0.1:8080/inference',
+        local_language = 'zh-CN',
+        local_timeout_ms = 45000
+      WHERE id = 'local-default'
+    `)
+    .run();
+  const normalizeLocal = vi.fn((input: SaveVoiceSettingsRequest) => ({
+    backend: input.backend,
+    endpoint: input.endpoint ?? null,
+    language: input.language,
+    timeoutMs: input.timeoutMs
+  }));
+  const describeLocal = vi.fn(() => ({
+    available: true,
+    message: "本机转写配置可用。"
+  }));
+  const localTranscribe = vi.fn(
+    async (config: { backend: string }) =>
+      config.backend === "system_speech"
+        ? "Windows 本机结果"
+        : "whisper 本机结果"
+  );
+  const saveLegacyLocal = vi.fn();
+  const cloudTranscribe = vi.fn().mockRejectedValue(new Error("upstream failed"));
+  const service = new SpeechConnections(db, new MemoryCredentialVault(), {
+    transcribe: cloudTranscribe,
+    synthesize: vi.fn(),
+    local: {
+      describe: describeLocal,
+      normalize: normalizeLocal,
+      saveLegacy: saveLegacyLocal,
+      transcribe: localTranscribe
+    }
+  });
+  const initial = service.settings();
+  const local = initial.asr.connections.find((item) => item.kind === "local");
+  expect(local).toMatchObject({
+    enabled: true,
+    hasCredentials: false,
+    id: "local-default",
+    kind: "local",
+    local: {
+      available: true,
+      backend: "whisper_http",
+      endpoint: "http://127.0.0.1:8080/inference",
+      language: "zh-CN",
+      timeoutMs: 45_000
+    }
+  });
+
+  const configured = await service.save({
+    category: "asr",
+    enabled: true,
+    id: local!.id,
+    kind: "local",
+    local: {
+      backend: "whisper_http",
+      endpoint: "http://127.0.0.1:9090/inference",
+      language: "zh",
+      timeoutMs: 5_000
+    },
+    name: "本机 whisper"
+  });
+  expect(normalizeLocal).toHaveBeenCalledWith({
+    backend: "whisper_http",
+    endpoint: "http://127.0.0.1:9090/inference",
+    language: "zh",
+    timeoutMs: 5_000
+  });
+  expect(saveLegacyLocal).toHaveBeenCalledWith({
+    backend: "whisper_http",
+    endpoint: "http://127.0.0.1:9090/inference",
+    language: "zh",
+    timeoutMs: 5_000
+  });
+  expect(
+    configured.asr.connections.find((item) => item.id === local!.id)
+  ).toMatchObject({
+    local: {
+      backend: "whisper_http",
+      endpoint: "http://127.0.0.1:9090/inference",
+      language: "zh",
+      timeoutMs: 5_000
+    },
+    name: "本机 whisper"
+  });
+
+  const withWindows = await service.save({
+    category: "asr",
+    enabled: true,
+    kind: "local",
+    local: {
+      backend: "system_speech",
+      endpoint: null,
+      language: "zh-CN",
+      timeoutMs: 8_000
+    },
+    name: "Windows 本机"
+  });
+  const windows = withWindows.asr.connections.find(
+    (item) => item.name === "Windows 本机"
+  )!;
+  expect(windows).toMatchObject({
+    kind: "local",
+    local: {
+      available: true,
+      backend: "system_speech",
+      endpoint: null,
+      language: "zh-CN",
+      timeoutMs: 8_000
+    }
+  });
+  expect(
+    withWindows.asr.connections.find((item) => item.id === local!.id)
+  ).toMatchObject({
+    local: {
+      backend: "whisper_http",
+      endpoint: "http://127.0.0.1:9090/inference",
+      language: "zh",
+      timeoutMs: 5_000
+    }
+  });
+  expect(saveLegacyLocal).toHaveBeenCalledTimes(1);
+
+  const withCloud = await service.save({
+    category: "asr",
+    credentials: { apiKey: "synthetic" },
+    enabled: true,
+    kind: "groq",
+    name: "云端备用"
+  });
+  const cloud = withCloud.asr.connections.find((item) => item.kind === "groq")!;
+  service.order({
+    category: "asr",
+    fallback: true,
+    ids: [cloud.id, local!.id, windows.id]
+  });
+  await expect(
+    service.transcribe(Buffer.from("audio"), "audio/wav", new AbortController().signal)
+  ).resolves.toEqual({
+    provider: "本机 whisper",
+    value: "whisper 本机结果"
+  });
+  expect(cloudTranscribe).toHaveBeenCalledTimes(1);
+  expect(localTranscribe).toHaveBeenCalledTimes(1);
+  expect(localTranscribe).toHaveBeenLastCalledWith(
+    {
+      backend: "whisper_http",
+      endpoint: "http://127.0.0.1:9090/inference",
+      language: "zh",
+      timeoutMs: 5_000
+    },
+    expect.any(Buffer),
+    "audio/wav",
+    expect.any(AbortSignal)
+  );
+
+  service.order({
+    category: "asr",
+    fallback: false,
+    ids: [windows.id, local!.id, cloud.id]
+  });
+  await expect(service.transcribe(
+    Buffer.from("audio"),
+    "audio/wav",
+    new AbortController().signal
+  )).resolves.toEqual({
+    provider: "Windows 本机",
+    value: "Windows 本机结果"
+  });
+  expect(cloudTranscribe).toHaveBeenCalledTimes(1);
+  expect(localTranscribe).toHaveBeenCalledTimes(2);
+  expect(localTranscribe).toHaveBeenLastCalledWith(
+    {
+      backend: "system_speech",
+      endpoint: null,
+      language: "zh-CN",
+      timeoutMs: 8_000
+    },
+    expect.any(Buffer),
+    "audio/wav",
+    expect.any(AbortSignal)
+  );
+
+  const disabled = await service.save({
+    category: "asr",
+    enabled: false,
+    id: local!.id,
+    kind: "local",
+    name: "本机 whisper"
+  });
+  expect(
+    disabled.asr.connections.find((item) => item.id === local!.id)?.enabled
+  ).toBe(false);
+  await service.save({
+    category: "asr",
+    enabled: false,
+    id: windows.id,
+    kind: "local",
+    name: "Windows 本机"
+  });
+  await service.save({
+    category: "asr",
+    enabled: false,
+    id: cloud.id,
+    kind: "groq",
+    name: "云端备用"
+  });
+  await expect(
+    service.transcribe(Buffer.from("audio"), "audio/wav", new AbortController().signal)
+  ).rejects.toThrow("请先启用");
+
+  await expect(
+    service.save({
+      category: "tts",
+      enabled: true,
+      kind: "local",
+      local: {
+        backend: "whisper_http",
+        endpoint: "http://127.0.0.1:8080/inference",
+        language: "zh",
+        timeoutMs: 45_000
+      },
+      name: "错误的本机朗读"
+    })
+  ).rejects.toThrow("无效的语音连接");
+  db.close();
+});
+
+test.each([
+  ["system_speech", null],
+  ["whisper_http", "http://127.0.0.1:8181/inference"]
+] as const)(
+  "migration adds one local ASR connection and preserves legacy %s configuration",
+  (backend, endpoint) => {
+    const connection = new DatabaseSync(":memory:");
+    migrateDatabase(connection, 1);
+    connection
+      .prepare("DELETE FROM speech_connections WHERE id = 'local-default'")
+      .run();
+    connection
+      .prepare("DELETE FROM schema_migrations WHERE version = 15")
+      .run();
+    connection
+      .prepare(`
+        INSERT INTO owners(id, kind, created_at)
+        VALUES ('local-owner', 'local', 1)
+      `)
+      .run();
+    connection
+      .prepare(`
+        INSERT INTO speech_connections(
+          id, category, kind, name, enabled, position
+        )
+        VALUES ('cloud-first', 'asr', 'google', 'Google 首选', 1, 0)
+      `)
+      .run();
+    connection
+      .prepare(`
+        INSERT INTO voice_settings(
+          owner_id, backend, endpoint, language, timeout_ms, updated_at
+        )
+        VALUES ('local-owner', ?, ?, 'zh-CN', 12345, 1)
+      `)
+      .run(backend, endpoint);
+
+    migrateDatabase(connection, 2);
+
+    const rows = connection
+      .prepare(`
+        SELECT id, kind, enabled, position
+        FROM speech_connections
+        WHERE category = 'asr'
+        ORDER BY position, id
+      `)
+      .all();
+    expect(rows).toEqual([
+      {
+        enabled: 1,
+        id: "cloud-first",
+        kind: "google",
+        position: 0
+      },
+      {
+        enabled: 1,
+        id: "local-default",
+        kind: "local",
+        position: 1
+      }
+    ]);
+    expect(
+      connection
+        .prepare(`
+          SELECT backend, endpoint, language, timeout_ms
+          FROM voice_settings
+          WHERE owner_id = 'local-owner'
+        `)
+        .get()
+    ).toEqual({
+      backend,
+      endpoint,
+      language: "zh-CN",
+      timeout_ms: 12345
+    });
+    expect(
+      connection
+        .prepare(
+          "SELECT COUNT(*) AS count FROM speech_connections WHERE category = 'asr' AND kind = 'local'"
+        )
+        .get()
+    ).toEqual({ count: 1 });
+    expect(
+      connection
+        .prepare(`
+          SELECT
+            local_backend,
+            local_endpoint,
+            local_language,
+            local_timeout_ms
+          FROM speech_connections
+          WHERE id = 'local-default'
+        `)
+        .get()
+    ).toEqual({
+      local_backend: backend,
+      local_endpoint: endpoint,
+      local_language: "zh-CN",
+      local_timeout_ms: 12345
+    });
+    connection.close();
+  }
+);
 
 test("server credential survives restart and detects a wrong host key", async () => {
   const directory = await mkdtemp(join(tmpdir(), "interviewall-speech-vault-"));

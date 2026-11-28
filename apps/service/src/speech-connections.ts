@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import type {
+  SaveVoiceSettingsRequest,
+  VoiceSettings
+} from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
 import type { CredentialVault } from "./providers.js";
 import {
@@ -10,7 +14,7 @@ import {
 } from "./cloud-speech.js";
 
 type Category = "asr" | "tts";
-type Kind = "tencent" | "groq" | "google" | "edge";
+type Kind = "local" | "tencent" | "groq" | "google" | "edge";
 interface Row {
   id: string;
   category: Category;
@@ -20,14 +24,57 @@ interface Row {
   voice: string;
   secret_ref: string | null;
   source_id: string | null;
+  local_backend: "whisper_http" | "system_speech" | null;
+  local_endpoint: string | null;
+  local_language: string | null;
+  local_timeout_ms: number | null;
 }
 type Input = Record<string, unknown>;
 type Secrets = Record<string, string>;
+export interface LocalSpeechConfig {
+  backend: "whisper_http" | "system_speech";
+  endpoint: string | null;
+  language: string;
+  timeoutMs: number;
+}
 const credentialFields: Record<Kind, string[]> = {
   edge: [],
   google: ["apiKey"],
   groq: ["apiKey"],
+  local: [],
   tencent: ["appId", "secretId", "secretKey"]
+};
+interface LocalSpeechAdapter {
+  describe(config: LocalSpeechConfig): Pick<VoiceSettings, "available" | "message">;
+  normalize(input: SaveVoiceSettingsRequest): LocalSpeechConfig;
+  saveLegacy?(config: LocalSpeechConfig): unknown;
+  transcribe(
+    config: LocalSpeechConfig,
+    audio: Buffer,
+    mime: string,
+    signal: AbortSignal
+  ): Promise<string>;
+}
+interface SpeechAdapters {
+  transcribe(
+    kind: Exclude<Kind, "local" | "edge">,
+    secrets: Secrets,
+    audio: Buffer,
+    mime: string,
+    signal: AbortSignal
+  ): Promise<string>;
+  synthesize(
+    kind: "google" | "edge",
+    secrets: Secrets,
+    text: string,
+    voice: string,
+    signal: AbortSignal
+  ): ReturnType<typeof synthesizeCloud>;
+  local?: LocalSpeechAdapter;
+}
+const defaultAdapters: SpeechAdapters = {
+  transcribe: transcribeCloud,
+  synthesize: synthesizeCloud
 };
 export class SpeechError extends Error {
   constructor(
@@ -52,9 +99,59 @@ function clean(value: unknown, limit: number) {
   }
   return value.trim();
 }
+function localConfigOf(row: Row): LocalSpeechConfig {
+  if (
+    !row.local_backend ||
+    !row.local_language ||
+    row.local_timeout_ms === null
+  ) {
+    throw new SpeechError("本地转写配置不完整。", 409);
+  }
+  return {
+    backend: row.local_backend,
+    endpoint: row.local_endpoint,
+    language: row.local_language,
+    timeoutMs: row.local_timeout_ms
+  };
+}
+function defaultLocalAvailability(
+  config: LocalSpeechConfig
+): Pick<VoiceSettings, "available" | "message"> {
+  if (config.backend === "system_speech") {
+    return process.platform === "win32"
+      ? {
+          available: true,
+          message:
+            "使用 Windows 本地 System.Speech；识别质量因设备与语言包而异，文字可编辑。"
+        }
+      : {
+          available: false,
+          message: "System.Speech 仅在 Windows 上可用。"
+        };
+  }
+  return {
+    available: config.endpoint !== null,
+    message: "使用本机回环 whisper.cpp HTTP 服务；超时后可重试同一录音。"
+  };
+}
+function normalizeLocalError(error: unknown): SpeechError {
+  if (error instanceof SpeechError) return error;
+  const status =
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    typeof error.status === "number"
+      ? error.status
+      : 400;
+  return new SpeechError(
+    error instanceof Error ? error.message : "本地转写设置无效。",
+    status
+  );
+}
 
 export class SpeechConnections {
   private readonly shutdown = new AbortController();
+  private readonly adapters: SpeechAdapters;
 
   close() {
     this.shutdown.abort();
@@ -62,11 +159,10 @@ export class SpeechConnections {
   constructor(
     private readonly db: LocalDatabase,
     private readonly vault: CredentialVault,
-    private readonly adapters = {
-      transcribe: transcribeCloud,
-      synthesize: synthesizeCloud
-    }
-  ) {}
+    adapters: Partial<SpeechAdapters> = {}
+  ) {
+    this.adapters = { ...defaultAdapters, ...adapters };
+  }
 
   private rows(category: Category): Row[] {
     return this.db.connection
@@ -99,7 +195,17 @@ export class SpeechConnections {
         enabled: Boolean(r.enabled),
         voice: r.voice,
         hasCredentials: Boolean(r.secret_ref || r.source_id),
-        credentialSourceId: r.source_id ?? undefined
+        credentialSourceId: r.source_id ?? undefined,
+        ...(r.kind === "local"
+          ? {
+              local: {
+                ...localConfigOf(r),
+                ...(this.adapters.local
+                  ? this.adapters.local.describe(localConfigOf(r))
+                  : defaultLocalAvailability(localConfigOf(r)))
+              }
+            }
+          : {})
       }))
     });
     return { asr: group("asr"), tts: group("tts") };
@@ -108,19 +214,34 @@ export class SpeechConnections {
   async save(input: Input) {
     const category = categoryOf(input.category);
     const allowed =
-      category === "asr" ? ["google", "groq", "tencent"] : ["edge", "google"];
+      category === "asr"
+        ? ["local", "google", "groq", "tencent"]
+        : ["edge", "google"];
     if (
       !allowed.includes(String(input.kind)) ||
       typeof input.enabled !== "boolean"
     )
       throw new SpeechError("无效的语音连接。");
     const kind = input.kind as Kind;
+    if (kind === "local" && category !== "asr")
+      throw new SpeechError("无效的语音连接。");
+    const localInput = input.local;
+    if (
+      localInput !== undefined &&
+      (kind !== "local" ||
+        typeof localInput !== "object" ||
+        localInput === null ||
+        Array.isArray(localInput))
+    )
+      throw new SpeechError("本地转写设置无效。");
     const enabled = Number(input.enabled);
     const name = clean(input.name, 100);
     const voice = input.voice ? clean(input.voice, 100) : "";
     const existing = input.id ? this.row(input.id) : undefined;
     if (existing && (existing.kind !== kind || existing.category !== category))
       throw new SpeechError("连接类型已变更，请新建连接。");
+    if (kind === "local" && !existing && localInput === undefined)
+      throw new SpeechError("请配置本地转写设置。");
     const id = existing?.id ?? randomUUID();
     const secrets = input.credentials;
     const source = input.credentialSourceId || null;
@@ -142,6 +263,24 @@ export class SpeechConnections {
     try {
       this.db.transaction((conn) => {
         const current = existing ? this.row(id) : undefined;
+        let localConfig: LocalSpeechConfig | null = null;
+        if (kind === "local") {
+          if (localInput !== undefined) {
+            if (!this.adapters.local)
+              throw new SpeechError("本地转写设置不可用。", 409);
+            try {
+              localConfig = this.adapters.local.normalize(
+                localInput as SaveVoiceSettingsRequest
+              );
+            } catch (error) {
+              throw normalizeLocalError(error);
+            }
+          } else if (current) {
+            localConfig = localConfigOf(current);
+          }
+          if (!localConfig)
+            throw new SpeechError("请配置本地转写设置。");
+        }
         const reference = sourceId
           ? null
           : (newReference ?? current?.secret_ref ?? null);
@@ -156,18 +295,57 @@ export class SpeechConnections {
         }
         if (fields.length && !reference && !sourceId)
           throw new SpeechError("请填写服务凭据。");
+        if (
+          localConfig &&
+          current?.id === "local-default" &&
+          localInput !== undefined
+        ) {
+          this.adapters.local?.saveLegacy?.(localConfig);
+        }
+        const localValues = localConfig
+          ? [
+              localConfig.backend,
+              localConfig.endpoint,
+              localConfig.language,
+              localConfig.timeoutMs
+            ]
+          : [null, null, null, null];
         if (current) {
           conn
             .prepare(
-              "UPDATE speech_connections SET name=?,enabled=?,voice=?,source_id=?,secret_ref=? WHERE id=?"
+              `UPDATE speech_connections
+              SET
+                name=?,
+                enabled=?,
+                voice=?,
+                source_id=?,
+                secret_ref=?,
+                local_backend=?,
+                local_endpoint=?,
+                local_language=?,
+                local_timeout_ms=?
+              WHERE id=?`
             )
-            .run(name, enabled, voice, sourceId, reference, id);
+            .run(
+              name,
+              enabled,
+              voice,
+              sourceId,
+              reference,
+              ...localValues,
+              id
+            );
           if (reference !== current.secret_ref) replaced = current.secret_ref;
         } else {
           conn
             .prepare(
-              `INSERT INTO speech_connections(id,category,kind,name,enabled,voice,secret_ref,source_id,position)
-              SELECT ?,?,?,?,?,?,?,?,COALESCE(MAX(position),-1)+1 FROM speech_connections WHERE category=?`
+              `INSERT INTO speech_connections(
+                id,category,kind,name,enabled,voice,secret_ref,source_id,
+                local_backend,local_endpoint,local_language,local_timeout_ms,
+                position
+              )
+              SELECT ?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(MAX(position),-1)+1
+              FROM speech_connections WHERE category=?`
             )
             .run(
               id,
@@ -178,6 +356,7 @@ export class SpeechConnections {
               voice,
               reference,
               sourceId,
+              ...localValues,
               category
             );
         }
@@ -225,12 +404,12 @@ export class SpeechConnections {
     return this.settings();
   }
 
-  hasCloudAsr() {
+  hasEnabledAsr() {
     return this.rows("asr").some((r) => r.enabled);
   }
 
   private async secrets(row: Row, signal: AbortSignal): Promise<Secrets> {
-    if (row.kind === "edge") return {};
+    if (row.kind === "edge" || row.kind === "local") return {};
     const reference = row.source_id
       ? this.row(row.source_id).secret_ref
       : row.secret_ref;
@@ -254,6 +433,8 @@ export class SpeechConnections {
         : enabled.slice(0, 1);
     if (!rows.length) throw new SpeechError("请先启用语音连接。", 409);
     const failures: string[] = [];
+    let lastError: unknown;
+    let allTimedOut = true;
     for (const row of rows) {
       signal.throwIfAborted();
       const attempt = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
@@ -263,6 +444,12 @@ export class SpeechConnections {
         attempt.throwIfAborted();
         return { value, provider: row.name };
       } catch (error) {
+        lastError = error;
+        const timedOut =
+          error instanceof Error &&
+          (error.name === "TranscriptionTimeoutError" ||
+            /timed? ?out|timeout/i.test(error.message));
+        allTimedOut &&= timedOut;
         signal.throwIfAborted();
         const detail = attempt.aborted
           ? "请求超时"
@@ -273,6 +460,7 @@ export class SpeechConnections {
         if (error instanceof CloudSpeechError && error.terminal) break;
       }
     }
+    if (allTimedOut && lastError instanceof Error) throw lastError;
     throw new SpeechError(failures.join("；"), 502);
   }
 
@@ -281,15 +469,28 @@ export class SpeechConnections {
       "asr",
       signal,
       async (row, keys, s) => {
-        if (row.kind === "edge") throw new SpeechError("无效的转写服务。");
-        const value = await this.adapters.transcribe(
-          row.kind,
-          keys,
-          audio,
-          mime,
-          s
-        );
-        if (!value.trim())
+        let value: string;
+        if (row.kind === "local") {
+          if (!this.adapters.local)
+            throw new SpeechError("本地转写设置不可用。", 409);
+          value = await this.adapters.local.transcribe(
+            localConfigOf(row),
+            audio,
+            mime,
+            s
+          );
+        } else if (row.kind === "edge") {
+          throw new SpeechError("无效的转写服务。");
+        } else {
+          value = await this.adapters.transcribe(
+            row.kind,
+            keys,
+            audio,
+            mime,
+            s
+          );
+        }
+        if (row.kind !== "local" && !value.trim())
           throw new CloudSpeechError("录音中未识别出语音。", true);
         return value;
       },

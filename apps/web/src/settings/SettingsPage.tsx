@@ -4,9 +4,7 @@ import type {
   ProviderConnection,
   ProviderKind,
   ProviderModel,
-  ProviderSettings,
-  SaveVoiceSettingsRequest,
-  VoiceSettings
+  ProviderSettings
 } from "../../../../packages/contracts/src/index.js";
 import {
   checkConnection,
@@ -14,9 +12,7 @@ import {
   discoverConnectionModels,
   probeProviderConnection,
   readSettings,
-  readVoiceSettings,
   saveConnection,
-  saveVoiceSettings,
   setDefaultRoute
 } from "./api.js";
 import { SpeechSettings } from "./SpeechSettings.js";
@@ -85,14 +81,6 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
   const [checking, setChecking] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
-  const [voiceSettings, setVoiceSettings] = useState<VoiceSettings | null>(
-    null
-  );
-  const [voiceDraft, setVoiceDraft] =
-    useState<SaveVoiceSettingsRequest | null>(null);
-  const [voiceSaving, setVoiceSaving] = useState(false);
-  const [voiceMessage, setVoiceMessage] = useState("");
-  const [voiceError, setVoiceError] = useState("");
   const [probeState, setProbeState] = useState<
     | { status: "idle"; message: ""; models: ProviderModel[] }
     | { status: "loading"; message: ""; models: ProviderModel[] }
@@ -115,25 +103,6 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
               error instanceof Error ? error.message : "无法读取连接设置。",
             status: "error"
           });
-        }
-      });
-    void readVoiceSettings()
-      .then((settings) => {
-        if (!controller.signal.aborted) {
-          setVoiceSettings(settings);
-          setVoiceDraft({
-            backend: settings.backend,
-            endpoint: settings.endpoint,
-            language: settings.language,
-            timeoutMs: settings.timeoutMs
-          });
-        }
-      })
-      .catch((error: unknown) => {
-        if (!controller.signal.aborted) {
-          setVoiceError(
-            error instanceof Error ? error.message : "无法读取语音转写设置。"
-          );
         }
       });
     return () => controller.abort();
@@ -284,41 +253,6 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
       setErrorMessage(
         error instanceof Error ? error.message : "无法删除连接。"
       );
-    }
-  }
-
-  async function handleVoiceSave(event: FormEvent): Promise<void> {
-    event.preventDefault();
-    if (!voiceDraft) {
-      return;
-    }
-    setVoiceSaving(true);
-    setVoiceMessage("");
-    setVoiceError("");
-    try {
-      const saved = await saveVoiceSettings({
-        backend: voiceDraft.backend,
-        endpoint:
-          voiceDraft.backend === "whisper_http"
-            ? voiceDraft.endpoint
-            : null,
-        language: voiceDraft.language,
-        timeoutMs: voiceDraft.timeoutMs
-      });
-      setVoiceSettings(saved);
-      setVoiceDraft({
-        backend: saved.backend,
-        endpoint: saved.endpoint,
-        language: saved.language,
-        timeoutMs: saved.timeoutMs
-      });
-      setVoiceMessage("语音转写设置已保存。");
-    } catch (error) {
-      setVoiceError(
-        error instanceof Error ? error.message : "无法保存语音转写设置。"
-      );
-    } finally {
-      setVoiceSaving(false);
     }
   }
 
@@ -725,136 +659,6 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
             </form>
           </div>
 
-          <section
-            className="voice-settings-panel"
-            aria-labelledby="voice-settings-title"
-          >
-            <div className="panel-heading panel-heading--compact">
-              <div>
-                <p className="section-kicker">独立连接</p>
-                <h3 id="voice-settings-title">语音转写</h3>
-              </div>
-              {voiceSettings ? (
-                <span
-                  className={
-                    voiceSettings.available
-                      ? "badge"
-                      : "badge badge--warning"
-                  }
-                >
-                  {voiceSettings.available ? "可用" : "待配置"}
-                </span>
-              ) : null}
-            </div>
-            {voiceMessage ? (
-              <p className="notice notice--success" role="status">
-                {voiceMessage}
-              </p>
-            ) : null}
-            {voiceError ? (
-              <p className="notice notice--error" role="alert">
-                {voiceError}
-              </p>
-            ) : null}
-            {voiceDraft ? (
-              <form
-                className="voice-settings-form"
-                onSubmit={(event) => void handleVoiceSave(event)}
-              >
-                <label className="field">
-                  <span>转写后端</span>
-                  <select
-                    value={voiceDraft.backend}
-                    onChange={(event) =>
-                      setVoiceDraft((current) =>
-                        current
-                          ? {
-                              ...current,
-                              backend: event.target.value as
-                                | "whisper_http"
-                                | "system_speech"
-                            }
-                          : current
-                      )
-                    }
-                  >
-                    <option value="whisper_http">
-                      本机 whisper.cpp HTTP
-                    </option>
-                    <option value="system_speech">
-                      Windows System.Speech
-                    </option>
-                  </select>
-                </label>
-                {voiceDraft.backend === "whisper_http" ? (
-                  <label className="field">
-                    <span>回环推理地址</span>
-                    <input
-                      type="url"
-                      value={voiceDraft.endpoint ?? ""}
-                      onChange={(event) =>
-                        setVoiceDraft((current) =>
-                          current
-                            ? { ...current, endpoint: event.target.value }
-                            : current
-                        )
-                      }
-                      placeholder="http://127.0.0.1:8080/inference"
-                      required
-                    />
-                  </label>
-                ) : null}
-                <label className="field">
-                  <span>语言</span>
-                  <input
-                    value={voiceDraft.language}
-                    onChange={(event) =>
-                      setVoiceDraft((current) =>
-                        current
-                          ? { ...current, language: event.target.value }
-                          : current
-                      )
-                    }
-                    placeholder="zh-CN"
-                    required
-                  />
-                </label>
-                <label className="field">
-                  <span>超时毫秒</span>
-                  <input
-                    type="number"
-                    min={50}
-                    max={120000}
-                    value={voiceDraft.timeoutMs}
-                    onChange={(event) =>
-                      setVoiceDraft((current) =>
-                        current
-                          ? {
-                              ...current,
-                              timeoutMs: Number(event.target.value)
-                            }
-                          : current
-                      )
-                    }
-                    required
-                  />
-                </label>
-                <div className="form-actions">
-                  <button
-                    className="button button--primary"
-                    type="submit"
-                    disabled={voiceSaving}
-                  >
-                    {voiceSaving ? "正在保存…" : "保存转写设置"}
-                  </button>
-                  <p className="setup-note">
-                    {voiceSettings?.message ??
-                      "转写只调用本机回环服务或 Windows 语言包。"}
-                  </p>
-                </div>
-              </form>
-            ) : null}
-          </section>
         </>
       ) : null}
       <SpeechSettings />

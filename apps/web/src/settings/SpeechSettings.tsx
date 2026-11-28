@@ -7,54 +7,23 @@ import {
   useState
 } from "react";
 
+import type {
+  OrderSpeechConnectionsRequest,
+  SaveSpeechConnectionRequest,
+  SpeechCategory as ContractSpeechCategory,
+  SpeechCategorySettings as ContractSpeechCategorySettings,
+  SpeechConnection as ContractSpeechConnection,
+  SpeechConnectionKind as SpeechKind,
+  SpeechSettings as ContractSpeechSettings,
+  TranscriptionBackendKind
+} from "../../../../packages/contracts/src/index.js";
 import "./SpeechSettings.css";
 
-export type SpeechCategory = "asr" | "tts";
-export type SpeechKind = "google" | "groq" | "tencent" | "edge";
-
-export interface SpeechConnection {
-  id: string;
-  kind: SpeechKind;
-  name: string;
-  enabled: boolean;
-  voice?: string;
-  hasCredentials: boolean;
-  credentialSourceId?: string;
-}
-
-export interface SpeechCategorySettings {
-  fallback: boolean;
-  connections: SpeechConnection[];
-}
-
-export interface SpeechSettingsData {
-  asr: SpeechCategorySettings;
-  tts: SpeechCategorySettings;
-}
-
-interface SpeechCredentials {
-  apiKey?: string;
-  appId?: string;
-  secretId?: string;
-  secretKey?: string;
-}
-
-interface SaveConnectionRequest {
-  category: SpeechCategory;
-  id?: string;
-  kind: SpeechKind;
-  name: string;
-  enabled: boolean;
-  voice?: string;
-  credentials?: SpeechCredentials;
-  credentialSourceId?: string;
-}
-
-interface OrderRequest {
-  category: SpeechCategory;
-  ids: string[];
-  fallback: boolean;
-}
+export type SpeechCategory = ContractSpeechCategory;
+export type { SpeechKind };
+export type SpeechConnection = ContractSpeechConnection;
+export type SpeechCategorySettings = ContractSpeechCategorySettings;
+export type SpeechSettingsData = ContractSpeechSettings;
 
 interface SpeechSettingsProps {
   initialSettings?: SpeechSettingsData;
@@ -72,6 +41,10 @@ interface ConnectionDraft {
   secretId: string;
   secretKey: string;
   credentialSourceId: string;
+  localBackend: TranscriptionBackendKind;
+  localEndpoint: string;
+  localLanguage: string;
+  localTimeoutMs: number;
 }
 
 interface DragState {
@@ -89,11 +62,12 @@ const KIND_LABELS: Record<SpeechKind, string> = {
   edge: "Edge TTS",
   google: "Google Gemini",
   groq: "Groq Whisper",
+  local: "本地转写",
   tencent: "腾讯云录音文件识别"
 };
 
 const CATEGORY_KINDS: Record<SpeechCategory, SpeechKind[]> = {
-  asr: ["google", "groq", "tencent"],
+  asr: ["local", "google", "groq", "tencent"],
   tts: ["edge", "google"]
 };
 
@@ -103,13 +77,18 @@ const CATEGORY_LABELS: Record<SpeechCategory, string> = {
 };
 
 const CATEGORY_DESCRIPTIONS: Record<SpeechCategory, string> = {
-  asr: "停录后可对当前回答发起云端转写。",
+  asr: "停录后可对当前回答发起本地或云端转写。",
   tts: "对当前显示的问题原文进行试听与在线朗读。"
 };
 
 const TRANSFER_NOTES: Record<SpeechCategory, string> = {
-  asr: "开启降级后，同一段录音可能依序发送给多家已启用转写服务。",
+  asr: "开启降级后，同一段录音可能依序发送给多家已启用转写服务。本地项只在本机处理。",
   tts: "开启降级后，同一道问题原文可能依序发送给多家已启用朗读服务。"
+};
+
+const LOCAL_BACKEND_LABELS: Record<TranscriptionBackendKind, string> = {
+  system_speech: "Windows System.Speech",
+  whisper_http: "whisper.cpp HTTP"
 };
 
 function withConnections(
@@ -187,13 +166,18 @@ export function reorderSpeechConnection(
 }
 
 function newDraft(category: SpeechCategory): ConnectionDraft {
+  const kind = CATEGORY_KINDS[category][0];
   return {
     apiKey: "",
     appId: "",
     category,
     credentialSourceId: "",
     enabled: false,
-    kind: CATEGORY_KINDS[category][0],
+    kind,
+    localBackend: "whisper_http",
+    localEndpoint: "http://127.0.0.1:8080/inference",
+    localLanguage: "zh-CN",
+    localTimeoutMs: 45_000,
     name: "",
     secretId: "",
     secretKey: "",
@@ -213,6 +197,11 @@ function draftFromConnection(
     enabled: connection.enabled,
     id: connection.id,
     kind: connection.kind,
+    localBackend: connection.local?.backend ?? "whisper_http",
+    localEndpoint:
+      connection.local?.endpoint ?? "http://127.0.0.1:8080/inference",
+    localLanguage: connection.local?.language ?? "zh-CN",
+    localTimeoutMs: connection.local?.timeoutMs ?? 45_000,
     name: connection.name,
     secretId: "",
     secretKey: "",
@@ -220,8 +209,10 @@ function draftFromConnection(
   };
 }
 
-function credentialsFromDraft(draft: ConnectionDraft): SpeechCredentials | undefined {
-  const credentials: SpeechCredentials = {};
+function credentialsFromDraft(
+  draft: ConnectionDraft
+): SaveSpeechConnectionRequest["credentials"] {
+  const credentials: NonNullable<SaveSpeechConnectionRequest["credentials"]> = {};
   if (draft.kind === "google" || draft.kind === "groq") {
     if (draft.apiKey.trim()) {
       credentials.apiKey = draft.apiKey.trim();
@@ -247,6 +238,15 @@ function canSaveDraft(
 ): boolean {
   if (!draft.name.trim()) {
     return false;
+  }
+  if (draft.kind === "local") {
+    return Boolean(
+      draft.localLanguage.trim() &&
+        draft.localTimeoutMs >= 50 &&
+        draft.localTimeoutMs <= 120_000 &&
+        (draft.localBackend === "system_speech" ||
+          draft.localEndpoint.trim())
+    );
   }
   if (draft.kind === "edge") {
     return true;
@@ -316,6 +316,7 @@ function connectionSourceName(
 interface SpeechConnectionFormProps {
   draft: ConnectionDraft;
   existing?: SpeechConnection;
+  availableKinds: SpeechKind[];
   sources: SpeechConnection[];
   saving: boolean;
   onChange: (draft: ConnectionDraft) => void;
@@ -326,6 +327,7 @@ interface SpeechConnectionFormProps {
 function SpeechConnectionForm({
   draft,
   existing,
+  availableKinds,
   sources,
   saving,
   onChange,
@@ -364,11 +366,18 @@ function SpeechConnectionForm({
           <select
             value={draft.kind}
             disabled={Boolean(existing)}
-            onChange={(event) =>
-              update("kind", event.target.value as SpeechKind)
-            }
+            onChange={(event) => {
+              const kind = event.target.value as SpeechKind;
+              onChange({
+                ...draft,
+                kind,
+                ...(kind === "local" && !draft.name.trim()
+                  ? { name: "本地转写" }
+                  : {})
+              });
+            }}
           >
-            {CATEGORY_KINDS[draft.category].map((kind) => (
+            {availableKinds.map((kind) => (
               <option value={kind} key={kind}>
                 {KIND_LABELS[kind]}
               </option>
@@ -385,6 +394,76 @@ function SpeechConnectionForm({
           />
         </label>
       </div>
+
+      {draft.kind === "local" ? (
+        <div className="speech-form__local">
+          <div className="speech-form__grid">
+            <label className="field">
+              <span>本地后端</span>
+              <select
+                value={draft.localBackend}
+                onChange={(event) =>
+                  update(
+                    "localBackend",
+                    event.target.value as TranscriptionBackendKind
+                  )
+                }
+              >
+                {Object.entries(LOCAL_BACKEND_LABELS).map(([backend, label]) => (
+                  <option value={backend} key={backend}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>识别语言</span>
+              <input
+                value={draft.localLanguage}
+                onChange={(event) =>
+                  update("localLanguage", event.target.value)
+                }
+                placeholder="zh-CN"
+                required
+              />
+            </label>
+          </div>
+          {draft.localBackend === "whisper_http" ? (
+            <label className="field">
+              <span>回环推理地址</span>
+              <input
+                type="url"
+                value={draft.localEndpoint}
+                onChange={(event) =>
+                  update("localEndpoint", event.target.value)
+                }
+                placeholder="http://127.0.0.1:8080/inference"
+                required
+              />
+            </label>
+          ) : null}
+          <div className="speech-form__grid">
+            <label className="field">
+              <span>转写超时毫秒</span>
+              <input
+                type="number"
+                min={50}
+                max={120000}
+                value={draft.localTimeoutMs}
+                onChange={(event) =>
+                  update("localTimeoutMs", Number(event.target.value))
+                }
+                required
+              />
+            </label>
+            <p className="speech-form__hint">
+              {draft.localBackend === "system_speech"
+                ? "使用 Windows 语言包，录音不会发送到云端。"
+                : "仅允许本机回环 HTTP 地址，录音不会发送到云端。"}
+            </p>
+          </div>
+        </div>
+      ) : null}
 
       {draft.category === "tts" ? (
         <label className="field">
@@ -563,7 +642,19 @@ function ConnectionRow({
         <p>{KIND_LABELS[connection.kind]}</p>
         <div className="speech-connection__meta">
           {connection.voice ? <span>音色 {connection.voice}</span> : null}
-          {connection.kind === "edge" ? (
+          {connection.kind === "local" ? (
+            <>
+              <span>本机处理</span>
+              <span>
+                {connection.local
+                  ? LOCAL_BACKEND_LABELS[connection.local.backend]
+                  : "本地转写"}
+              </span>
+              {connection.local?.language ? (
+                <span>{connection.local.language}</span>
+              ) : null}
+            </>
+          ) : connection.kind === "edge" ? (
             <span>无需凭据</span>
           ) : sourceName ? (
             <span>复用 ASR 凭据（{sourceName}）</span>
@@ -687,7 +778,7 @@ function SpeechCategoryPanel({
 }: SpeechCategoryPanelProps): JSX.Element {
   const categoryLabel = CATEGORY_LABELS[category];
   const panelTitleId = `speech-${category}-title`;
-  const enabledCloud = categorySettings.connections.some(
+  const enabledRecording = categorySettings.connections.some(
     (connection) => connection.enabled
   );
   const defaultConnectionId = categorySettings.connections.find(
@@ -696,6 +787,7 @@ function SpeechCategoryPanel({
   const editingExisting = draft?.id
     ? categorySettings.connections.find((connection) => connection.id === draft.id)
     : undefined;
+  const availableKinds = CATEGORY_KINDS[category];
   const sources =
     category === "tts"
       ? settings.asr.connections.filter(
@@ -739,9 +831,9 @@ function SpeechCategoryPanel({
         <p>{TRANSFER_NOTES[category]}</p>
       </div>
 
-      {category === "asr" && !enabledCloud ? (
+      {category === "asr" && !enabledRecording ? (
         <p className="speech-panel__local-note">
-          当前没有启用的云端转写。已有本地转写设置保持生效。
+          当前没有启用的录音转写。录音后仍可转为文字输入后继续作答。
         </p>
       ) : null}
 
@@ -753,6 +845,7 @@ function SpeechCategoryPanel({
         <SpeechConnectionForm
           draft={draft}
           existing={editingExisting}
+          availableKinds={availableKinds}
           sources={sources}
           saving={saving}
           onChange={onChangeDraft}
@@ -866,7 +959,7 @@ export function SpeechSettings({
     const revision = ++orderRevisionRef.current[category];
     setSettings(next);
     setError("");
-    const body: OrderRequest = {
+    const body: OrderSpeechConnectionsRequest = {
       category,
       fallback: next[category].fallback,
       ids: next[category].connections.map((connection) => connection.id)
@@ -917,7 +1010,7 @@ export function SpeechSettings({
       return;
     }
     const credentials = credentialsFromDraft(draft);
-    const body: SaveConnectionRequest = {
+    const body: SaveSpeechConnectionRequest = {
       category: draft.category,
       enabled: draft.enabled,
       kind: draft.kind,
@@ -930,6 +1023,19 @@ export function SpeechSettings({
       draft.kind === "google" &&
       draft.credentialSourceId
         ? { credentialSourceId: draft.credentialSourceId }
+        : {}),
+      ...(draft.kind === "local"
+        ? {
+            local: {
+              backend: draft.localBackend,
+              endpoint:
+                draft.localBackend === "whisper_http"
+                  ? draft.localEndpoint.trim()
+                  : null,
+              language: draft.localLanguage.trim(),
+              timeoutMs: draft.localTimeoutMs
+            }
+          }
         : {}),
       ...(credentials ? { credentials } : {})
     };
@@ -963,7 +1069,7 @@ export function SpeechSettings({
     setBusyId(connection.id);
     setMessage("");
     setError("");
-    const body: SaveConnectionRequest = {
+    const body: SaveSpeechConnectionRequest = {
       category,
       enabled,
       id: connection.id,
@@ -972,6 +1078,16 @@ export function SpeechSettings({
       ...(connection.voice ? { voice: connection.voice } : {}),
       ...(connection.credentialSourceId
         ? { credentialSourceId: connection.credentialSourceId }
+        : {}),
+      ...(connection.kind === "local" && connection.local
+        ? {
+            local: {
+              backend: connection.local.backend,
+              endpoint: connection.local.endpoint,
+              language: connection.local.language,
+              timeoutMs: connection.local.timeoutMs
+            }
+          }
         : {})
     };
     try {
@@ -1150,12 +1266,12 @@ export function SpeechSettings({
     <section className="speech-settings" aria-labelledby="speech-settings-title">
       <header className="speech-settings__header">
         <div>
-          <p className="section-kicker">云端语音</p>
+          <p className="section-kicker">录音与朗读</p>
           <h2 id="speech-settings-title">转写与朗读</h2>
         </div>
         <p className="speech-settings__privacy">
-          测试、转写或朗读时，音频及当前显示的问题原文会发送给所选服务商处理。
-          凭据只由本地后端保存和使用。
+          云端服务会接收测试、转写或朗读所需的录音及问题原文。本地转写只调用本机回环服务或
+          Windows 语音功能。凭据只由本地后端保存和使用。
         </p>
       </header>
 

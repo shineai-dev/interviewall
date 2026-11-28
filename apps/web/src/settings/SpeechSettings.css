@@ -319,6 +319,19 @@
   gap: 0.65rem;
 }
 
+.speech-form__local {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid #d8e2d9;
+  border-radius: 0.65rem;
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.speech-form__local .speech-form__hint {
+  align-self: end;
+}
+
 .speech-form__enable {
   display: inline-flex;
   align-items: center;
