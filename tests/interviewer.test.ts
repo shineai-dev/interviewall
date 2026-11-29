@@ -111,6 +111,10 @@ describe("interviewer system guidance", () => {
     expect(question[0]?.content).toContain(CANDIDATE_GUIDANCE);
     expect(intro[0]?.content).toContain("不拆分或捆绑子问题");
     expect(question[0]?.content).toContain("不拆分或捆绑子问题");
+    expect(question[0]?.content).toContain(
+      "不要重复或轻微改写本轮已有问题"
+    );
+    expect(question[0]?.content).toContain("每个主题最多追问三次");
     expect(plan[0]?.content).not.toContain(CANDIDATE_GUIDANCE);
     expect(report[0]?.content).not.toContain(CANDIDATE_GUIDANCE);
     expect(plan[0]?.content).not.toContain(INTERVIEWER_PERSONA);

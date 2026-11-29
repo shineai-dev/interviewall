@@ -11,6 +11,7 @@ import {
   installMediaCaptureProbe,
   waitForCapturedMedia
 } from "./media-capture.js";
+import { confirmRoundAction } from "./round-actions.js";
 
 interface VoiceRound {
   roundId: string;
@@ -185,7 +186,7 @@ async function createVoiceRound(
 }
 
 async function startVoiceRecording(page: Page) {
-  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "语音回答", exact: true }).click();
   await installMediaCaptureProbe(page);
   await page.getByRole("button", { name: "开始录音" }).click();
   const stop = page.getByRole("button", { name: "停止并转写" });
@@ -440,7 +441,7 @@ test("rejects an empty capture without uploading and makes recording usable agai
   await expect(
     page.getByText("请用一分钟介绍最相关的项目、职责和结果。")
   ).toBeVisible();
-  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "语音回答", exact: true }).click();
   await page.getByRole("button", { name: "开始录音" }).click();
   await page.getByRole("button", { name: "停止并转写" }).click();
 
@@ -475,12 +476,12 @@ test("shows microphone refusal and lets the same prompt fall back to text", asyn
   await page.goto(
     `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
   );
-  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "语音回答", exact: true }).click();
   await page.getByRole("button", { name: "开始录音" }).click();
   await expect(page.getByRole("alert")).toContainText("无法使用麦克风");
   await page.getByRole("button", { name: "改用文字回答" }).click();
   await page
-    .getByLabel("回答")
+    .getByRole("textbox", { name: "回答", exact: true })
     .fill("麦克风拒绝后改用文字提交的合成回答。");
   await page.getByRole("button", { name: "提交回答" }).click();
   await expect(page.getByTestId("interview-question")).toContainText(
@@ -537,7 +538,7 @@ test("ignores microphone permission that resolves after switching to text", asyn
   await page.goto(
     `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
   );
-  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "语音回答", exact: true }).click();
   await page.getByRole("button", { name: "开始录音" }).click();
   await expect(page.getByText("正在请求麦克风…")).toBeVisible();
   await page.getByRole("button", { name: "改用文字回答" }).click();
@@ -560,7 +561,7 @@ test("ignores microphone permission that resolves after switching to text", asyn
     )
     .toBe(0);
   await page
-    .getByLabel("回答")
+    .getByRole("textbox", { name: "回答", exact: true })
     .fill("权限迟到后改用文字提交的合成回答。");
   await page.getByRole("button", { name: "提交回答" }).click();
   await expect(page.getByTestId("interview-question")).toContainText(
@@ -650,7 +651,7 @@ test("follows an existing transcription and recovers one transient poll failure"
   await page.goto(
     `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
   );
-  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "语音回答", exact: true }).click();
   await expect(page.getByText("正在转写…")).toBeVisible();
   await expect(page.getByLabel("转写文字")).toHaveValue(
     "轮询恢复后的合成转写。",
@@ -747,7 +748,7 @@ test("invalidates a resumed transcription poll when a new recording replaces the
   await page.goto(
     `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
   );
-  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "语音回答", exact: true }).click();
   await expect(page.getByText("正在转写…")).toBeVisible();
   page.once("dialog", (dialog) => void dialog.accept());
   await page.getByRole("button", { name: "放弃录音" }).click();
@@ -788,10 +789,10 @@ test("uses text fallback when the first prompt-show request fails", async ({
   await page.goto(
     `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
   );
-  const answer = page.getByLabel("回答");
+  const answer = page.getByRole("textbox", { name: "回答", exact: true });
   await expect(answer).toBeEnabled({ timeout: 5_000 });
   await expect(
-    page.getByRole("button", { name: "语音回答" })
+    page.getByRole("button", { name: "语音回答", exact: true })
   ).toBeDisabled();
   await answer.fill("首次展示失败后仍可通过文字提交的合成回答。");
   await expect(
@@ -835,7 +836,7 @@ test("retries prompt show and keeps paused controls disabled", async ({
   await page.goto(
     `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
   );
-  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  const voiceMode = page.getByRole("button", { name: "语音回答", exact: true });
   await expect(voiceMode).toBeDisabled();
   const retry = page.getByRole("button", { name: "重试记录题目展示" });
   await expect(retry).toBeVisible();
@@ -843,7 +844,7 @@ test("retries prompt show and keeps paused controls disabled", async ({
   await expect(voiceMode).toBeEnabled();
 
   await page.getByRole("button", { name: "暂停计时" }).click();
-  await expect(page.getByLabel("回答")).toBeDisabled();
+  await expect(page.getByRole("textbox", { name: "回答", exact: true })).toBeDisabled();
   await expect(voiceMode).toBeDisabled();
 });
 
@@ -865,7 +866,7 @@ test("disables voice recording before the prompt is shown and while paused", asy
   await page.goto(
     `${baseURL}/#/rounds/${encodeURIComponent(created.roundId)}`
   );
-  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  const voiceMode = page.getByRole("button", { name: "语音回答", exact: true });
   await expect(voiceMode).toBeDisabled();
   await expect(voiceMode).toBeEnabled({ timeout: 5_000 });
   await voiceMode.click();
@@ -907,13 +908,13 @@ for (const action of ["answer", "skip"] as const) {
     await heldShow.captured;
 
     const answer = page.getByRole("textbox", { name: "回答", exact: true });
-    const voiceMode = page.getByRole("button", { name: "语音回答" });
+    const voiceMode = page.getByRole("button", { name: "语音回答", exact: true });
     await expect(voiceMode).toBeDisabled();
     if (action === "answer") {
       await answer.fill("已提交的合成自我介绍。");
       await page.getByRole("button", { name: "提交回答" }).click();
     } else {
-      await page.getByRole("button", { name: "跳过本题" }).click();
+      await confirmRoundAction(page, "跳过本题");
     }
 
     const nextPrompt = page.getByTestId("interview-question");
@@ -945,7 +946,7 @@ test("keeps paused controls disabled when a prior show completes", async ({
 
   await expect(resume).toBeEnabled({ timeout: 2_000 });
   await expect(page.getByRole("textbox", { name: "回答", exact: true })).toBeDisabled();
-  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  const voiceMode = page.getByRole("button", { name: "语音回答", exact: true });
   await expect(voiceMode).toBeDisabled();
   await resume.click();
   await expect(voiceMode).toBeEnabled();
@@ -965,7 +966,7 @@ test("ignores a show while pause is pending and recovers the voice gate if pause
   await heldPause.captured;
 
   await heldShow.release();
-  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  const voiceMode = page.getByRole("button", { name: "语音回答", exact: true });
   await expect(voiceMode).toBeDisabled({ timeout: 2_000 });
   await heldPause.release();
   await expect(page.getByRole("alert")).toHaveText("synthetic pause failure");
@@ -997,7 +998,7 @@ test("keeps a newer unshown prompt free of an older show error", async ({
   await expect(page.getByRole("button", { name: "重试记录题目展示" })).toHaveCount(0, { timeout: 2_000 });
   await expect(answer).toHaveValue("第二题合成草稿。");
   await newShow.release();
-  await expect(page.getByRole("button", { name: "语音回答" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "语音回答", exact: true })).toBeEnabled();
 });
 
 test("keeps the voice gate open when a stale generation poll arrives after show", async ({
@@ -1025,7 +1026,7 @@ test("keeps the voice gate open when a stale generation poll arrives after show"
   await page.goto(`/#/rounds/${roundId}`);
   await expect(page.getByText("正在准备开场问题…")).toBeVisible();
   await heldPoll.captured;
-  const voiceMode = page.getByRole("button", { name: "语音回答" });
+  const voiceMode = page.getByRole("button", { name: "语音回答", exact: true });
   await expect(voiceMode).toBeEnabled();
 
   await heldPoll.release();
@@ -1123,7 +1124,7 @@ test("recovers the current prompt after Skip conflicts with a committed voice an
   await page.getByRole("button", { name: "确认并提交语音回答" }).click();
   await heldAnswer.captured;
   const conflict = page.waitForResponse(`**${promptPath}/skip`);
-  await page.getByRole("button", { name: "跳过本题" }).click();
+  await confirmRoundAction(page, "跳过本题");
   const skipped = await conflict;
   expect(skipped.status()).toBe(409);
   expect(await skipped.json()).toMatchObject({ error: { code: "PROMPT_NOT_CURRENT" } });

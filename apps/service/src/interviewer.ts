@@ -199,7 +199,8 @@ export function buildInterviewQuestionMessages(
         '"kind":"question"|"follow_up","followUpNumber":0..3,"text":string}. ' +
         'If the current topic is finished use {"version":1,"action":"complete"}. ' +
         "Use kind question with followUpNumber 0 only for a topic's first prompt. " +
-        "Use follow_up with increasing numbers 1 through 3 and keep topicId on the current topic.",
+        "Use follow_up with increasing numbers 1 through 3 and keep topicId on the current topic. " +
+        "不要重复或轻微改写本轮已有问题；每个主题最多追问三次。",
       role: "system"
     },
     {

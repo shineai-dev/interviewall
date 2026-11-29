@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 
+import { confirmRoundAction } from "./round-actions.js";
+
 const baseURL = `http://127.0.0.1:${process.env.INTERVIEWALL_E2E_PORT ?? 4199}`;
 const LONG_ANSWER_PREFIX = Array.from(
   { length: 80 },
@@ -71,8 +73,7 @@ async function finishRound(
   const reviewHeading = page.getByRole("heading", { name: "本轮复盘" });
   const finishButton = page.getByRole("button", { name: "结束本轮" });
   await expect(finishButton).toBeEnabled();
-  page.once("dialog", (dialog) => void dialog.accept());
-  await finishButton.click();
+  await confirmRoundAction(page, "结束本轮");
   await expect(reviewHeading).toBeVisible();
 }
 
@@ -109,7 +110,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(page.getByTestId("interview-question")).toContainText("容量治理");
   await completeFirstTopic(page);
 
-  await page.getByRole("button", { name: "跳过本题" }).click();
+  await confirmRoundAction(page, "跳过本题");
   await finishRound(page);
 
   await expect(page.getByText("报告已就绪")).toBeVisible();

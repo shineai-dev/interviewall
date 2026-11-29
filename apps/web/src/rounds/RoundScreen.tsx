@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -430,6 +431,69 @@ export function RoundAnswerActions({
   skipDisabled,
   submitting
 }: RoundAnswerActionsProps) {
+  const [pendingAction, setPendingAction] = useState<
+    "skip" | "finish" | null
+  >(null);
+  const confirming = useRef(false);
+  const confirmButton = useRef<HTMLButtonElement | null>(null);
+  const focusBeforeConfirmation = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (pendingAction !== null) {
+      confirmButton.current?.focus();
+    }
+  }, [pendingAction]);
+
+  function rememberFocus(): void {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement) {
+      focusBeforeConfirmation.current = active;
+    }
+  }
+
+  function openConfirmation(
+    action: "skip" | "finish",
+    trigger: HTMLButtonElement
+  ): void {
+    confirming.current = false;
+    focusBeforeConfirmation.current ??= trigger;
+    setPendingAction(action);
+  }
+
+  function cancelConfirmation(): void {
+    const target = focusBeforeConfirmation.current;
+    setPendingAction(null);
+    window.requestAnimationFrame(() => {
+      if (
+        target?.isConnected &&
+        !(target as HTMLButtonElement).disabled
+      ) {
+        target.focus();
+      }
+    });
+  }
+
+  function confirmPendingAction(): void {
+    if (pendingAction === null || confirming.current) {
+      return;
+    }
+    confirming.current = true;
+    const action = pendingAction;
+    setPendingAction(null);
+    if (action === "skip") {
+      onSkip();
+    } else {
+      onEnd();
+    }
+  }
+
+  const confirmationLabel =
+    pendingAction === "skip"
+      ? "跳过本题确认"
+      : pendingAction === "finish"
+        ? "结束本轮确认"
+        : "";
+
   return (
     <div className="answer-action-bar">
       <div className="answer-action-bar__navigation">
@@ -437,7 +501,12 @@ export function RoundAnswerActions({
           <button
             className="button button--quiet"
             type="button"
-            onClick={onSkip}
+            aria-haspopup="dialog"
+            aria-expanded={pendingAction === "skip"}
+            onPointerDown={rememberFocus}
+            onClick={(event) =>
+              openConfirmation("skip", event.currentTarget)
+            }
             disabled={skipDisabled}
           >
             {skipDisabled ? "正在跳过…" : "跳过本题"}
@@ -446,7 +515,12 @@ export function RoundAnswerActions({
         <button
           className="text-button text-button--danger"
           type="button"
-          onClick={onEnd}
+          aria-haspopup="dialog"
+          aria-expanded={pendingAction === "finish"}
+          onPointerDown={rememberFocus}
+          onClick={(event) =>
+            openConfirmation("finish", event.currentTarget)
+          }
           disabled={endDisabled}
         >
           结束本轮
@@ -465,6 +539,42 @@ export function RoundAnswerActions({
           </button>
         </div>
       ) : null}
+      {pendingAction !== null ? (
+        <div
+          className="answer-action-confirmation"
+          role="group"
+          aria-label={confirmationLabel}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              cancelConfirmation();
+            }
+          }}
+        >
+          <p>
+            {pendingAction === "skip"
+              ? "跳过本题后不能补答，当前草稿和本轮计时会保留。"
+              : "结束后将生成本轮复盘，当前草稿会留在本页。"}
+          </p>
+          <div className="answer-action-confirmation__buttons">
+            <button
+              className="button button--quiet"
+              type="button"
+              onClick={cancelConfirmation}
+            >
+              {pendingAction === "skip" ? "取消跳过本题" : "取消结束本轮"}
+            </button>
+            <button
+              className="button button--danger"
+              type="button"
+              ref={confirmButton}
+              onClick={confirmPendingAction}
+            >
+              {pendingAction === "skip" ? "确认跳过本题" : "确认结束本轮"}
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -475,6 +585,184 @@ function formatElapsed(milliseconds: number): string {
     seconds % 60
   ).padStart(2, "0")}`;
 }
+
+interface CommittedAnswerItem {
+  answer: RoundDetail["answers"][number];
+  label: string;
+  prompt: RoundDetail["prompts"][number];
+}
+
+export function committedAnswerItems(
+  round: Pick<RoundDetail, "answers" | "prompts">
+): CommittedAnswerItem[] {
+  const answersByPrompt = new Map(
+    round.answers.map((answer) => [answer.promptId, answer])
+  );
+  let questionNumber = 0;
+  let followUpNumber = 0;
+  const items: CommittedAnswerItem[] = [];
+
+  for (const prompt of [...round.prompts].sort(
+    (left, right) => left.ordinal - right.ordinal
+  )) {
+    const answer = answersByPrompt.get(prompt.id);
+    if (!answer) {
+      continue;
+    }
+    let label: string;
+    if (prompt.kind === "intro") {
+      label = "自我介绍";
+    } else if (prompt.kind === "follow_up") {
+      followUpNumber += 1;
+      label = `追问 ${followUpNumber}`;
+    } else {
+      questionNumber += 1;
+      label = `主问题 ${questionNumber}`;
+    }
+    items.push({ answer, label, prompt });
+  }
+
+  return items;
+}
+
+interface CommittedAnswerTabsProps {
+  answers: RoundDetail["answers"];
+  prompts: RoundDetail["prompts"];
+}
+
+export const CommittedAnswerTabs = memo(function CommittedAnswerTabs({
+  answers,
+  prompts
+}: CommittedAnswerTabsProps) {
+  const items = useMemo(
+    () => committedAnswerItems({ answers, prompts }),
+    [answers, prompts]
+  );
+  const [activeAnswerId, setActiveAnswerId] = useState(
+    () => items.at(-1)?.answer.id ?? ""
+  );
+  const previousAnswerCount = useRef(items.length);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    const previousCount = previousAnswerCount.current;
+    previousAnswerCount.current = items.length;
+    setActiveAnswerId((current) => {
+      if (items.some((item) => item.answer.id === current)) {
+        return items.length > previousCount
+          ? (items.at(-1)?.answer.id ?? current)
+          : current;
+      }
+      return items.at(-1)?.answer.id ?? "";
+    });
+  }, [items]);
+
+  const activeIndex = Math.max(
+    0,
+    items.findIndex((item) => item.answer.id === activeAnswerId)
+  );
+  const activeItem = items[activeIndex];
+
+  function selectTab(index: number): void {
+    const item = items[index];
+    if (!item) {
+      return;
+    }
+    setActiveAnswerId(item.answer.id);
+    tabRefs.current[index]?.focus();
+  }
+
+  function handleTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number
+  ): void {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + items.length) % items.length;
+    } else if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % items.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = items.length - 1;
+    }
+    if (nextIndex === null) {
+      return;
+    }
+    event.preventDefault();
+    selectTab(nextIndex);
+  }
+
+  if (!activeItem) {
+    return null;
+  }
+
+  const activeTabId = `committed-tab-${activeItem.answer.id}`;
+  const activePanelId = "committed-answer-panel";
+
+  return (
+    <section
+      className="committed-answers"
+      aria-labelledby="committed-answers-title"
+    >
+      <div className="committed-answers__heading">
+        <div>
+          <h3 id="committed-answers-title">已提交问答</h3>
+        </div>
+        <span>{items.length} 项</span>
+      </div>
+      <div
+        className="committed-answers__tabs"
+        role="tablist"
+        aria-label="已提交问答"
+      >
+        {items.map((item, index) => {
+          const selected = item.answer.id === activeItem.answer.id;
+          return (
+            <button
+              className={
+                selected
+                  ? "committed-answers__tab committed-answers__tab--active"
+                  : "committed-answers__tab"
+              }
+              type="button"
+              role="tab"
+              aria-controls={activePanelId}
+              aria-selected={selected}
+              id={`committed-tab-${item.answer.id}`}
+              key={item.answer.id}
+              onClick={() => selectTab(index)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
+              ref={(element) => {
+                tabRefs.current[index] = element;
+              }}
+              tabIndex={selected ? 0 : -1}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+      <div
+        className="committed-answers__panel"
+        id={activePanelId}
+        role="tabpanel"
+        aria-labelledby={activeTabId}
+        tabIndex={0}
+      >
+        <div className="committed-answers__meta">
+          <span>问题</span>
+          <span>{formatElapsed(activeItem.answer.elapsedMs)}</span>
+        </div>
+        <p className="committed-answers__question">
+          {activeItem.prompt.text}
+        </p>
+        <p className="committed-answers__answer-label">回答</p>
+        <p className="committed-answers__answer">{activeItem.answer.text}</p>
+      </div>
+    </section>
+  );
+});
 
 function nextId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
@@ -530,6 +818,7 @@ function RoundSession({
     "idle" | "loading" | "playing"
   >("idle");
   const [readingError, setReadingError] = useState("");
+  const actionInFlight = useRef(false);
   const roundTransition = useRef(0);
   const requestIds = useRef(new Map<string, string>());
   const anchor = useRef({ elapsedMs: 0, at: Date.now() });
@@ -770,9 +1059,10 @@ function RoundSession({
     label: string,
     operation: () => Promise<RoundDetail>
   ): Promise<boolean> {
-    if (round === null || busyAction !== "") {
+    if (round === null || busyAction !== "" || actionInFlight.current) {
       return false;
     }
+    actionInFlight.current = true;
     const transition = ++roundTransition.current;
     setBusyAction(key);
     setActionError("");
@@ -813,6 +1103,7 @@ function RoundSession({
       }
       return false;
     } finally {
+      actionInFlight.current = false;
       if (transition === roundTransition.current) {
         setBusyAction("");
       }
@@ -897,16 +1188,14 @@ function RoundSession({
   }
 
   function finishRound(): void {
-    if (
-      round !== null &&
-      window.confirm("结束本轮并保留当前回答？")
-    ) {
-      void runAction("finish", "结束本轮", () =>
-        controlRound(round.id, "finish", {
-          requestId: stableRequestId("finish", "finish-round")
-        })
-      );
+    if (round === null) {
+      return;
     }
+    void runAction("finish", "结束本轮", () =>
+      controlRound(round.id, "finish", {
+        requestId: stableRequestId("finish", "finish-round")
+      })
+    );
   }
 
   if (round === null) {
@@ -1008,9 +1297,9 @@ function RoundSession({
             : `本轮使用简历 v${round.versionNotice.currentVersionNumber}，上一轮为 v${round.versionNotice.previousVersionNumber}。`}
         </p>
       ) : null}
-      {reminderDue ? (
+      {reminderDue && round.roundKind === "formal" && round.status !== "ended" ? (
         <p className="round-reminder" role="status">
-          本轮已进行约 60 分钟。可以收尾，也可以继续作答。
+          本轮已达到 60 分钟。系统会在至少答过 5 道主问题后收尾，你也可以手动结束。
         </p>
       ) : null}
       {actionError ? (
@@ -1263,6 +1552,7 @@ function RoundSession({
               />
             ) : null}
             <RoundAnswerActions
+              key={"actions-" + (currentPrompt?.id ?? round.id)}
               canSubmit={
                 answerMode === "text" &&
                 canRespond &&
@@ -1292,21 +1582,12 @@ function RoundSession({
         </>
       )}
 
-      <details className="round-history">
-        <summary>已提交内容</summary>
-        {round.answers.length === 0 ? (
-          <p className="empty-note">还没有已提交回答。</p>
-        ) : (
-          <ol>
-            {round.answers.map((item) => (
-              <li key={item.id}>
-                <p>{item.text}</p>
-                <span>{formatElapsed(item.elapsedMs)}</span>
-              </li>
-            ))}
-          </ol>
-        )}
-      </details>
+      {round.status === "ended" ? null : (
+        <CommittedAnswerTabs
+          answers={round.answers}
+          prompts={round.prompts}
+        />
+      )}
     </section>
   );
 }

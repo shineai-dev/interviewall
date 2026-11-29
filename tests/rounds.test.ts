@@ -261,6 +261,174 @@ class AdvancingModel extends DeterministicModel {
   }
 }
 
+class FormalCompletionModel implements ModelGateway {
+  readonly calls: ModelCompletionRequest[] = [];
+
+  constructor(
+    private readonly options: {
+      duplicateQuestion?: boolean;
+      followUpsPerTopic?: number;
+      topicCount?: number;
+    } = {}
+  ) {}
+
+  async complete(input: ModelCompletionRequest): Promise<string> {
+    this.calls.push(input);
+    const context = JSON.parse(
+      input.messages[1]?.content ?? "{}"
+    ) as {
+      answers?: Array<{
+        id: string;
+        text: string;
+        topicId: string | null;
+      }>;
+      currentTopicId?: string;
+      prompts?: Array<{
+        kind: string;
+        text: string;
+        topicId: string | null;
+      }>;
+      reportTopicStates?: Array<{
+        id: string;
+        status: string;
+      }>;
+      task?: string;
+    };
+
+    if (input.purpose === "intro" && context.task === "interview_intro") {
+      return JSON.stringify({ text: GENERATED_INTRO, version: 1 });
+    }
+
+    if (input.purpose === "plan" && context.task === "interview_plan") {
+      const topicCount = this.options.topicCount ?? 2;
+      return JSON.stringify({
+        version: 1,
+        topics: Array.from({ length: topicCount }, (_, index) => ({
+          id: `topic_${index + 1}`,
+          title: `计划主题 ${index + 1}`,
+          objective: `说明第 ${index + 1} 个岗位相关场景`
+        }))
+      });
+    }
+
+    if (input.purpose === "report" && context.task === "interview_report") {
+      return JSON.stringify({
+        version: 1,
+        introduction: {
+          strengths: ["回答围绕岗位场景展开。"],
+          improvements: ["继续补充可验证结果。"],
+          evidence: []
+        },
+        learningPlan: [
+          {
+            id: "expanded-plan",
+            lookAt: "回看扩展主题的原始回答",
+            practice: "用两分钟重讲一个完整场景",
+            priority: 1,
+            title: "补齐扩展主题",
+            verify: "能说明动作、取舍和结果",
+            wording: "我会先说明目标和约束，再说明验证结果。"
+          }
+        ],
+        questions: (context.reportTopicStates ?? []).map((topic) => {
+          const answer = (context.answers ?? []).find(
+            (candidate) => candidate.topicId === topic.id
+          );
+          const evidence =
+            topic.status === "answered" && answer
+              ? [
+                  {
+                    answerId: answer.id,
+                    end: answer.text.length,
+                    quote: answer.text,
+                    start: 0
+                  }
+                ]
+              : [];
+          return {
+            dimensions:
+              topic.status === "answered"
+                ? [
+                    {
+                      evidence,
+                      id: "technical_accuracy",
+                      reason: "回答说明了具体动作。",
+                      score: 4
+                    },
+                    {
+                      evidence,
+                      id: "depth_tradeoffs",
+                      reason: "回答包含可继续深挖的取舍。",
+                      score: 4
+                    }
+                  ]
+                : [],
+            evidence,
+            gaps:
+              topic.status === "answered" ? [] : ["该主题尚未形成完整回答。"],
+            improvements:
+              topic.status === "answered"
+                ? ["补充恢复验证的具体指标。"]
+                : ["按目标、动作、取舍和验证重讲。"],
+            referenceAnswer:
+              topic.status === "skipped"
+                ? "按目标、动作、取舍和验证重讲。"
+                : null,
+            score: topic.status === "answered" ? 4 : null,
+            strengths:
+              topic.status === "answered" ? ["说明了具体动作。"] : [],
+            topicId: topic.id
+          };
+        })
+      });
+    }
+
+    if (input.purpose !== "question" || !context.currentTopicId) {
+      throw new Error(`Unexpected purpose: ${input.purpose}`);
+    }
+
+    const topicPrompts = (context.prompts ?? []).filter(
+      (prompt) => prompt.topicId === context.currentTopicId
+    );
+    const followUps = topicPrompts.filter(
+      (prompt) => prompt.kind === "follow_up"
+    ).length;
+    const followUpsPerTopic = this.options.followUpsPerTopic ?? 0;
+    const hasMainQuestion = topicPrompts.some(
+      (prompt) => prompt.kind === "question"
+    );
+    if (hasMainQuestion && followUps < followUpsPerTopic) {
+      return JSON.stringify({
+        version: 1,
+        action: "ask",
+        topicId: context.currentTopicId,
+        kind: "follow_up",
+        followUpNumber: followUps + 1,
+        text: `围绕 ${context.currentTopicId} 的追问 ${followUps + 1}。`
+      });
+    }
+
+    if (hasMainQuestion) {
+      return JSON.stringify({ version: 1, action: "complete" });
+    }
+
+    const mainNumber =
+      (context.prompts ?? []).filter(
+        (prompt) => prompt.kind === "question"
+      ).length + 1;
+    return JSON.stringify({
+      version: 1,
+      action: "ask",
+      topicId: context.currentTopicId,
+      kind: "question",
+      followUpNumber: 0,
+      text: this.options.duplicateQuestion
+        ? "请说明准备重复生成的主问题。"
+        : `请说明第 ${mainNumber} 道互不重复的主问题。`
+    });
+  }
+}
+
 const servers = new Set<LocalServer>();
 const directories: string[] = [];
 
@@ -458,6 +626,64 @@ async function answerPrompt(
   });
 }
 
+async function answerAndRead(
+  port: number,
+  round: RoundDetail,
+  text: string
+): Promise<RoundDetail> {
+  const response = await answerPrompt(port, round, text);
+  expect(response.status, response.body).toBe(200);
+  return JSON.parse(response.body) as RoundDetail;
+}
+
+async function skipAndRead(
+  port: number,
+  round: RoundDetail
+): Promise<RoundDetail> {
+  const promptId = round.currentPrompt?.id;
+  if (!promptId) {
+    throw new Error("round has no current prompt");
+  }
+  const response = await callJson<RoundDetail>(port, {
+    path: `/api/rounds/${round.id}/prompts/${promptId}/skip`,
+    body: {
+      requestId: nextRequestId("skip")
+    } satisfies SkipRequest
+  });
+  expect(response.status, JSON.stringify(response.data)).toBe(200);
+  return response.data;
+}
+
+async function startFormalCompletionRound(
+  model: FormalCompletionModel,
+  clock: { value: number },
+  requestedDataDir?: string
+): Promise<{
+  dataDir: string;
+  interview: Interview;
+  port: number;
+  round: RoundDetail;
+  server: LocalServer;
+}> {
+  const dataDir = requestedDataDir ?? (await createWorkspace());
+  const server = await startWorkspace(dataDir, {
+    modelGateway: model,
+    now: () => clock.value
+  });
+  const port = Number(new URL(server.origin).port);
+  const resume = await createResume(port);
+  const interview = await createInterview(port, resume.id);
+  const started = await startRound(port, interview.id);
+  const round = await answerAndRead(
+    port,
+    started,
+    "我有八年合成系统稳定性经验。"
+  );
+  expect(round.status).toBe("awaiting_answer");
+  expect(round.currentPrompt?.kind).toBe("question");
+  return { dataDir, interview, port, round, server };
+}
+
 async function showCurrentPrompt(
   port: number,
   round: RoundDetail
@@ -622,6 +848,323 @@ describe("interviews and recoverable rounds", () => {
     });
     expect(advanced.status).toBe(200);
     expect(advanced.data.status).toBe("awaiting_answer");
+  });
+
+  it("continues with supplemental topics after the initial plan is exhausted", async () => {
+    const clock = { value: 1_000 };
+    const model = new FormalCompletionModel({ topicCount: 1 });
+    const { port, round } = await startFormalCompletionRound(model, clock);
+
+    clock.value = 3_602_000;
+    const continued = await answerAndRead(
+      port,
+      round,
+      "我通过黄金指标判断恢复完成。"
+    );
+
+    expect(continued.status).toBe("awaiting_answer");
+    expect(continued.plan?.topics).toHaveLength(2);
+    expect(continued.plan?.topics[1]).toMatchObject({
+      title: "补充考察 1"
+    });
+    expect(continued.currentPrompt).toMatchObject({
+      kind: "question",
+      status: "awaiting"
+    });
+  });
+
+  it("does not end after five main answers before 60 effective minutes", async () => {
+    const clock = { value: 1_000 };
+    const model = new FormalCompletionModel({ topicCount: 1 });
+    const { port, round: started } = await startFormalCompletionRound(
+      model,
+      clock
+    );
+    let round = started;
+
+    for (let index = 1; index <= 5; index += 1) {
+      clock.value += 10_000;
+      round = await answerAndRead(
+        port,
+        round,
+        `第 ${index} 道主问题的合成回答。`
+      );
+    }
+
+    expect(round.status).toBe("awaiting_answer");
+    expect(round.timing.roundElapsedMs).toBeLessThan(3_600_000);
+    expect(
+      round.prompts.filter(
+        (prompt) => prompt.kind === "question" && prompt.status === "answered"
+      )
+    ).toHaveLength(5);
+    expect(round.plan?.topics).toHaveLength(6);
+  });
+
+  it("ends a formal round at 60 effective minutes after five main answers", async () => {
+    const clock = { value: 1_000 };
+    const model = new FormalCompletionModel({ topicCount: 1 });
+    const { port, round: started } = await startFormalCompletionRound(
+      model,
+      clock
+    );
+    let round = started;
+
+    for (let index = 1; index <= 4; index += 1) {
+      clock.value += 10_000;
+      round = await answerAndRead(
+        port,
+        round,
+        `第 ${index} 道主问题的合成回答。`
+      );
+    }
+    clock.value = 3_602_000;
+    round = await answerAndRead(
+      port,
+      round,
+      "第 5 道主问题的合成回答。"
+    );
+
+    expect(round.status).toBe("ended");
+    expect(round.currentPrompt).toBeNull();
+    expect(round.timing.roundElapsedMs).toBeGreaterThanOrEqual(3_600_000);
+    expect(
+      round.prompts.filter(
+        (prompt) => prompt.kind === "question" && prompt.status === "answered"
+      )
+    ).toHaveLength(5);
+  });
+
+  it("does not count a skipped main question toward automatic completion", async () => {
+    const clock = { value: 1_000 };
+    const model = new FormalCompletionModel({ topicCount: 2 });
+    const { port, round: started } = await startFormalCompletionRound(
+      model,
+      clock
+    );
+    const firstAnswered = await answerAndRead(
+      port,
+      started,
+      "第一道主问题的合成回答。"
+    );
+
+    clock.value = 3_602_000;
+    const afterSkip = await skipAndRead(port, firstAnswered);
+
+    expect(afterSkip.status).toBe("awaiting_answer");
+    expect(afterSkip.plan?.topics).toHaveLength(3);
+    expect(afterSkip.prompts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "question",
+          status: "skipped"
+        })
+      ])
+    );
+    expect(
+      afterSkip.prompts.filter(
+        (prompt) => prompt.kind === "question" && prompt.status === "answered"
+      )
+    ).toHaveLength(1);
+  });
+
+  it("does not count the introduction or follow-ups as main questions", async () => {
+    const clock = { value: 1_000 };
+    const model = new FormalCompletionModel({
+      followUpsPerTopic: 1,
+      topicCount: 1
+    });
+    const { port, round: started } = await startFormalCompletionRound(
+      model,
+      clock
+    );
+    clock.value = 3_602_000;
+    const followUp = await answerAndRead(
+      port,
+      started,
+      "第一道主问题的合成回答。"
+    );
+    expect(followUp.currentPrompt?.kind).toBe("follow_up");
+    const continued = await answerAndRead(
+      port,
+      followUp,
+      "唯一的合成追问回答。"
+    );
+
+    expect(continued.status).toBe("awaiting_answer");
+    expect(continued.plan?.topics).toHaveLength(2);
+    expect(continued.answers).toHaveLength(3);
+    expect(
+      continued.prompts.filter(
+        (prompt) => prompt.kind === "question" && prompt.status === "answered"
+      )
+    ).toHaveLength(1);
+  });
+
+  it("excludes paused time from automatic formal completion", async () => {
+    const clock = { value: 1_000 };
+    const model = new FormalCompletionModel({ topicCount: 1 });
+    const { port, round: started } = await startFormalCompletionRound(
+      model,
+      clock
+    );
+
+    clock.value = 1_801_000;
+    const paused = await callJson<RoundDetail>(port, {
+      path: `/api/rounds/${started.id}/pause`,
+      body: {
+        requestId: nextRequestId("pause-formal-completion")
+      } satisfies RoundControlRequest
+    });
+    expect(paused.status).toBe(200);
+    clock.value = 3_602_000;
+    const resumed = await callJson<RoundDetail>(port, {
+      path: `/api/rounds/${started.id}/resume`,
+      body: {
+        requestId: nextRequestId("resume-formal-completion")
+      } satisfies RoundControlRequest
+    });
+    expect(resumed.status).toBe(200);
+
+    let round = resumed.data;
+    for (let index = 1; index <= 5; index += 1) {
+      round = await answerAndRead(
+        port,
+        round,
+        `暂停测试的第 ${index} 道主问题回答。`
+      );
+    }
+
+    expect(round.status).toBe("awaiting_answer");
+    expect(round.timing.pausedMs).toBeGreaterThanOrEqual(1_800_000);
+    expect(round.timing.roundElapsedMs).toBeLessThan(3_600_000);
+  });
+
+  it("rejects a duplicate generated question", async () => {
+    const clock = { value: 1_000 };
+    const model = new FormalCompletionModel({
+      duplicateQuestion: true,
+      topicCount: 2
+    });
+    const { port, round } = await startFormalCompletionRound(model, clock);
+
+    const afterAnswer = await answerAndRead(
+      port,
+      round,
+      "重复问题测试的合成回答。"
+    );
+
+    expect(afterAnswer.status).toBe("needs_retry");
+    expect(afterAnswer.currentPrompt).toBeNull();
+    expect(
+      afterAnswer.prompts.filter((prompt) => prompt.kind === "question")
+    ).toHaveLength(1);
+  });
+
+  it("rejects a fourth follow-up", async () => {
+    const clock = { value: 1_000 };
+    const model = new FormalCompletionModel({
+      followUpsPerTopic: 4,
+      topicCount: 1
+    });
+    const { port, round: started } = await startFormalCompletionRound(
+      model,
+      clock
+    );
+    let round = started;
+    for (let index = 1; index <= 4; index += 1) {
+      round = await answerAndRead(
+        port,
+        round,
+        `追问测试的第 ${index} 次回答。`
+      );
+    }
+
+    expect(round.status).toBe("needs_retry");
+    expect(
+      round.prompts.filter((prompt) => prompt.kind === "follow_up")
+    ).toHaveLength(3);
+  });
+
+  it("restores and retests a formal round with more than six topics", async () => {
+    const clock = { value: 1_000 };
+    const dataDir = await createWorkspace();
+    const firstModel = new FormalCompletionModel({ topicCount: 2 });
+    const first = await startFormalCompletionRound(
+      firstModel,
+      clock,
+      dataDir
+    );
+    let round = await skipAndRead(first.port, first.round);
+    clock.value = 3_602_000;
+    round = await skipAndRead(first.port, round);
+
+    for (let index = 1; index <= 5; index += 1) {
+      round = await answerAndRead(
+        first.port,
+        round,
+        `扩展主题轮次的第 ${index} 道主问题回答。`
+      );
+    }
+
+    expect(round.status).toBe("ended");
+    expect(round.plan?.topics).toHaveLength(7);
+    const expandedTopic = round.plan?.topics[6];
+    expect(expandedTopic).toBeDefined();
+    const report = await callJson<{
+      report?: { questions: Array<{ topicId: string }> };
+      status: string;
+    }>(first.port, {
+      path: `/api/rounds/${round.id}/report`,
+      body: {
+        requestId: nextRequestId("expanded-topic-report")
+      }
+    });
+    expect(report.status).toBe(200);
+    expect(report.data.status, JSON.stringify(report.data)).toBe("ready");
+    expect(report.data.report?.questions).toHaveLength(7);
+    expect(report.data.report?.questions[6]?.topicId).toBe(
+      expandedTopic!.id
+    );
+    await stopWorkspace(first.server);
+
+    const secondModel = new FormalCompletionModel({ topicCount: 1 });
+    const second = await startWorkspace(dataDir, {
+      modelGateway: secondModel,
+      now: () => clock.value
+    });
+    const secondPort = Number(new URL(second.origin).port);
+    const recovered = await readRound(secondPort, round.id);
+    expect(recovered.plan?.topics).toHaveLength(7);
+    expect(recovered.plan?.topics[6]?.id).toBe(expandedTopic!.id);
+
+    const retest = await callJson<RoundDetail>(secondPort, {
+      path: `/api/rounds/${recovered.id}/retest`,
+      body: {
+        parentRoundId: recovered.id,
+        questionIds: [expandedTopic!.id],
+        requestId: nextRequestId("expanded-topic-retest"),
+        route: {
+          connectionId: "expanded-retest",
+          model: "expanded-retest-model"
+        }
+      }
+    });
+    expect(retest.status, JSON.stringify(retest.data)).toBe(200);
+    expect(retest.data.plan?.topics).toEqual([
+      expect.objectContaining({ id: expandedTopic!.id })
+    ]);
+    expect(retest.data.currentPrompt?.topicId).toBe(expandedTopic!.id);
+
+    const endedRetest = await answerAndRead(
+      secondPort,
+      retest.data,
+      "专项重练只覆盖选择的主问题。"
+    );
+    expect(endedRetest.status).toBe("ended");
+    expect(
+      endedRetest.prompts.filter((prompt) => prompt.kind === "intro")
+    ).toHaveLength(0);
   });
 
   it("keeps an existing round on v1 and starts the next formal round from archived v2", async () => {

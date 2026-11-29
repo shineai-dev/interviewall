@@ -70,7 +70,9 @@ test("creates and resumes a one-question-at-a-time interview", async ({
   expect(agentDraftPayload?.apiKey).toBeUndefined();
 
   await page.getByRole("tab", { name: "面试" }).click();
-  await expect(page.getByRole("heading", { name: "面试" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "面试", exact: true })
+  ).toBeVisible();
   await page.getByRole("tab", { name: "简历" }).click();
 
   await page.getByRole("button", { name: "开始模拟" }).click();
@@ -136,6 +138,77 @@ test("creates and resumes a one-question-at-a-time interview", async ({
   );
   await page.unroute(answerRequest);
 
+  const committedAnswers = page.getByRole("tablist", {
+    name: "已提交问答"
+  });
+  const activeCommittedAnswer = page.getByRole("tabpanel");
+  await expect(committedAnswers).toBeVisible();
+  await expect(activeCommittedAnswer).toHaveCount(1);
+  await expect(
+    committedAnswers.getByRole("tab", { name: "自我介绍" })
+  ).toBeVisible();
+  await expect(activeCommittedAnswer).toContainText(
+    "请用一分钟介绍最相关的项目、职责和结果。"
+  );
+  await expect(activeCommittedAnswer).toContainText(
+    "八年合成交易系统 SRE 经验，主导容量治理和故障演练。"
+  );
+
+  await page
+    .getByLabel("回答")
+    .fill("我先说明容量取舍，再用错误率验证结果。");
+  await page.getByRole("button", { name: "提交回答" }).click();
+  await expect(page.getByTestId("interview-question")).toContainText(
+    "你如何验证结果，而不只是完成动作？"
+  );
+  await expect(
+    committedAnswers.getByRole("tab", { name: "主问题 1" })
+  ).toBeVisible();
+
+  await page
+    .getByLabel("回答")
+    .fill("我连续观察十分钟，并以恢复指标作为停止条件。");
+  await page.getByRole("button", { name: "提交回答" }).click();
+  await expect(page.getByTestId("interview-question")).toContainText(
+    "跨团队推进"
+  );
+  await expect(
+    committedAnswers.getByRole("tab", { name: "追问 1" })
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(activeCommittedAnswer).toHaveCount(1);
+  await expect(activeCommittedAnswer).toContainText(
+    "你如何验证结果，而不只是完成动作？"
+  );
+  await expect(activeCommittedAnswer).toContainText(
+    "我连续观察十分钟，并以恢复指标作为停止条件。"
+  );
+
+  await committedAnswers.getByRole("tab", { name: "自我介绍" }).click();
+  await expect(activeCommittedAnswer).toHaveCount(1);
+  await expect(activeCommittedAnswer).toContainText(
+    "请用一分钟介绍最相关的项目、职责和结果。"
+  );
+  await expect(activeCommittedAnswer).toContainText(
+    "八年合成交易系统 SRE 经验，主导容量治理和故障演练。"
+  );
+  await expect(activeCommittedAnswer).not.toContainText(
+    "我连续观察十分钟，并以恢复指标作为停止条件。"
+  );
+
+  await committedAnswers.getByRole("tab", { name: "主问题 1" }).click();
+  await expect(activeCommittedAnswer).toHaveCount(1);
+  await expect(activeCommittedAnswer).toContainText("故障处置");
+  await expect(activeCommittedAnswer).toContainText(
+    "我先说明容量取舍，再用错误率验证结果。"
+  );
+  await expect(activeCommittedAnswer).not.toContainText(
+    "八年合成交易系统 SRE 经验，主导容量治理和故障演练。"
+  );
+  await page.keyboard.press("ArrowRight");
+  await expect(
+    committedAnswers.getByRole("tab", { name: "追问 1" })
+  ).toHaveAttribute("aria-selected", "true");
+
   await page.getByRole("button", { name: "暂停计时" }).focus();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("button", { name: "继续计时" })).toBeVisible();
@@ -143,11 +216,16 @@ test("creates and resumes a one-question-at-a-time interview", async ({
   await expect(page.getByRole("button", { name: "继续计时" })).toBeVisible();
   await page.getByRole("button", { name: "继续计时" }).click();
 
-  await page.getByRole("button", { name: "跳过本题" }).click();
-  await expect(page.getByTestId("interview-question")).toContainText(
-    "跨团队推进"
-  );
-  await expect(page.getByText("主问题")).toBeVisible();
+  await expect(page.getByText("主问题", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: "结束本轮" }).click();
+  await page.getByRole("button", { name: "确认结束本轮" }).click();
+  await expect(page.getByRole("heading", { name: "本轮复盘" })).toBeVisible({
+    timeout: 20_000
+  });
+  await expect(
+    page.getByRole("tablist", { name: "已提交问答" })
+  ).toHaveCount(0);
 });
 
 test("switches to a working route after generation fails", async ({
@@ -283,9 +361,11 @@ test("starts the next formal round on the same interview and latest resume", asy
     )
   ).toBeVisible();
 
-  page.once("dialog", (dialog) => void dialog.accept());
   await page.getByRole("button", { name: "结束本轮" }).click();
-  await expect(page.getByRole("heading", { name: "本轮复盘" })).toBeVisible();
+  await page.getByRole("button", { name: "确认结束本轮" }).click();
+  await expect(page.getByRole("heading", { name: "本轮复盘" })).toBeVisible({
+    timeout: 20_000
+  });
 
   await page.getByRole("tab", { name: "简历" }).click();
   const editor = page.getByLabel("简历 Markdown 正文");

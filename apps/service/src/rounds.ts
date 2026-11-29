@@ -51,6 +51,8 @@ const GENERATION_LEASE_MS = 120_000;
 const OPENING_GENERATION_MAX_ATTEMPTS = 2;
 const OPENING_GENERATION_RETRY_ERROR = "MODEL_OPENING_RETRY";
 const OPENING_GENERATION_FALLBACK_ERROR = "MODEL_OPENING_FALLBACK";
+const FORMAL_ROUND_MIN_EFFECTIVE_MS = 60 * 60 * 1_000;
+const FORMAL_ROUND_MIN_MAIN_QUESTIONS = 5;
 
 interface ReceiptRow {
   request_hash: string;
@@ -442,6 +444,13 @@ function parseQuestion(raw: string): InterviewQuestionModelOutput {
     followUpNumber: parsed.followUpNumber,
     text: parsed.text.trim()
   };
+}
+
+function normalizeQuestionText(value: string): string {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s，。！？；：、,.!?;:'"“”‘’（）()【】\[\]—_-]/gu, "");
 }
 
 function mapPrompt(
@@ -2077,57 +2086,59 @@ export class RoundStore {
           this.ownerId
         );
 
-      const stage = prompt.kind === "intro" ? "plan" : "question";
-      const topicId = prompt.kind === "intro" ? null : prompt.topic_id;
-      database
-        .prepare(`
-          INSERT INTO round_generation_jobs (
-            round_id,
-            owner_id,
+      if (!this.endFormalRoundIfReady(database, roundId, now)) {
+        const stage = prompt.kind === "intro" ? "plan" : "question";
+        const topicId = prompt.kind === "intro" ? null : prompt.topic_id;
+        database
+          .prepare(`
+            INSERT INTO round_generation_jobs (
+              round_id,
+              owner_id,
+              stage,
+              status,
+              topic_id,
+              after_prompt_id,
+              request_id,
+              token,
+              attempt,
+              last_error,
+              updated_at
+            )
+            VALUES (?, ?, ?, 'pending', ?, ?, ?, NULL, 0, NULL, ?)
+            ON CONFLICT(round_id) DO UPDATE SET
+              stage = excluded.stage,
+              status = 'pending',
+              topic_id = excluded.topic_id,
+              after_prompt_id = excluded.after_prompt_id,
+              request_id = excluded.request_id,
+              token = NULL,
+              attempt = 0,
+              last_error = NULL,
+              updated_at = excluded.updated_at
+          `)
+          .run(
+            roundId,
+            this.ownerId,
             stage,
-            status,
-            topic_id,
-            after_prompt_id,
-            request_id,
-            token,
-            attempt,
-            last_error,
-            updated_at
-          )
-          VALUES (?, ?, ?, 'pending', ?, ?, ?, NULL, 0, NULL, ?)
-          ON CONFLICT(round_id) DO UPDATE SET
-            stage = excluded.stage,
-            status = 'pending',
-            topic_id = excluded.topic_id,
-            after_prompt_id = excluded.after_prompt_id,
-            request_id = excluded.request_id,
-            token = NULL,
-            attempt = 0,
-            last_error = NULL,
-            updated_at = excluded.updated_at
-        `)
-        .run(
-          roundId,
-          this.ownerId,
-          stage,
-          topicId,
-          promptId,
-          `generation_${this.newId()}`,
-          now
-        );
+            topicId,
+            promptId,
+            `generation_${this.newId()}`,
+            now
+          );
 
-      database
-        .prepare(`
-          UPDATE interview_rounds
-          SET
-            status = 'generating',
-            paused_from_status = NULL,
-            current_prompt_id = NULL,
-            state_version = state_version + 1,
-            updated_at = ?
-          WHERE id = ? AND owner_id = ?
-        `)
-        .run(now, roundId, this.ownerId);
+        database
+          .prepare(`
+            UPDATE interview_rounds
+            SET
+              status = 'generating',
+              paused_from_status = NULL,
+              current_prompt_id = NULL,
+              state_version = state_version + 1,
+              updated_at = ?
+            WHERE id = ? AND owner_id = ?
+          `)
+          .run(now, roundId, this.ownerId);
+      }
 
       const detail = this.readDetail(database, roundId);
       this.writeReceipt(
@@ -2277,7 +2288,9 @@ export class RoundStore {
         | { id: string; ordinal: number }
         | undefined;
 
-      if (nextTopic) {
+      if (this.endFormalRoundIfReady(database, roundId, now)) {
+        // Automatic completion takes precedence over the next planned topic.
+      } else if (nextTopic) {
         database
           .prepare(`
             INSERT INTO round_generation_jobs (
@@ -2329,6 +2342,8 @@ export class RoundStore {
             WHERE id = ? AND owner_id = ?
           `)
           .run(now, roundId, this.ownerId);
+      } else if (round.round_type === "formal") {
+        this.scheduleSupplementalQuestion(database, roundId, now);
       } else {
         database
           .prepare(`
@@ -3381,6 +3396,156 @@ export class RoundStore {
     });
   }
 
+  private endFormalRoundIfReady(
+    database: LocalDatabase["connection"],
+    roundId: string,
+    now: number
+  ): boolean {
+    const round = this.requireRound(database, roundId);
+    if (round.round_type !== "formal" || round.timing_started_at === null) {
+      return false;
+    }
+    const mainQuestionCount = database
+      .prepare(`
+        SELECT COUNT(*) AS value
+        FROM round_prompts AS prompt
+        JOIN round_answers AS answer
+          ON answer.prompt_id = prompt.id
+         AND answer.owner_id = prompt.owner_id
+        WHERE prompt.round_id = ?
+          AND prompt.owner_id = ?
+          AND prompt.kind = 'question'
+          AND prompt.status = 'answered'
+      `)
+      .get(roundId, this.ownerId) as { value: number };
+    const effectiveElapsedMs = roundElapsedMs(
+      round.timing_started_at,
+      round.ended_at,
+      round.paused_total_ms,
+      round.paused_at,
+      now
+    );
+    if (
+      mainQuestionCount.value < FORMAL_ROUND_MIN_MAIN_QUESTIONS ||
+      effectiveElapsedMs < FORMAL_ROUND_MIN_EFFECTIVE_MS
+    ) {
+      return false;
+    }
+
+    database
+      .prepare(`
+        UPDATE round_generation_jobs
+        SET
+          status = 'cancelled',
+          token = NULL,
+          owner_instance_id = NULL,
+          lease_expires_at = NULL,
+          last_error = NULL,
+          updated_at = ?
+        WHERE round_id = ? AND owner_id = ?
+          AND status IN ('pending', 'in_flight', 'failed')
+      `)
+      .run(now, roundId, this.ownerId);
+    database
+      .prepare(`
+        UPDATE interview_rounds
+        SET
+          status = 'ended',
+          paused_from_status = NULL,
+          current_prompt_id = NULL,
+          ended_at = ?,
+          paused_at = NULL,
+          state_version = state_version + 1,
+          updated_at = ?
+        WHERE id = ? AND owner_id = ?
+      `)
+      .run(now, now, roundId, this.ownerId);
+    return true;
+  }
+
+  private scheduleSupplementalQuestion(
+    database: LocalDatabase["connection"],
+    roundId: string,
+    now: number
+  ): void {
+    const topics = this.readTopics(database, roundId);
+    const supplementalNumber =
+      topics.filter((topic) => topic.title.startsWith("补充考察 ")).length + 1;
+    const topicId = `topic_supplemental_${this.newId()}`;
+    database
+      .prepare(`
+        INSERT INTO round_topics (
+          id,
+          owner_id,
+          round_id,
+          ordinal,
+          title,
+          objective,
+          created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        topicId,
+        this.ownerId,
+        roundId,
+        (topics.at(-1)?.ordinal ?? 0) + 1,
+        `补充考察 ${supplementalNumber}`,
+        "从简历、自我介绍和已有问答中选择一个尚未覆盖的新场景，提出不重复的新问题。",
+        now
+      );
+    database
+      .prepare(`
+        INSERT INTO round_generation_jobs (
+          round_id,
+          owner_id,
+          stage,
+          status,
+          topic_id,
+          after_prompt_id,
+          request_id,
+          token,
+          owner_instance_id,
+          lease_expires_at,
+          attempt,
+          last_error,
+          updated_at
+        )
+        VALUES (?, ?, 'question', 'pending', ?, NULL, ?, NULL, NULL, NULL, 0, NULL, ?)
+        ON CONFLICT(round_id) DO UPDATE SET
+          stage = 'question',
+          status = 'pending',
+          topic_id = excluded.topic_id,
+          after_prompt_id = NULL,
+          request_id = excluded.request_id,
+          token = NULL,
+          owner_instance_id = NULL,
+          lease_expires_at = NULL,
+          attempt = 0,
+          last_error = NULL,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        roundId,
+        this.ownerId,
+        topicId,
+        `generation_${this.newId()}`,
+        now
+      );
+    database
+      .prepare(`
+        UPDATE interview_rounds
+        SET
+          status = 'generating',
+          paused_from_status = NULL,
+          current_prompt_id = NULL,
+          state_version = state_version + 1,
+          updated_at = ?
+        WHERE id = ? AND owner_id = ?
+      `)
+      .run(now, roundId, this.ownerId);
+  }
+
   private commitQuestion(
     roundId: string,
     token: string,
@@ -3429,6 +3594,9 @@ export class RoundStore {
             "Cannot complete a topic before its main prompt exists"
           );
         }
+        if (this.endFormalRoundIfReady(database, roundId, now)) {
+          return false;
+        }
         const topics = this.readTopics(database, roundId);
         const currentIndex = topics.findIndex(
           (topic) => topic.id === job.topic_id
@@ -3457,6 +3625,11 @@ export class RoundStore {
               roundId,
               this.ownerId
             );
+          return true;
+        }
+
+        if (round.round_type === "formal") {
+          this.scheduleSupplementalQuestion(database, roundId, now);
           return true;
         }
 
@@ -3496,6 +3669,17 @@ export class RoundStore {
       const expectedKind = nonSkipped.length === 0 ? "question" : "follow_up";
       if (output.kind !== expectedKind) {
         throw new ModelOutputError("Question kind does not match topic state");
+      }
+      const normalizedOutput = normalizeQuestionText(output.text);
+      const repeatedQuestion = this.readPrompts(database, roundId).some(
+        (prompt) =>
+          prompt.kind !== "intro" &&
+          normalizeQuestionText(prompt.text) === normalizedOutput
+      );
+      if (repeatedQuestion) {
+        throw new ModelOutputError(
+          "Question must not repeat an existing prompt"
+        );
       }
       const previousFollowUps = topicPrompts.filter(
         (prompt) => prompt.kind === "follow_up"

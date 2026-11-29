@@ -19,6 +19,7 @@ import {
   installMediaCaptureProbe,
   waitForCapturedMedia
 } from "./media-capture.js";
+import { confirmRoundAction } from "./round-actions.js";
 
 const baseURL = `http://127.0.0.1:${process.env.INTERVIEWALL_E2E_PORT ?? 4199}`;
 const asrText = "这是由桌面端到端验收转写替身返回的合成回答。";
@@ -202,7 +203,7 @@ async function startRoundInWeb(page: Page, role: string): Promise<string> {
 }
 
 async function recordAudio(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "语音回答" }).click();
+  await page.getByRole("button", { name: "语音回答", exact: true }).click();
   await installMediaCaptureProbe(page);
   await page.getByRole("button", { name: "开始录音" }).click();
   await expect(page.getByText("录音中")).toBeVisible();
@@ -293,8 +294,7 @@ async function waitForReport(
 async function finishRound(page: Page): Promise<void> {
   const finish = page.getByRole("button", { name: "结束本轮" });
   await expect(finish).toBeEnabled();
-  page.once("dialog", (dialog) => void dialog.accept());
-  await finish.click();
+  await confirmRoundAction(page, "结束本轮");
   await expect(page.getByText("报告已就绪")).toBeVisible({
     timeout: 20_000
   });
@@ -445,7 +445,7 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
       "请用一分钟介绍最相关的项目、职责和结果。"
     )
   ).toBeVisible();
-  await desktop.page.getByRole("button", { name: "语音回答" }).click();
+  await desktop.page.getByRole("button", { name: "语音回答", exact: true }).click();
   const retry = desktop.page.getByRole("button", { name: "重试同一录音" });
   await expect(retry).toBeEnabled();
   expect(wavPayloads).toHaveLength(1);
@@ -490,7 +490,7 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
     desktop.page.getByTestId("interview-question")
   ).toContainText("验证结果");
   await desktop.page
-    .getByLabel("回答")
+    .getByRole("textbox", { name: "回答", exact: true })
     .fill("我用恢复指标连续观察十分钟，并用回滚边界验证结果。");
   await desktop.page.getByRole("button", { name: "提交回答" }).click();
   await expect(desktop.page.getByTestId("interview-question")).toContainText(
@@ -587,12 +587,12 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
 
   await web.goto(secondRoundUrl);
   await web
-    .getByLabel("回答")
+    .getByRole("textbox", { name: "回答", exact: true })
     .fill("第二轮合成的自我介绍，确认跨端版本切换。");
   await web.getByRole("button", { name: "提交回答" }).click();
   await expect(web.getByTestId("interview-question")).toContainText("容量治理");
   await web
-    .getByLabel("回答")
+    .getByRole("textbox", { name: "回答", exact: true })
     .fill("第二轮合成回答，说明容量治理和恢复验证。");
   await web.getByRole("button", { name: "提交回答" }).click();
   await finishRound(web);
@@ -618,12 +618,12 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
   ).toBeVisible();
   await expect(web.getByTestId("interview-question")).toContainText("故障处置");
   await web
-    .getByLabel("回答")
+    .getByRole("textbox", { name: "回答", exact: true })
     .fill("我先对齐共同目标，再拆解故障处置分歧。");
   await web.getByRole("button", { name: "提交回答" }).click();
   await expect(web.getByTestId("interview-question")).toContainText("验证结果");
   await web
-    .getByLabel("回答")
+    .getByRole("textbox", { name: "回答", exact: true })
     .fill("我们以错误率和延迟恢复作为共同完成条件。");
   await web.getByRole("button", { name: "提交回答" }).click();
   await expect(web.getByText("报告已就绪")).toBeVisible({
