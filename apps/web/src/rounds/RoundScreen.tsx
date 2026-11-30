@@ -19,6 +19,7 @@ import {
   advanceRound,
   answerPrompt,
   controlRound,
+  deleteRound,
   readRound,
   showPrompt,
   skipPrompt,
@@ -32,7 +33,9 @@ export { shouldSubmitAnswerOnKeyDown } from "./interaction.js";
 interface RoundScreenProps {
   roundId: string;
   focusTopicId?: string;
+  onDeleted: (parentRoundId: string | null) => void;
   onOpenRound: (roundId: string) => void;
+  onStartNextRound: (round: RoundDetail) => void;
   onBack: () => void;
   onOpenSettings: () => void;
 }
@@ -793,7 +796,9 @@ export function RoundScreen(props: RoundScreenProps) {
 function RoundSession({
   roundId,
   focusTopicId,
+  onDeleted,
   onOpenRound,
+  onStartNextRound,
   onBack,
   onOpenSettings
 }: RoundScreenProps) {
@@ -818,7 +823,15 @@ function RoundSession({
     "idle" | "loading" | "playing"
   >("idle");
   const [readingError, setReadingError] = useState("");
+  const [deleteConfirmationOpen, setDeleteConfirmationOpen] =
+    useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [deletingRound, setDeletingRound] = useState(false);
   const actionInFlight = useRef(false);
+  const deleteInFlight = useRef(false);
+  const deleteRequestId = useRef<string | null>(null);
+  const deleteConfirmButton = useRef<HTMLButtonElement | null>(null);
+  const deleteTrigger = useRef<HTMLButtonElement | null>(null);
   const roundTransition = useRef(0);
   const requestIds = useRef(new Map<string, string>());
   const anchor = useRef({ elapsedMs: 0, at: Date.now() });
@@ -830,6 +843,12 @@ function RoundSession({
       onEnded: () => setReadingState("idle")
     });
   }
+
+  useEffect(() => {
+    if (deleteConfirmationOpen) {
+      deleteConfirmButton.current?.focus();
+    }
+  }, [deleteConfirmationOpen, deletingRound]);
 
   function stableRequestId(key: string, prefix: string): string {
     const existing = requestIds.current.get(key);
@@ -1198,6 +1217,63 @@ function RoundSession({
     );
   }
 
+  function openDeleteConfirmation(
+    trigger: HTMLButtonElement
+  ): void {
+    deleteTrigger.current = trigger;
+    if (deleteError) {
+      setDeleteError("");
+    }
+    deleteInFlight.current = false;
+    deleteRequestId.current ??= nextId("delete-round");
+    setDeleteConfirmationOpen(true);
+  }
+
+  function cancelDeleteConfirmation(): void {
+    const trigger = deleteTrigger.current;
+    setDeleteConfirmationOpen(false);
+    setDeleteError("");
+    window.requestAnimationFrame(() => {
+      if (trigger?.isConnected) {
+        trigger.focus();
+      }
+    });
+  }
+
+  async function confirmDeleteRound(): Promise<void> {
+    if (
+      round === null ||
+      deletingRound ||
+      deleteInFlight.current
+    ) {
+      return;
+    }
+    deleteInFlight.current = true;
+    setDeletingRound(true);
+    setDeleteError("");
+    try {
+      await deleteRound(
+        round.id,
+        {
+          requestId:
+            deleteRequestId.current ?? nextId("delete-round")
+        }
+      );
+      onDeleted(round.parentRoundId);
+    } catch (error) {
+      setDeleteError(
+        `删除本轮失败：` +
+          (error instanceof Error
+            ? error.message
+            : "未知错误") +
+          "。当前轮次和记录未改变，请稍后重试。"
+      );
+    } finally {
+      deleteInFlight.current = false;
+      setDeletingRound(false);
+    }
+  }
+
   if (round === null) {
     return (
       <section className="round-page">
@@ -1287,8 +1363,61 @@ function RoundSession({
           <button className="text-button" type="button" onClick={onBack}>
             返回
           </button>
+          <button
+            className="text-button text-button--danger"
+            type="button"
+            aria-expanded={deleteConfirmationOpen}
+            onClick={(event) =>
+              openDeleteConfirmation(event.currentTarget)
+            }
+          >
+            删除本轮
+          </button>
         </div>
       </header>
+
+      {deleteConfirmationOpen ? (
+        <section
+          className="destructive-confirmation"
+          role="group"
+          aria-label="删除本轮确认"
+        >
+          <div>
+            <strong>
+              {round.roundKind === "retest"
+                ? "删除本次重练？"
+                : `删除第 ${round.formalNumber} 轮？`}
+            </strong>
+            <p>
+              正式轮会同时删除它的重练；重练只删除自己，正式轮会保留。已经保存的简历版本会保留，此操作不能撤销。
+            </p>
+            {deleteError ? (
+              <p className="destructive-confirmation__error" role="alert">
+                {deleteError}
+              </p>
+            ) : null}
+          </div>
+          <div className="destructive-confirmation__actions">
+            <button
+              className="button button--quiet"
+              type="button"
+              onClick={cancelDeleteConfirmation}
+              disabled={deletingRound}
+            >
+              取消删除本轮
+            </button>
+            <button
+              className="button button--danger"
+              type="button"
+              ref={deleteConfirmButton}
+              onClick={() => void confirmDeleteRound()}
+              disabled={deletingRound}
+            >
+              {deletingRound ? "正在删除…" : "确认删除本轮"}
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       {round.versionNotice.updated ? (
         <p className="round-version-note" role="status">
@@ -1325,6 +1454,7 @@ function RoundSession({
           round={round}
           onOpenRound={onOpenRound}
           onOpenSettings={onOpenSettings}
+          onStartNextRound={onStartNextRound}
         />
       ) : round.status === "needs_retry" ? (
         <section className="retry-panel" aria-labelledby="retry-title">

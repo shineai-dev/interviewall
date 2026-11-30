@@ -13,7 +13,15 @@ import {
   writeFile
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve
+} from "node:path";
 import { promisify } from "node:util";
 
 import type {
@@ -27,6 +35,7 @@ import type {
   VoiceSettings
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
+import { startExternalTaskWatch } from "./external-task-watch.js";
 import {
   SpeechError,
   type LocalSpeechConfig,
@@ -68,6 +77,9 @@ const AUDIO_EXTENSIONS: Record<string, string> = {
   "audio/mpeg": ".mp3",
   "audio/mp3": ".mp3"
 };
+const ALLOWED_AUDIO_FILE_EXTENSIONS = new Set(
+  Object.values(AUDIO_EXTENSIONS)
+);
 
 const SYSTEM_SPEECH_SCRIPT = String.raw`
 param(
@@ -181,6 +193,28 @@ interface PreparedVoiceAnswer {
 interface AudioDeletionTarget {
   id: string;
   fileName: string | null;
+}
+
+export interface AudioFileRemovalCandidate {
+  draftId: string;
+  fileName: string;
+}
+
+export interface AudioFileRemovalSkipped
+  extends AudioFileRemovalCandidate {
+  reason:
+    | "draft_not_found"
+    | "binding_mismatch"
+    | "extension_not_allowed"
+    | "path_not_owned"
+    | "still_referenced"
+    | "file_missing"
+    | "unlink_failed";
+}
+
+export interface AudioFileRemovalResult {
+  removed: AudioFileRemovalCandidate[];
+  skipped: AudioFileRemovalSkipped[];
 }
 
 export interface VoiceDraftStoreOptions {
@@ -1122,6 +1156,95 @@ export class VoiceDraftStore {
     await this.sweepOrphanAudio();
   }
 
+  cancelTranscriptions(draftIds: readonly string[]): void {
+    for (const draftId of draftIds) {
+      this.transcriptionControllers.get(draftId)?.abort();
+    }
+  }
+
+  async removeAudioFiles(
+    candidates: ReadonlyArray<AudioFileRemovalCandidate>
+  ): Promise<AudioFileRemovalResult> {
+    const result: AudioFileRemovalResult = {
+      removed: [],
+      skipped: []
+    };
+    if (candidates.length === 0) {
+      return result;
+    }
+
+    const uniqueCandidates = [
+      ...new Map(
+        candidates.map((candidate) => [
+          `${candidate.draftId}\0${candidate.fileName}`,
+          candidate
+        ])
+      ).values()
+    ];
+    const otherReference = this.database.connection.prepare(
+      "SELECT 1 FROM voice_drafts WHERE audio_file_name = ? AND id <> ? LIMIT 1"
+    );
+    for (const candidate of uniqueCandidates) {
+      const reason = this.#audioRemovalValidationReason(candidate);
+      if (reason) {
+        result.skipped.push({ ...candidate, reason });
+        continue;
+      }
+      let audioDirectory: string | undefined;
+      try {
+        audioDirectory = await this.resolveOwnedAudioDirectory();
+      } catch (error) {
+        result.skipped.push({
+          ...candidate,
+          reason:
+            error instanceof Error &&
+            "code" in error &&
+            error.code === "ENOENT"
+              ? "file_missing"
+              : "path_not_owned"
+        });
+        continue;
+      }
+      if (!audioDirectory) {
+        result.skipped.push({ ...candidate, reason: "path_not_owned" });
+        continue;
+      }
+      const audioPath = resolve(audioDirectory, candidate.fileName);
+      if (
+        dirname(audioPath) !== audioDirectory ||
+        basename(audioPath) !== candidate.fileName
+      ) {
+        result.skipped.push({ ...candidate, reason: "path_not_owned" });
+        continue;
+      }
+
+      try {
+        const checkedDirectory = await this.resolveOwnedAudioDirectory();
+        if (checkedDirectory !== audioDirectory) {
+          result.skipped.push({ ...candidate, reason: "path_not_owned" });
+          continue;
+        }
+        if (otherReference.get(candidate.fileName, candidate.draftId)) {
+          result.skipped.push({ ...candidate, reason: "still_referenced" });
+          continue;
+        }
+        await unlink(audioPath);
+        result.removed.push(candidate);
+      } catch (error) {
+        result.skipped.push({
+          ...candidate,
+          reason:
+            error instanceof Error &&
+            "code" in error &&
+            error.code === "ENOENT"
+              ? "file_missing"
+              : "unlink_failed"
+        });
+      }
+    }
+    return result;
+  }
+
   async close(): Promise<void> {
     if (this.closed) {
       return;
@@ -1502,7 +1625,7 @@ export class VoiceDraftStore {
     this.transcriptionControllers.set(draftId, controller);
     const operation = this.runTranscription(
       draftId,
-      controller.signal
+      controller
     ).finally(() => {
       this.activeTranscriptions.delete(draftId);
       this.transcriptionControllers.delete(draftId);
@@ -1789,9 +1912,19 @@ export class VoiceDraftStore {
     await Promise.all(
       rows.map(async (row) => {
         this.transcriptionControllers.get(row.id)?.abort();
-        try {
-          await this.removeAudio(row.audio_file_name);
-        } catch {
+        if (!row.audio_file_name) {
+          return;
+        }
+        const removal = await this.removeAudioFiles([
+          {
+            draftId: row.id,
+            fileName: row.audio_file_name
+          }
+        ]);
+        const completed =
+          removal.removed.length === 1 ||
+          removal.skipped.some((item) => item.reason === "file_missing");
+        if (!completed) {
           return;
         }
         this.database.transaction((database) => {
@@ -1914,8 +2047,9 @@ export class VoiceDraftStore {
 
   private async runTranscription(
     draftId: string,
-    signal: AbortSignal
+    controller: AbortController
   ): Promise<VoiceDraft> {
+    const signal = controller.signal;
     await this.cleanupExpired();
     const initial = this.requireDraft(this.database.connection, draftId);
     if (
@@ -1990,6 +2124,14 @@ export class VoiceDraftStore {
       return initial.revision + 1;
     });
 
+    const watch = startExternalTaskWatch({
+      controller,
+      database: this.database.connection,
+      ownerId: this.ownerId,
+      resource: "voice",
+      resourceId: draftId,
+      token: transcriptionToken
+    });
     try {
       let transcript: string;
       let provider: string | null = null;
@@ -2001,7 +2143,9 @@ export class VoiceDraftStore {
         const result = await this.speech.transcribe(
           audio,
           initial.content_type,
-          signal
+          signal,
+          undefined,
+          watch.assertActive
         );
         transcript = result.value;
         provider = result.provider;
@@ -2123,6 +2267,8 @@ export class VoiceDraftStore {
         message,
         { currentDraft: mapDraft(this.requireDraft(this.database.connection, draftId)) }
       );
+    } finally {
+      watch.stop();
     }
   }
 
@@ -2230,27 +2376,39 @@ export class VoiceDraftStore {
     return Math.min(now, Math.max(0, Math.floor(value)));
   }
 
-  private async removeAudio(fileName: string | null): Promise<void> {
-    if (!fileName) {
-      return;
+  #audioRemovalValidationReason(
+    candidate: AudioFileRemovalCandidate
+  ): AudioFileRemovalSkipped["reason"] | undefined {
+    if (
+      typeof candidate.draftId !== "string" ||
+      candidate.draftId.length === 0 ||
+      candidate.draftId.includes("\0") ||
+      candidate.draftId.includes("/") ||
+      candidate.draftId.includes("\\")
+    ) {
+      return "draft_not_found";
     }
-    try {
-      const audioDirectory = await this.resolveOwnedAudioDirectory();
-      if (!audioDirectory) {
-        throw new Error("The voice audio directory is outside the workspace binding");
-      }
-      await unlink(join(audioDirectory, fileName));
-    } catch (error) {
-      if (
-        !(
-          error instanceof Error &&
-          "code" in error &&
-          error.code === "ENOENT"
-        )
-      ) {
-        throw error;
-      }
+    if (
+      typeof candidate.fileName !== "string" ||
+      candidate.fileName.length === 0 ||
+      candidate.fileName.includes("\0") ||
+      candidate.fileName.includes("/") ||
+      candidate.fileName.includes("\\") ||
+      isAbsolute(candidate.fileName) ||
+      basename(candidate.fileName) !== candidate.fileName
+    ) {
+      return "path_not_owned";
     }
+    const extension = extname(candidate.fileName);
+    if (!ALLOWED_AUDIO_FILE_EXTENSIONS.has(extension)) {
+      return "extension_not_allowed";
+    }
+    if (
+      candidate.fileName !== `${candidate.draftId}${extension}`
+    ) {
+      return "binding_mismatch";
+    }
+    return undefined;
   }
 }
 

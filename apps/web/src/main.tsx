@@ -4,7 +4,8 @@ import { createRoot } from "react-dom/client";
 import type {
   HealthResponse,
   Interview,
-  ResumeSummary
+  ResumeSummary,
+  RoundDetail
 } from "../../../packages/contracts/src/index.js";
 import { InterviewCreate } from "./interviews/InterviewCreate.js";
 import { InterviewList } from "./interviews/InterviewList.js";
@@ -13,6 +14,7 @@ import { RoundScreen } from "./rounds/RoundScreen.js";
 import { ResumeLibrary } from "./resumes/ResumeLibrary.js";
 import { listResumes } from "./resumes/api.js";
 import { SettingsPage } from "./settings/SettingsPage.js";
+import { WorkspaceApiError } from "./settings/api.js";
 import "./styles.css";
 
 type ConnectionState =
@@ -143,7 +145,11 @@ function App() {
           setSelectedInterview(interview);
         }
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted && error instanceof WorkspaceApiError && error.status === 404) {
+          navigate("/interviews");
+        }
+      });
     return () => controller.abort();
   }, [route, selectedInterview]);
 
@@ -281,8 +287,21 @@ function App() {
         <RoundScreen
           roundId={route.roundId}
           focusTopicId={route.focusTopicId}
+          onDeleted={(parentRoundId) =>
+            navigate(
+              parentRoundId
+                ? `/rounds/${encodeURIComponent(parentRoundId)}`
+                : "/interviews"
+            )
+          }
           onOpenRound={(roundId) =>
             navigate(`/rounds/${encodeURIComponent(roundId)}`)
+          }
+          onStartNextRound={(round: RoundDetail) =>
+            navigate(
+              `/new/${encodeURIComponent(round.resumeVersion.resumeId)}/` +
+                encodeURIComponent(round.interviewId)
+            )
           }
           onBack={() => navigate("/interviews")}
           onOpenSettings={() => navigate("/settings")}

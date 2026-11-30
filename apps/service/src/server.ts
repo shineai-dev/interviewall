@@ -23,6 +23,7 @@ import {
   type ApiHandler
 } from "./http.js";
 import { createInterviewStore } from "./interviews.js";
+import { createDeletionStore } from "./deletions.js";
 import { createOptimizationStore } from "./optimization.js";
 import { createResumeStore } from "./resumes.js";
 import { createRoundStore } from "./rounds.js";
@@ -289,6 +290,14 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       }
     );
     stopStores.unshift(() => optimization.close());
+    const deletions = createDeletionStore(database, {
+      ownerId: LOCAL_OWNER_ID,
+      rounds,
+      reports,
+      optimization,
+      voiceDrafts,
+      now: options.now
+    });
     const apiHandler = createApiHandler({
       workspaceId: workspace.id,
       database,
@@ -297,6 +306,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       rounds,
       reports,
       optimization,
+      deletions,
       voiceDrafts,
       voiceSettings,
       speech,

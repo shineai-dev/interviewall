@@ -13,6 +13,7 @@ import {
   type CreateOptimizationDraftRequest,
   type CreateResumeRequest,
   type CreateInterviewRequest,
+  type DeleteResourceRequest,
   type HealthResponse,
   type InterviewListResponse,
   type CheckProviderConnectionRequest,
@@ -41,6 +42,10 @@ import {
   InterviewServiceError,
   type InterviewStore
 } from "./interviews.js";
+import {
+  DeletionServiceError,
+  type DeletionStore
+} from "./deletions.js";
 import {
   ResumeServiceError,
   type ResumeStore
@@ -108,6 +113,7 @@ export interface ApiHandlerContext {
   rounds: RoundStore;
   reports: ReportStore;
   optimization: OptimizationStore;
+  deletions: DeletionStore;
   voiceDrafts: VoiceDraftStore;
   voiceSettings: VoiceSettingsStore;
   providerSettings: ProviderSettingsService;
@@ -367,6 +373,13 @@ function withServiceErrors<T>(operation: () => T): T {
         error.details
       );
     }
+    if (error instanceof DeletionServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message
+      );
+    }
     if (error instanceof RoundServiceError) {
       throw new ApiRequestError(
         error.status,
@@ -430,6 +443,13 @@ async function withServiceErrorsAsync<T>(
         error.code,
         error.message,
         error.details
+      );
+    }
+    if (error instanceof DeletionServiceError) {
+      throw new ApiRequestError(
+        error.status,
+        error.code,
+        error.message
       );
     }
     if (error instanceof RoundServiceError) {
@@ -928,6 +948,16 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
         return true;
       }
 
+      if ((request.method ?? "GET").toUpperCase() === "DELETE") {
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as DeleteResourceRequest;
+        const deleted = await withServiceErrorsAsync(() =>
+          context.deletions.deleteInterview(interviewId, requestBody)
+        );
+        sendJson(response, 200, deleted);
+        return true;
+      }
       assertMethod(request, "GET");
       const interview = withServiceErrors(() =>
         context.interviews.readInterview(interviewId)
@@ -1171,6 +1201,16 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
         }
       }
 
+      if ((request.method ?? "GET").toUpperCase() === "DELETE") {
+        const requestBody = readJsonObject(
+          body
+        ) as unknown as DeleteResourceRequest;
+        const deleted = await withServiceErrorsAsync(() =>
+          context.deletions.deleteRound(roundId, requestBody)
+        );
+        sendJson(response, 200, deleted);
+        return true;
+      }
       assertMethod(request, "GET");
       const detail = withServiceErrors(() =>
         context.rounds.readRound(roundId)

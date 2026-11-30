@@ -29,6 +29,7 @@ import type {
   SwitchRoundRouteRequest
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
+import { startExternalTaskWatch } from "./external-task-watch.js";
 import {
   buildInterviewIntroMessages,
   buildInterviewPlanMessages,
@@ -2758,6 +2759,12 @@ export class RoundStore {
     }
   }
 
+  cancelGeneration(roundIds: readonly string[]): void {
+    for (const roundId of roundIds) {
+      this.activeControllers.get(roundId)?.abort();
+    }
+  }
+
   private async closeInternal(): Promise<void> {
     this.closed = true;
     for (const controller of this.activeControllers.values()) {
@@ -2838,6 +2845,12 @@ export class RoundStore {
       } catch {
         this.activeControllers.delete(roundId);
         if (this.closed) {
+          return;
+        }
+        const round = this.database.transaction((database) =>
+          this.readRoundRow(database, roundId)
+        );
+        if (!round) {
           return;
         }
         if (this.isOpeningGeneration(claim.round)) {
@@ -2992,6 +3005,9 @@ export class RoundStore {
   }
 
   private async callModel(job: JobRow, round: RoundRow): Promise<string> {
+    if (job.token === null) {
+      throw new ModelOutputError("Generation job token is missing");
+    }
     const messages = this.buildModelMessages(job, round);
     const request: ModelCompletionRequest = {
       route: {
@@ -3005,7 +3021,20 @@ export class RoundStore {
     };
     const controller = new AbortController();
     this.activeControllers.set(round.id, controller);
-    return this.modelGateway.complete(request, controller.signal);
+    const watch = startExternalTaskWatch({
+      controller,
+      database: this.database.connection,
+      ownerId: this.ownerId,
+      resource: "round",
+      resourceId: round.id,
+      token: job.token
+    });
+    try {
+      return await this.modelGateway.complete(request, controller.signal);
+    } finally {
+      watch.stop();
+      this.activeControllers.delete(round.id);
+    }
   }
 
   private isOpeningGeneration(round: RoundRow): boolean {
@@ -3108,7 +3137,8 @@ export class RoundStore {
               database
                 .prepare(`
                   SELECT
-                    substr(prompt.text, 1, 240) AS prompt_text
+                    substr(prompt.text, 1, 240) AS prompt_text,
+                    substr(answer.text, 1, 480) AS answer_text
                   FROM round_prompts AS prompt
                   JOIN round_answers AS answer
                     ON answer.prompt_id = prompt.id
@@ -3119,6 +3149,8 @@ export class RoundStore {
                   WHERE previous.interview_id = ?
                     AND previous.id <> ?
                     AND previous.formal_number < ?
+                    AND previous.round_type = 'formal'
+                    AND previous.parent_round_id IS NULL
                     AND previous.owner_id = ?
                   ORDER BY previous.formal_number DESC, prompt.ordinal ASC
                   LIMIT 40
@@ -3196,6 +3228,7 @@ export class RoundStore {
         compensation: interview.compensation,
         history: history as Array<{
           prompt_text: string;
+          answer_text: string;
         }>,
         introAnswer: detail.answers.find(
           (answer) => answer.topicId === null
@@ -3760,7 +3793,10 @@ export class RoundStore {
   ): void {
     this.database.transaction((database) => {
       const now = readClock(this.now);
-      const round = this.requireRound(database, roundId);
+      const round = this.readRoundRow(database, roundId);
+      if (!round) {
+        return;
+      }
       const job = this.readJob(database, roundId);
       if (
         !job ||

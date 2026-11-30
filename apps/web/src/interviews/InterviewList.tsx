@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   Interview,
@@ -6,7 +6,7 @@ import type {
   RoundDetail
 } from "../../../../packages/contracts/src/index.js";
 import { Comparison } from "../reports/Comparison.js";
-import { listInterviews, listRounds } from "./api.js";
+import { deleteInterview, listInterviews, listRounds } from "./api.js";
 
 interface InterviewWithRounds {
   interview: Interview;
@@ -18,6 +18,14 @@ interface InterviewListProps {
   onOpenRound: (roundId: string) => void;
   onStartNextRound: (interview: Interview, resume: ResumeSummary) => void;
   onOpenResumes: () => void;
+}
+
+interface PendingInterviewDeletion {
+  error: string;
+  interviewId: string;
+  requestId: string;
+  role: string;
+  status: "confirming" | "deleting";
 }
 
 const STATUS_LABELS: Record<RoundDetail["status"], string> = {
@@ -76,6 +84,97 @@ export function InterviewList({
   const [comparisonInterviewId, setComparisonInterviewId] = useState<
     string | null
   >(null);
+  const [pendingDeletion, setPendingDeletion] =
+    useState<PendingInterviewDeletion | null>(null);
+  const deleteConfirmButton = useRef<HTMLButtonElement | null>(null);
+  const deleteTrigger = useRef<HTMLButtonElement | null>(null);
+  const deleteInFlight = useRef(false);
+
+  useEffect(() => {
+    if (pendingDeletion === null) {
+      return;
+    }
+    deleteConfirmButton.current?.focus();
+  }, [pendingDeletion?.interviewId, pendingDeletion?.status]);
+
+  function openDeletion(
+    interview: Interview,
+    trigger: HTMLButtonElement
+  ): void {
+    deleteTrigger.current = trigger;
+    deleteInFlight.current = false;
+    setPendingDeletion({
+      error: "",
+      interviewId: interview.id,
+      requestId: `delete-interview-${crypto.randomUUID()}`,
+      role: interview.role,
+      status: "confirming"
+    });
+  }
+
+  function cancelDeletion(): void {
+    const trigger = deleteTrigger.current;
+    setPendingDeletion(null);
+    window.requestAnimationFrame(() => {
+      if (trigger?.isConnected) {
+        trigger.focus();
+      }
+    });
+  }
+
+  async function confirmDeletion(): Promise<void> {
+    if (
+      pendingDeletion === null ||
+      pendingDeletion.status === "deleting" ||
+      deleteInFlight.current
+    ) {
+      return;
+    }
+    deleteInFlight.current = true;
+    setPendingDeletion((current) =>
+      current === null
+        ? null
+        : { ...current, error: "", status: "deleting" }
+    );
+    try {
+      await deleteInterview(
+        pendingDeletion.interviewId,
+        { requestId: pendingDeletion.requestId }
+      );
+      setState((current) =>
+        current.status === "ready"
+          ? {
+              interviews: current.interviews.filter(
+                ({ interview }) =>
+                  interview.id !== pendingDeletion.interviewId
+              ),
+              status: "ready"
+            }
+          : current
+      );
+      setComparisonInterviewId((current) =>
+        current === pendingDeletion.interviewId ? null : current
+      );
+      setPendingDeletion(null);
+    } catch (error) {
+      setPendingDeletion((current) =>
+        current === null
+          ? null
+          : {
+              ...current,
+              error:
+                `删除面试失败：` +
+                (error instanceof Error
+                  ? error.message
+                  : "未知错误") +
+                "。当前面试和记录未改变，请稍后重试。",
+              status: "confirming"
+            }
+      );
+    } finally {
+      deleteInFlight.current = false;
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -239,36 +338,86 @@ export function InterviewList({
                     ))}
                   </ol>
                 ) : null}
-                {groups.length > 0 || canStartNextRound ? (
-                  <div className="interview-card-actions">
-                    {groups.length > 0 ? (
+                <div className="interview-card-actions">
+                  {groups.length > 0 ? (
+                    <button
+                      className="button button--quiet"
+                      type="button"
+                      aria-expanded={
+                        comparisonInterviewId === interview.id
+                      }
+                      onClick={() =>
+                        setComparisonInterviewId((current) =>
+                          current === interview.id ? null : interview.id
+                        )
+                      }
+                    >
+                      {comparisonInterviewId === interview.id
+                        ? "收起多轮对比"
+                        : "多轮对比"}
+                    </button>
+                  ) : null}
+                  {canStartNextRound ? (
+                    <button
+                      className="button button--primary"
+                      type="button"
+                      onClick={() => onStartNextRound(interview, resume)}
+                    >
+                      开新一轮
+                    </button>
+                  ) : null}
+                  <button
+                    className="text-button text-button--danger"
+                    type="button"
+                    aria-expanded={
+                      pendingDeletion?.interviewId === interview.id
+                    }
+                    onClick={(event) =>
+                      openDeletion(interview, event.currentTarget)
+                    }
+                  >
+                    删除面试
+                  </button>
+                </div>
+                {pendingDeletion?.interviewId === interview.id ? (
+                  <section
+                    className="destructive-confirmation"
+                    role="group"
+                    aria-label="删除面试确认"
+                  >
+                    <div>
+                      <strong>删除“{pendingDeletion.role}”？</strong>
+                      <p>
+                        将删除整场面试的所有轮次和重练。已经保存的简历版本会保留，此操作不能撤销。
+                      </p>
+                      {pendingDeletion.error ? (
+                        <p className="destructive-confirmation__error" role="alert">
+                          {pendingDeletion.error}
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="destructive-confirmation__actions">
                       <button
                         className="button button--quiet"
                         type="button"
-                        aria-expanded={
-                          comparisonInterviewId === interview.id
-                        }
-                        onClick={() =>
-                          setComparisonInterviewId((current) =>
-                            current === interview.id ? null : interview.id
-                          )
-                        }
+                        onClick={cancelDeletion}
+                        disabled={pendingDeletion.status === "deleting"}
                       >
-                        {comparisonInterviewId === interview.id
-                          ? "收起多轮对比"
-                          : "多轮对比"}
+                        取消删除面试
                       </button>
-                    ) : null}
-                    {canStartNextRound ? (
                       <button
-                        className="button button--primary"
+                        className="button button--danger"
                         type="button"
-                        onClick={() => onStartNextRound(interview, resume)}
+                        ref={deleteConfirmButton}
+                        onClick={() => void confirmDeletion()}
+                        disabled={pendingDeletion.status === "deleting"}
                       >
-                        开新一轮
+                        {pendingDeletion.status === "deleting"
+                          ? "正在删除…"
+                          : "确认删除面试"}
                       </button>
-                    ) : null}
-                  </div>
+                    </div>
+                  </section>
                 ) : null}
                 {comparisonInterviewId === interview.id ? (
                   <Comparison

@@ -508,6 +508,7 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
     }).resumeVersion.versionNumber
   ).toBe(1);
 
+  await desktop.page.getByRole("tab", { name: "操作", exact: true }).click();
   await desktop.page
     .getByRole("button", { name: "根据本轮优化简历" })
     .click();
@@ -608,6 +609,7 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
 
   await web.goto(firstRoundUrl);
   await expect(web.getByText("报告已就绪")).toBeVisible();
+  await web.getByRole("tab", { name: "操作", exact: true }).click();
   await web
     .getByRole("checkbox", { name: "选择重练 故障处置" })
     .check();

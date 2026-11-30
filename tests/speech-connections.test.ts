@@ -113,6 +113,67 @@ test("cloud speech persists independent order, hides keys and respects explicit 
   db.close();
 });
 
+test("checks external task ownership before starting the next enabled ASR candidate", async () => {
+  const connection = new DatabaseSync(":memory:");
+  migrateDatabase(connection, 1);
+  const db = {
+    connection,
+    close: () => connection.close(),
+    transaction: <T>(op: Parameters<typeof runInTransaction<T>>[1]) =>
+      runInTransaction(connection, op)
+  };
+  const transcribe = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("rate limited"))
+    .mockResolvedValue("must not run");
+  const service = new SpeechConnections(db, new MemoryCredentialVault(), {
+    transcribe,
+    synthesize: vi.fn()
+  });
+  await service.save({
+    category: "asr",
+    enabled: false,
+    id: "local-default",
+    kind: "local",
+    name: "本机转写"
+  });
+  for (const name of ["主连接", "备用连接"]) {
+    await service.save({
+      category: "asr",
+      credentials: { apiKey: "synthetic" },
+      enabled: true,
+      kind: "groq",
+      name
+    });
+  }
+  const settings = service.settings();
+  service.order({
+    category: "asr",
+    fallback: true,
+    ids: settings.asr.connections.map((item) => item.id)
+  });
+  const controller = new AbortController();
+  const beforeCandidate = vi.fn(() => {
+    if (beforeCandidate.mock.calls.length === 2) {
+      controller.abort(new Error("synthetic external deletion"));
+    }
+    controller.signal.throwIfAborted();
+  });
+
+  await expect(
+    service.transcribe(
+      Buffer.from("audio"),
+      "audio/wav",
+      controller.signal,
+      undefined,
+      beforeCandidate
+    )
+  ).rejects.toThrow("synthetic external deletion");
+  expect(beforeCandidate).toHaveBeenCalledTimes(2);
+  expect(transcribe).toHaveBeenCalledTimes(1);
+  db.close();
+});
+
 test("local ASR is configurable, ordered, disabled, and dispatched through fallback", async () => {
   const connection = new DatabaseSync(":memory:");
   migrateDatabase(connection, 1);

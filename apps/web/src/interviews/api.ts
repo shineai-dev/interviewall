@@ -1,6 +1,9 @@
 import type {
   AnswerRequest,
   CreateInterviewRequest,
+  DeleteInterviewResponse,
+  DeleteResourceRequest,
+  DeleteRoundResponse,
   Interview,
   InterviewListResponse,
   RoundControlRequest,
@@ -65,6 +68,19 @@ export function readInterview(interviewId: string): Promise<Interview> {
   );
 }
 
+export function deleteInterview(
+  interviewId: string,
+  input: DeleteResourceRequest
+): Promise<DeleteInterviewResponse> {
+  return requestJson<DeleteInterviewResponse>(
+    `/api/interviews/${encodeURIComponent(interviewId)}`,
+    {
+      body: JSON.stringify(input),
+      method: "DELETE"
+    }
+  );
+}
+
 export function listRounds(interviewId: string): Promise<RoundListResponse> {
   return requestJson<RoundListResponse>(
     `/api/interviews/${encodeURIComponent(interviewId)}/rounds`
@@ -87,6 +103,19 @@ export function startRound(
 export function readRound(roundId: string): Promise<RoundDetail> {
   return requestJson<RoundDetail>(
     `/api/rounds/${encodeURIComponent(roundId)}`
+  );
+}
+
+export function deleteRound(
+  roundId: string,
+  input: DeleteResourceRequest
+): Promise<DeleteRoundResponse> {
+  return requestJson<DeleteRoundResponse>(
+    `/api/rounds/${encodeURIComponent(roundId)}`,
+    {
+      body: JSON.stringify(input),
+      method: "DELETE"
+    }
   );
 }
 

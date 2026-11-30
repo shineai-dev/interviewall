@@ -8,6 +8,7 @@ import type {
   AnswerRequest,
   CreateInterviewRequest,
   CreateResumeRequest,
+  DeleteRoundResponse,
   Interview,
   ModelCompletionRequest,
   ModelGateway,
@@ -55,12 +56,14 @@ class ScenarioModel implements ModelGateway {
   reportCalls = 0;
   failReportAttempts = 0;
   reportStarted!: Promise<void>;
+  reportAborted!: Promise<void>;
   releaseReport: (() => void) | undefined;
   holdReport = false;
   reportResolver:
     | ((context: ReportContext) => unknown)
     | undefined;
   private signalReportStarted: (() => void) | undefined;
+  private signalReportAborted: (() => void) | undefined;
 
   constructor(
     private readonly topics = [
@@ -98,6 +101,9 @@ class ScenarioModel implements ModelGateway {
   ) {
     this.reportStarted = new Promise((resolve) => {
       this.signalReportStarted = resolve;
+    });
+    this.reportAborted = new Promise((resolve) => {
+      this.signalReportAborted = resolve;
     });
   }
 
@@ -158,7 +164,10 @@ class ScenarioModel implements ModelGateway {
         this.releaseReport = resolve;
         signal.addEventListener(
           "abort",
-          () => reject(new Error("Synthetic report aborted")),
+          () => {
+            this.signalReportAborted?.();
+            reject(new Error("Synthetic report aborted"));
+          },
           { once: true }
         );
       });
@@ -1102,6 +1111,35 @@ describe("round reports", () => {
     expect(secondModel.reportCalls).toBe(1);
   });
 
+  it("aborts a held report when a second service deletes its round", async () => {
+    const dataDir = await createWorkspace();
+    const firstModel = new ScenarioModel();
+    firstModel.holdReport = true;
+    const firstServer = await startWorkspace(dataDir, firstModel);
+    const resume = await createResume(firstServer);
+    const interview = await createInterview(firstServer, resume.id);
+    const { round } = await createCoreRound(firstServer, interview.id);
+    await firstModel.reportStarted;
+    await waitForReport(firstServer, round.id, "generating");
+
+    const secondServer = await startWorkspace(dataDir, new ScenarioModel());
+    const deleted = await callJson<DeleteRoundResponse>(
+      secondServer,
+      "DELETE",
+      `/api/rounds/${round.id}`,
+      { requestId: nextRequestId("delete-held-report") }
+    );
+    expect(deleted.status).toBe(200);
+    await firstModel.reportAborted;
+
+    const missing = await callJson<{ error: { code: string } }>(
+      secondServer,
+      "GET",
+      `/api/rounds/${round.id}/report`
+    );
+    expect(missing.status).toBe(404);
+  });
+
   it("creates durable report state for an ended round missing a report row", async () => {
     const dataDir = await createWorkspace();
     const firstModel = new ScenarioModel();
@@ -1263,10 +1301,12 @@ describe("retests and bounded planning context", () => {
     );
     expect(savedResumeV3.status).toBe(200);
 
+    const childAnswerText =
+      "重练专用回答 RETEST_ONLY_HISTORY：先对齐共同目标，再拆解分歧并共同验证结果。";
     const answeredChild = await answerCurrent(
       workspace,
       child.data,
-      "我先对齐共同目标，再拆解分歧并共同验证结果。"
+      childAnswerText
     );
     const endedChild = await finishRound(workspace, answeredChild.id);
     expect(endedChild.status).toBe("ended");
@@ -1322,6 +1362,17 @@ describe("retests and bounded planning context", () => {
     expect(formalTwo.formalNumber).toBe(2);
     expect(formalTwo.roundKind).toBe("formal");
     expect(formalTwo.parentRoundId).toBeNull();
+    await answerCurrent(
+      workspace,
+      formalTwo,
+      "第三轮合成自我介绍，只描述正式轮材料。"
+    );
+    const formalTwoPlanCall = model.calls.filter(
+      (call) => call.purpose === "plan"
+    ).at(-1)!;
+    expect(formalTwoPlanCall.messages[1]!.content).not.toContain(
+      "RETEST_ONLY_HISTORY"
+    );
   });
 
   it("gives planning prior report summaries but leaves report scoring isolated to the current round", async () => {
@@ -1355,6 +1406,9 @@ describe("retests and bounded planning context", () => {
     expect(secondPlanCall.messages[0]!.content).toContain(
       "revisit some in a new scenario and vary old question wording"
     );
+    expect(secondPlanCall.messages[0]!.content).toContain(
+      "Use prior answer text as interview memory"
+    );
     expect(planningContext.reportSummaries).toEqual([
       expect.objectContaining({
         roundId: firstRound.id,
@@ -1366,10 +1420,12 @@ describe("retests and bounded planning context", () => {
         ])
       })
     ]);
-    expect(JSON.stringify(planningContext)).not.toContain(firstAnswerText);
+    expect(secondPlanCall.messages[1]!.content).toContain(firstAnswerText);
+    expect(secondPlanCall.messages[1]!.content).toContain("跨团队推进");
     expect(planningContext.history).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
+          answer_text: firstAnswerText,
           prompt_text: expect.stringContaining("请说明故障处置")
         })
       ])
@@ -1418,7 +1474,16 @@ describe("retests and bounded planning context", () => {
     );
     await skipCurrent(ignoreServer, ignored);
     const ignoredEnded = await finishRound(ignoreServer, ignored.id);
-    await waitForReport(ignoreServer, ignoredEnded.id, "ready");
+    const ignoredReport = await waitForReport(
+      ignoreServer,
+      ignoredEnded.id,
+      "ready"
+    );
+    const oldWeakTitle = ignoredReport.report?.questions.find(
+      (question: { status: string; title: string }) =>
+        question.status === "skipped"
+    )?.title;
+    expect(oldWeakTitle).toBeTruthy();
 
     const cleanRound = await startRound(ignoreServer, ignoreInterview.id, true);
     await answerCurrent(
@@ -1427,10 +1492,13 @@ describe("retests and bounded planning context", () => {
       "清空历史的自我介绍。"
     );
     const cleanPlanContext = ignoreModel.planContexts[1]!;
+    const cleanPlanCall = ignoreModel.calls.filter(
+      (call) => call.purpose === "plan"
+    )[1]!;
+    const cleanPlanPrompt = cleanPlanCall.messages[1]!.content;
     expect(cleanPlanContext.history).toEqual([]);
     expect(cleanPlanContext.reportSummaries).toEqual([]);
-    expect(JSON.stringify(cleanPlanContext)).not.toContain(
-      "MUST_NOT_ENTER_PLAN"
-    );
+    expect(cleanPlanPrompt).not.toContain("MUST_NOT_ENTER_PLAN");
+    expect(cleanPlanPrompt).not.toContain(oldWeakTitle!);
   });
 });

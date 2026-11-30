@@ -33,6 +33,7 @@ import {
   type StartRetestRequest
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
+import { startExternalTaskWatch } from "./external-task-watch.js";
 import {
   buildInterviewReportMessages,
   type InterviewReportContext
@@ -1249,6 +1250,12 @@ export class ReportStore {
     }
   }
 
+  cancelGeneration(roundIds: readonly string[]): void {
+    for (const roundId of roundIds) {
+      this.activeControllers.get(roundId)?.abort();
+    }
+  }
+
   private readReportRow(
     database: LocalDatabase["connection"],
     roundId: string
@@ -1403,6 +1410,14 @@ export class ReportStore {
     };
     const controller = new AbortController();
     this.activeControllers.set(roundId, controller);
+    const watch = startExternalTaskWatch({
+      controller,
+      database: this.database.connection,
+      ownerId: this.ownerId,
+      resource: "report",
+      resourceId: roundId,
+      token: claim.token
+    });
     let raw: string;
     try {
       raw = await this.modelGateway.complete(request, controller.signal);
@@ -1412,6 +1427,8 @@ export class ReportStore {
         this.recordFailure(roundId, claim.token);
       }
       return;
+    } finally {
+      watch.stop();
     }
     this.activeControllers.delete(roundId);
     if (this.closed) {

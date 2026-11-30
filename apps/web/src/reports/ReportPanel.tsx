@@ -1,4 +1,11 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent
+} from "react";
 
 import type {
   InterviewReport,
@@ -23,6 +30,7 @@ interface ReportPanelProps {
   round: RoundDetail;
   onOpenRound: (roundId: string) => void;
   onOpenSettings: () => void;
+  onStartNextRound: (round: RoundDetail) => void;
 }
 
 interface RetestMutationPayload {
@@ -30,6 +38,18 @@ interface RetestMutationPayload {
   questionIds: string[];
   route: Route;
 }
+
+type ReportModule = "overview" | "questions" | "learning" | "actions";
+
+const REPORT_MODULES: ReadonlyArray<{
+  id: ReportModule;
+  label: string;
+}> = [
+  { id: "overview", label: "总览" },
+  { id: "questions", label: "逐题" },
+  { id: "learning", label: "补习计划" },
+  { id: "actions", label: "操作" }
+];
 
 const QUESTION_STATUS: Record<ReportQuestion["status"], string> = {
   answered: "已答",
@@ -456,7 +476,8 @@ export function ReportPanel({
   focusTopicId,
   round,
   onOpenRound,
-  onOpenSettings
+  onOpenSettings,
+  onStartNextRound
 }: ReportPanelProps) {
   const [state, setState] = useState<
     | { status: "loading" }
@@ -485,6 +506,16 @@ export function ReportPanel({
     PendingMutation<RetestMutationPayload> | null
   >(initialPendingRetest);
   const [optimizationOpen, setOptimizationOpen] = useState(false);
+  const [introExpanded, setIntroExpanded] = useState(false);
+  const [activeModule, setActiveModule] = useState<ReportModule>(() =>
+    focusTopicId === undefined ? "overview" : "questions"
+  );
+  const [activeTopicId, setActiveTopicId] = useState(focusTopicId ?? "");
+  const [pendingQuestionFocus, setPendingQuestionFocus] = useState(
+    focusTopicId ?? ""
+  );
+  const moduleTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const questionTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const panelRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -534,6 +565,8 @@ export function ReportPanel({
 
   const pollingStatus =
     state.status === "loaded" ? state.value.status : null;
+  const loadedReport =
+    state.status === "loaded" ? state.value.report : null;
 
   useEffect(() => {
     if (
@@ -611,17 +644,41 @@ export function ReportPanel({
   }, [introActivation]);
 
   useEffect(() => {
+    if (loadedReport === null) {
+      return;
+    }
+    const focusedQuestion =
+      focusTopicId === undefined
+        ? undefined
+        : loadedReport.questions.find(
+            (question) => question.topicId === focusTopicId
+          );
+    if (focusedQuestion) {
+      setActiveModule("questions");
+      setActiveTopicId(focusedQuestion.topicId);
+      setPendingQuestionFocus(focusedQuestion.topicId);
+      return;
+    }
+    const fallbackTopicId = loadedReport.questions[0]?.topicId ?? "";
+    setActiveTopicId((current) =>
+      loadedReport.questions.some((question) => question.topicId === current)
+        ? current
+        : fallbackTopicId
+    );
+  }, [focusTopicId, loadedReport]);
+
+  useEffect(() => {
     if (
-      focusTopicId === undefined ||
-      state.status !== "loaded" ||
-      state.value.report === null ||
+      pendingQuestionFocus === "" ||
+      activeModule !== "questions" ||
+      activeTopicId !== pendingQuestionFocus ||
       panelRef.current === null
     ) {
       return;
     }
     const target = Array.from(
       panelRef.current.querySelectorAll<HTMLElement>("[data-topic-id]")
-    ).find((element) => element.dataset.topicId === focusTopicId);
+    ).find((element) => element.dataset.topicId === pendingQuestionFocus);
     if (target) {
       target.scrollIntoView({
         behavior: "smooth",
@@ -629,8 +686,14 @@ export function ReportPanel({
         inline: "nearest"
       });
       target.focus({ preventScroll: true });
+      setPendingQuestionFocus("");
     }
-  }, [focusTopicId, state]);
+  }, [
+    activeModule,
+    activeTopicId,
+    loadedReport,
+    pendingQuestionFocus
+  ]);
 
   const routeOptions = useMemo(
     () =>
@@ -753,6 +816,88 @@ export function ReportPanel({
     });
   }
 
+  const activeQuestion =
+    report?.questions.find(
+      (question) => question.topicId === activeTopicId
+    ) ??
+    report?.questions[0] ??
+    null;
+  const activeModuleIndex = REPORT_MODULES.findIndex(
+    (item) => item.id === activeModule
+  );
+  const activeQuestionIndex =
+    activeQuestion === null
+      ? -1
+      : (report?.questions.findIndex(
+          (question) => question.topicId === activeQuestion.topicId
+        ) ?? -1);
+
+  function selectModule(index: number): void {
+    const module = REPORT_MODULES[index];
+    if (!module) {
+      return;
+    }
+    setActiveModule(module.id);
+    moduleTabRefs.current[index]?.focus();
+  }
+
+  function handleModuleTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number
+  ): void {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowLeft") {
+      nextIndex =
+        (index - 1 + REPORT_MODULES.length) % REPORT_MODULES.length;
+    } else if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % REPORT_MODULES.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = REPORT_MODULES.length - 1;
+    }
+    if (nextIndex === null) {
+      return;
+    }
+    event.preventDefault();
+    selectModule(nextIndex);
+  }
+
+  function selectQuestion(index: number): void {
+    const question = report?.questions[index];
+    if (!question) {
+      return;
+    }
+    setActiveTopicId(question.topicId);
+    setPendingQuestionFocus("");
+    questionTabRefs.current[index]?.focus();
+  }
+
+  function handleQuestionTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number
+  ): void {
+    if (!report || report.questions.length === 0) {
+      return;
+    }
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowLeft") {
+      nextIndex =
+        (index - 1 + report.questions.length) % report.questions.length;
+    } else if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % report.questions.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = report.questions.length - 1;
+    }
+    if (nextIndex === null) {
+      return;
+    }
+    event.preventDefault();
+    selectQuestion(nextIndex);
+  }
+
   return (
     <section
       className="report-panel"
@@ -817,275 +962,437 @@ export function ReportPanel({
 
       {report ? (
         <>
-          <dl className="report-stats">
-            <div>
-              <dt>已答主问题均分</dt>
-              <dd>{formatScore(report.summary.averageScore)}</dd>
-            </div>
-            <div>
-              <dt>
-                {report.summary.coverage.plannedTopics === null
-                  ? "覆盖率待定"
-                  : `覆盖率 ${report.summary.coverage.scoredQuestions} / ${report.summary.coverage.plannedTopics}`}
-              </dt>
-              <dd>
-                {report.summary.coverage.ratio === null
-                  ? "待定"
-                  : `${Math.round(report.summary.coverage.ratio * 100)}%`}
-              </dd>
-            </div>
-            <div>
-              <dt>实际评估模型</dt>
-              <dd className="report-model-name">
-                {report.model.assessmentModel.model}
-              </dd>
-            </div>
-          </dl>
-
-          <section className="report-optimization">
-            <div>
-              <p className="section-kicker">简历联动</p>
-              <h4>根据本轮优化简历</h4>
-              <p>
-                以简历库当前最新版为编辑基线，绑定本轮
-                v{report.resumeVersion.versionNumber} 快照、原始回答和实际报告。
-              </p>
-            </div>
-            <button
-              className="button button--primary"
-              type="button"
-              onClick={() => setOptimizationOpen(true)}
-            >
-              {optimizationOpen ? "继续编辑优化草稿" : "根据本轮优化简历"}
-            </button>
-          </section>
-
-          {optimizationOpen ? (
-            <OptimizationEditor
-              resumeId={report.resumeVersion.resumeId}
-              roundId={round.id}
-              report={report}
-              onClose={() => setOptimizationOpen(false)}
-              onCommitted={() => undefined}
-              onOpenSettings={onOpenSettings}
-            />
-          ) : null}
-
-          <section
-            className="report-model-history"
-            aria-labelledby="report-model-history-title"
+          <div
+            className="report-module-tabs"
+            role="tablist"
+            aria-label="复盘模块"
           >
-            <h4 id="report-model-history-title">本轮模型配置</h4>
-            <p>
-              对话项记录本轮配置和切换历史，评估项记录实际生成报告时使用的模型。
-            </p>
-            <div>
-              <span>对话路由配置</span>
-              <ol>
-                {interviewRoutes.map((value, index) => (
-                  <li key={`${routeKey(value)}:${index}`}>
-                    {routeLabel(value)}
-                  </li>
-                ))}
-              </ol>
-            </div>
-            <div>
-              <span>评估实际模型</span>
-              <strong>{routeLabel(report.model.assessmentModel)}</strong>
-            </div>
-          </section>
-
-          {report.summary.dimensions.length > 0 ? (
-            <section className="report-dimensions">
-              <h4>有效维度均分</h4>
-              <dl>
-                {report.summary.dimensions.map((dimension) => (
-                  <div key={dimension.id}>
-                    <dt>{dimension.label}</dt>
-                    <dd>{dimension.averageScore.toFixed(1)}</dd>
-                    <span>{dimension.scoredQuestions} 道有效题</span>
-                  </div>
-                ))}
-              </dl>
-            </section>
-          ) : null}
-
-          {report.introduction.answerText ? (
-            <section className="report-intro">
-              <h4>自我介绍</h4>
-              <p
-                className="report-answer-text"
-                id={
-                  report.introduction.answerId
-                    ? answerElementId(report.introduction.answerId)
-                    : undefined
+            {REPORT_MODULES.map((module, index) => (
+              <button
+                aria-controls="report-module-panel"
+                aria-selected={activeModule === module.id}
+                className={
+                  activeModule === module.id
+                    ? "report-module-tab report-module-tab--active"
+                    : "report-module-tab"
                 }
-                tabIndex={report.introduction.answerId ? -1 : undefined}
+                id={`report-module-tab-${module.id}`}
+                key={module.id}
+                ref={(element) => {
+                  moduleTabRefs.current[index] = element;
+                }}
+                role="tab"
+                tabIndex={activeModule === module.id ? 0 : -1}
+                type="button"
+                onClick={() => setActiveModule(module.id)}
+                onKeyDown={(event) =>
+                  handleModuleTabKeyDown(event, index)
+                }
               >
-                {report.introduction.answerId ? (
-                  <EvidenceText
-                    answerId={report.introduction.answerId}
-                    activeKey={introActiveKey}
-                    evidence={report.introduction.evidence}
-                    onActivate={activateIntroEvidence}
-                    text={report.introduction.answerText}
-                  />
-                ) : (
-                  report.introduction.answerText
-                )}
-              </p>
-              {report.introduction.answerId ? (
-                <EvidenceLinks
-                  activeKey={introActiveKey}
-                  evidence={report.introduction.evidence}
-                  label="自我介绍证据"
-                  onActivate={activateIntroEvidence}
-                />
-              ) : null}
-              {report.introduction.strengths.length > 0 ? (
-                <ul>
-                  {report.introduction.strengths.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ul>
-              ) : null}
-              {report.introduction.improvements.length > 0 ? (
-                <ul>
-                  {report.introduction.improvements.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ul>
-              ) : null}
-            </section>
-          ) : null}
-
-          <div className="report-question-list">
-            {report.questions.map((question) => (
-              <QuestionReport key={question.topicId} question={question} />
+                {module.label}
+              </button>
             ))}
           </div>
 
-          <section className="report-learning-plan">
-            <h4>补习计划</h4>
-            <ol>
-              {report.learningPlan.map((action) => (
-                <li key={action.id}>
+          <div
+            className={`report-module-panel report-module-panel--${activeModule}`}
+            id="report-module-panel"
+            role="tabpanel"
+            aria-labelledby={`report-module-tab-${activeModule}`}
+            tabIndex={0}
+          >
+            {activeModule === "overview" ? (
+              <div className="report-module-content report-overview">
+                <dl className="report-stats">
                   <div>
-                    <span>优先级 {action.priority}</span>
-                    <h5>{action.title}</h5>
+                    <dt>已答主问题均分</dt>
+                    <dd>{formatScore(report.summary.averageScore)}</dd>
                   </div>
-                  <dl>
-                    <div>
-                      <dt>看什么</dt>
-                      <dd>{action.lookAt}</dd>
-                    </div>
-                    <div>
-                      <dt>练什么</dt>
-                      <dd>{action.practice}</dd>
-                    </div>
-                    <div>
-                      <dt>如何验证</dt>
-                      <dd>{action.verify}</dd>
-                    </div>
-                  </dl>
-                  <p className="report-wording">{action.wording}</p>
-                </li>
-              ))}
-            </ol>
-          </section>
+                  <div>
+                    <dt>
+                      {report.summary.coverage.plannedTopics === null
+                        ? "覆盖率待定"
+                        : `覆盖率 ${report.summary.coverage.scoredQuestions} / ${report.summary.coverage.plannedTopics}`}
+                    </dt>
+                    <dd>
+                      {report.summary.coverage.ratio === null
+                        ? "待定"
+                        : `${Math.round(report.summary.coverage.ratio * 100)}%`}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>实际评估模型</dt>
+                    <dd className="report-model-name">
+                      {report.model.assessmentModel.model}
+                    </dd>
+                  </div>
+                </dl>
 
-          {round.roundKind === "formal" ? (
-            <section className="report-retest" aria-labelledby="retest-title">
-              <div>
-                <p className="section-kicker">选题重练</p>
-                <h4 id="retest-title">只重练选中的主题</h4>
-                <p>子轮最先使用开轮时最新的简历版本，不增加正式轮编号。</p>
-              </div>
-              <fieldset disabled={pendingRetest !== null}>
-                <legend>选择要重练的问题</legend>
-                {report.questions.map((question) => (
-                  <label className="report-retest-choice" key={question.topicId}>
-                    <input
-                      type="checkbox"
-                      aria-label={`选择重练 ${question.title}`}
-                      checked={selectedTopics.includes(question.topicId)}
-                      onChange={(event) =>
-                        setSelectedTopics((currentTopics) =>
-                          event.target.checked
-                            ? [...new Set([...currentTopics, question.topicId])]
-                            : currentTopics.filter(
-                                (item) => item !== question.topicId
-                              )
-                        )
-                      }
-                    />
-                    <span>
-                      <strong>{question.title}</strong>
-                      <small>{QUESTION_STATUS[question.status]}</small>
-                    </span>
-                  </label>
-                ))}
-              </fieldset>
-              {pendingRetest !== null || routeOptions.length > 0 ? (
-                <div className="report-retest-actions">
-                  {routeOptions.length > 0 ? (
-                    <label className="field">
-                      <span>重练模型</span>
-                      <select
-                        disabled={pendingRetest !== null}
-                        value={route ? routeKey(route) : ""}
-                        onChange={(event) => {
-                          const [connectionId, model] =
-                            event.target.value.split("\n");
-                          if (connectionId && model) {
-                            setRoute({ connectionId, model });
+                <section
+                  className="report-model-history"
+                  aria-labelledby="report-model-history-title"
+                >
+                  <h4 id="report-model-history-title">本轮模型配置</h4>
+                  <p>
+                    对话项记录本轮配置和切换历史，评估项记录实际生成报告时使用的模型。
+                  </p>
+                  <div>
+                    <span>对话路由配置</span>
+                    <ol>
+                      {interviewRoutes.map((value, index) => (
+                        <li key={`${routeKey(value)}:${index}`}>
+                          {routeLabel(value)}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                  <div>
+                    <span>评估实际模型</span>
+                    <strong>{routeLabel(report.model.assessmentModel)}</strong>
+                  </div>
+                </section>
+
+                {report.summary.dimensions.length > 0 ? (
+                  <section className="report-dimensions">
+                    <h4>有效维度均分</h4>
+                    <dl>
+                      {report.summary.dimensions.map((dimension) => (
+                        <div key={dimension.id}>
+                          <dt>{dimension.label}</dt>
+                          <dd>{dimension.averageScore.toFixed(1)}</dd>
+                          <span>{dimension.scoredQuestions} 道有效题</span>
+                        </div>
+                      ))}
+                    </dl>
+                  </section>
+                ) : null}
+
+                {report.introduction.answerText ? (
+                  <details
+                    className="report-intro"
+                    open={introExpanded}
+                    onToggle={(event) => setIntroExpanded(event.currentTarget.open)}
+                  >
+                    <summary>查看自我介绍与反馈</summary>
+                    {introExpanded ? (
+                      <>
+                        <p
+                          className="report-answer-text"
+                          id={
+                            report.introduction.answerId
+                              ? answerElementId(report.introduction.answerId)
+                              : undefined
                           }
-                        }}
-                      >
-                        {routeOptions.map((option) => (
-                          <option
-                            key={`${option.connection.id}:${option.model}`}
-                            value={routeKey({
-                              connectionId: option.connection.id,
-                              model: option.model
-                            })}
-                          >
-                            {option.connection.name} · {option.model}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  ) : (
-                    <p className="report-pending-route">
-                      待确认路由：{routeLabel(pendingRetest!.payload.route)}
+                          tabIndex={
+                            report.introduction.answerId ? -1 : undefined
+                          }
+                        >
+                          {report.introduction.answerId ? (
+                            <EvidenceText
+                              answerId={report.introduction.answerId}
+                              activeKey={introActiveKey}
+                              evidence={report.introduction.evidence}
+                              onActivate={activateIntroEvidence}
+                              text={report.introduction.answerText}
+                            />
+                          ) : (
+                            report.introduction.answerText
+                          )}
+                        </p>
+                        {report.introduction.answerId ? (
+                          <EvidenceLinks
+                            activeKey={introActiveKey}
+                            evidence={report.introduction.evidence}
+                            label="自我介绍证据"
+                            onActivate={activateIntroEvidence}
+                          />
+                        ) : null}
+                        {report.introduction.strengths.length > 0 ? (
+                          <ul>
+                            {report.introduction.strengths.map((item) => (
+                              <li key={item}>{item}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                        {report.introduction.improvements.length > 0 ? (
+                          <ul>
+                            {report.introduction.improvements.map((item) => (
+                              <li key={item}>{item}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </details>
+                ) : null}
+              </div>
+            ) : null}
+
+            {activeModule === "questions" ? (
+              <div className="report-module-content">
+                {activeQuestion ? (
+                  <>
+                    <div
+                      className="report-question-tabs"
+                      role="tablist"
+                      aria-label="复盘题目"
+                    >
+                      {report.questions.map((question, index) => (
+                        <button
+                          aria-controls="report-question-panel"
+                          aria-selected={
+                            question.topicId === activeQuestion.topicId
+                          }
+                          className={
+                            question.topicId === activeQuestion.topicId
+                              ? "report-question-tab report-question-tab--active"
+                              : "report-question-tab"
+                          }
+                          id={`report-question-tab-${question.topicId}`}
+                          key={question.topicId}
+                          ref={(element) => {
+                            questionTabRefs.current[index] = element;
+                          }}
+                          role="tab"
+                          tabIndex={
+                            question.topicId === activeQuestion.topicId ? 0 : -1
+                          }
+                          type="button"
+                          onClick={() => {
+                            setActiveTopicId(question.topicId);
+                            setPendingQuestionFocus("");
+                          }}
+                          onKeyDown={(event) =>
+                            handleQuestionTabKeyDown(event, index)
+                          }
+                        >
+                          {question.title}
+                        </button>
+                      ))}
+                    </div>
+                    <div
+                      aria-labelledby={`report-question-tab-${activeQuestion.topicId}`}
+                      id="report-question-panel"
+                      role="tabpanel"
+                    >
+                      <QuestionReport
+                        key={activeQuestion.topicId}
+                        question={activeQuestion}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <p className="report-empty-module">
+                    本轮没有可逐题复盘的题目。
+                  </p>
+                )}
+              </div>
+            ) : null}
+
+            {activeModule === "learning" ? (
+              <section className="report-module-content report-learning-plan">
+                <h4>补习计划</h4>
+                {report.learningPlan.length > 0 ? (
+                  <ol>
+                    {report.learningPlan.map((action) => (
+                      <li key={action.id}>
+                        <div>
+                          <span>优先级 {action.priority}</span>
+                          <h5>{action.title}</h5>
+                        </div>
+                        <dl>
+                          <div>
+                            <dt>看什么</dt>
+                            <dd>{action.lookAt}</dd>
+                          </div>
+                          <div>
+                            <dt>练什么</dt>
+                            <dd>{action.practice}</dd>
+                          </div>
+                          <div>
+                            <dt>如何验证</dt>
+                            <dd>{action.verify}</dd>
+                          </div>
+                        </dl>
+                        <p className="report-wording">{action.wording}</p>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="report-empty-module">
+                    本轮没有生成额外的补习计划。
+                  </p>
+                )}
+              </section>
+            ) : null}
+
+            {activeModule === "actions" ? (
+              <div className="report-module-content report-actions">
+                <section className="report-optimization">
+                  <div>
+                    <p className="section-kicker">简历联动</p>
+                    <h4>根据本轮优化简历</h4>
+                    <p>
+                      以简历库当前最新版为编辑基线，绑定本轮
+                      v{report.resumeVersion.versionNumber}
+                      快照、原始回答和实际报告。
                     </p>
-                  )}
+                  </div>
                   <button
                     className="button button--primary"
                     type="button"
-                    disabled={
-                      busy !== "" ||
-                      (pendingRetest === null &&
-                        (route === null || selectedTopics.length === 0))
-                    }
-                    onClick={() => void beginRetest()}
+                    onClick={() => setOptimizationOpen(true)}
                   >
-                    {busy === "retest" ? "正在开始重练…" : "开始重练"}
+                    {optimizationOpen
+                      ? "继续编辑优化草稿"
+                      : "根据本轮优化简历"}
                   </button>
-                </div>
-              ) : (
-                <div className="setup-missing">
-                  <p>还没有用于重练的模型。</p>
+                </section>
+
+                {round.roundKind === "formal" ? (
+                  <section
+                    className="report-retest"
+                    aria-labelledby="retest-title"
+                  >
+                    <div>
+                      <p className="section-kicker">选题重练</p>
+                      <h4 id="retest-title">只重练选中的主题</h4>
+                      <p>
+                        子轮最先使用开轮时最新的简历版本，不增加正式轮编号。
+                      </p>
+                    </div>
+                    <fieldset disabled={pendingRetest !== null}>
+                      <legend>选择要重练的问题</legend>
+                      {report.questions.map((question) => (
+                        <label
+                          className="report-retest-choice"
+                          key={question.topicId}
+                        >
+                          <input
+                            type="checkbox"
+                            aria-label={`选择重练 ${question.title}`}
+                            checked={selectedTopics.includes(question.topicId)}
+                            onChange={(event) =>
+                              setSelectedTopics((currentTopics) =>
+                                event.target.checked
+                                  ? [
+                                      ...new Set([
+                                        ...currentTopics,
+                                        question.topicId
+                                      ])
+                                    ]
+                                  : currentTopics.filter(
+                                      (item) => item !== question.topicId
+                                    )
+                              )
+                            }
+                          />
+                          <span>
+                            <strong>{question.title}</strong>
+                            <small>{QUESTION_STATUS[question.status]}</small>
+                          </span>
+                        </label>
+                      ))}
+                    </fieldset>
+                    {pendingRetest !== null || routeOptions.length > 0 ? (
+                      <div className="report-retest-actions">
+                        {routeOptions.length > 0 ? (
+                          <label className="field">
+                            <span>重练模型</span>
+                            <select
+                              disabled={pendingRetest !== null}
+                              value={route ? routeKey(route) : ""}
+                              onChange={(event) => {
+                                const [connectionId, model] =
+                                  event.target.value.split("\n");
+                                if (connectionId && model) {
+                                  setRoute({ connectionId, model });
+                                }
+                              }}
+                            >
+                              {routeOptions.map((option) => (
+                                <option
+                                  key={`${option.connection.id}:${option.model}`}
+                                  value={routeKey({
+                                    connectionId: option.connection.id,
+                                    model: option.model
+                                  })}
+                                >
+                                  {option.connection.name} · {option.model}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : (
+                          <p className="report-pending-route">
+                            待确认路由：
+                            {routeLabel(pendingRetest!.payload.route)}
+                          </p>
+                        )}
+                        <button
+                          className="button button--primary"
+                          type="button"
+                          disabled={
+                            busy !== "" ||
+                            (pendingRetest === null &&
+                              (route === null || selectedTopics.length === 0))
+                          }
+                          onClick={() => void beginRetest()}
+                        >
+                          {busy === "retest"
+                            ? "正在开始重练…"
+                            : "开始重练"}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="setup-missing">
+                        <p>还没有用于重练的模型。</p>
+                        <button
+                          className="button button--primary"
+                          type="button"
+                          onClick={onOpenSettings}
+                        >
+                          配置连接
+                        </button>
+                      </div>
+                    )}
+                  </section>
+                ) : null}
+
+                <section
+                  className="report-new-round"
+                  aria-labelledby="report-new-round-title"
+                >
+                  <div>
+                    <p className="section-kicker">继续练习</p>
+                    <h4 id="report-new-round-title">开始新一轮</h4>
+                    <p>
+                      下一轮会使用简历的最新版本，并可在开轮前选择模型以及是否参考此前回答。
+                    </p>
+                  </div>
                   <button
                     className="button button--primary"
                     type="button"
-                    onClick={onOpenSettings}
+                    onClick={() => onStartNextRound(round)}
                   >
-                    配置连接
+                    开始新一轮
                   </button>
-                </div>
-              )}
-            </section>
+                </section>
+              </div>
+            ) : null}
+          </div>
+
+          {optimizationOpen ? (
+            <div hidden={activeModule !== "actions"}>
+              <OptimizationEditor
+                resumeId={report.resumeVersion.resumeId}
+                roundId={round.id}
+                report={report}
+                onClose={() => setOptimizationOpen(false)}
+                onCommitted={() => undefined}
+                onOpenSettings={onOpenSettings}
+              />
+            </div>
           ) : null}
         </>
       ) : null}

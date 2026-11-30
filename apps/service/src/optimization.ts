@@ -14,6 +14,7 @@ import type {
   Route
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
+import { startExternalTaskWatch } from "./external-task-watch.js";
 import type { ReportStore } from "./reports.js";
 import {
   ResumeArchivedError,
@@ -1169,8 +1170,21 @@ export class OptimizationStore {
     };
     const controller = new AbortController();
     this.activeControllers.set(draftId, controller);
+    const watch = startExternalTaskWatch({
+      controller,
+      database: this.database.connection,
+      ownerId: this.ownerId,
+      resource: "optimization",
+      resourceId: draftId,
+      token: claim.token
+    });
     try {
-      const raw = await this.modelGateway.complete(request, controller.signal);
+      let raw: string;
+      try {
+        raw = await this.modelGateway.complete(request, controller.signal);
+      } finally {
+        watch.stop();
+      }
       const generated = parseGeneratedMarkdown(raw);
       assertGroundedOutput(
         claim.draft,
@@ -1214,16 +1228,21 @@ export class OptimizationStore {
         return this.readDraft(database, draftId);
       });
     } catch {
+      const row = this.database.transaction((database) =>
+        this.readDraftRow(database, draftId)
+      );
+      if (!row) {
+        return claim.draft;
+      }
       return this.database.transaction((database) => {
-        const row = this.readDraftRow(database, draftId);
-        if (!row) {
-          throw new OptimizationServiceError(
-            404,
-            "OPTIMIZATION_DRAFT_NOT_FOUND",
-            "Optimization draft not found"
-          );
+        const current = this.readDraftRow(database, draftId);
+        if (!current) {
+          return claim.draft;
         }
-        if (row.status === "generating" && row.token === claim.token) {
+        if (
+          current.status === "generating" &&
+          current.token === claim.token
+        ) {
           database
             .prepare(`
               UPDATE optimization_drafts
@@ -1590,6 +1609,12 @@ export class OptimizationStore {
   async waitForIdle(): Promise<void> {
     while (this.activeGenerations.size > 0) {
       await Promise.allSettled([...this.activeGenerations.values()]);
+    }
+  }
+
+  cancelGeneration(draftIds: readonly string[]): void {
+    for (const draftId of draftIds) {
+      this.activeControllers.get(draftId)?.abort();
     }
   }
 

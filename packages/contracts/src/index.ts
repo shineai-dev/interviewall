@@ -255,6 +255,22 @@ export interface InterviewListResponse {
   interviews: Interview[];
 }
 
+export interface DeleteResourceRequest {
+  requestId: string;
+}
+
+export interface DeleteRoundResponse {
+  roundId: string;
+  interviewId: string;
+  deletedRoundIds: string[];
+}
+
+export interface DeleteInterviewResponse {
+  interviewId: string;
+  resumeId: string;
+  deletedRoundIds: string[];
+}
+
 export type RoundStatus =
   | "awaiting_intro"
   | "awaiting_answer"

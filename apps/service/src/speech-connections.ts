@@ -421,7 +421,8 @@ export class SpeechConnections {
     category: Category,
     callerSignal: AbortSignal,
     run: (row: Row, secrets: Secrets, signal: AbortSignal) => Promise<T>,
-    testRow?: Row
+    testRow?: Row,
+    beforeCandidate?: () => void
   ) {
     const signal = AbortSignal.any([callerSignal, this.shutdown.signal]);
     signal.throwIfAborted();
@@ -436,6 +437,7 @@ export class SpeechConnections {
     let lastError: unknown;
     let allTimedOut = true;
     for (const row of rows) {
+      beforeCandidate?.();
       signal.throwIfAborted();
       const attempt = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
       try {
@@ -464,7 +466,13 @@ export class SpeechConnections {
     throw new SpeechError(failures.join("；"), 502);
   }
 
-  transcribe(audio: Buffer, mime: string, signal: AbortSignal, testRow?: Row) {
+  transcribe(
+    audio: Buffer,
+    mime: string,
+    signal: AbortSignal,
+    testRow?: Row,
+    beforeCandidate?: () => void
+  ) {
     return this.dispatch(
       "asr",
       signal,
@@ -494,7 +502,8 @@ export class SpeechConnections {
           throw new CloudSpeechError("录音中未识别出语音。", true);
         return value;
       },
-      testRow
+      testRow,
+      beforeCandidate
     );
   }
   synthesize(text: unknown, signal: AbortSignal, testRow?: Row) {

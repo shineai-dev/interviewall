@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type {
@@ -230,6 +231,8 @@ class HeldOptimizationModel implements ModelGateway {
   private releasePromise: Promise<void> | undefined;
   private releaseResolve: (() => void) | undefined;
   private startedResolve: (() => void) | undefined;
+  private abortedResolve: (() => void) | undefined;
+  readonly aborted: Promise<void>;
   readonly started: Promise<void>;
   resumeCalls = 0;
 
@@ -237,13 +240,19 @@ class HeldOptimizationModel implements ModelGateway {
     this.started = new Promise((resolve) => {
       this.startedResolve = resolve;
     });
+    this.aborted = new Promise((resolve) => {
+      this.abortedResolve = resolve;
+    });
   }
 
   release(): void {
     this.releaseResolve?.();
   }
 
-  async complete(input: ModelCompletionRequest): Promise<string> {
+  async complete(
+    input: ModelCompletionRequest,
+    signal: AbortSignal
+  ): Promise<string> {
     if (input.purpose !== "resume") {
       throw new Error(`Unexpected purpose: ${input.purpose}`);
     }
@@ -252,7 +261,21 @@ class HeldOptimizationModel implements ModelGateway {
     this.releasePromise ??= new Promise((resolve) => {
       this.releaseResolve = resolve;
     });
-    await this.releasePromise;
+    await new Promise<void>((resolve, reject) => {
+      void this.releasePromise!.then(resolve);
+      signal.addEventListener(
+        "abort",
+        () => {
+          this.abortedResolve?.();
+          reject(new Error("Synthetic optimization aborted"));
+        },
+        { once: true }
+      );
+      if (signal.aborted) {
+        this.abortedResolve?.();
+        reject(new Error("Synthetic optimization aborted"));
+      }
+    });
     const context = JSON.parse(
       input.messages[1]?.content ?? "{}"
     ) as Record<string, any>;
@@ -1323,5 +1346,65 @@ describe("resume optimization drafts", () => {
       `/api/optimization/drafts/${encodeURIComponent(recovered.data.id)}`
     );
     expect(stable.data.markdown).toBe(recovered.data.markdown);
+  });
+
+  it("aborts a held optimization when a second connection deletes its row", async () => {
+    const dataDir = await createWorkspace();
+    const held = new HeldOptimizationModel();
+    const first = await startWorkspace(dataDir, held);
+    const resume = await createResume(first);
+    const requestId = nextRequestId("optimization-external-delete");
+    const firstPending = callJson<OptimizationDraft>(
+      first,
+      "POST",
+      "/api/optimization/drafts",
+      {
+        requestId,
+        resumeId: resume.id,
+        route: {
+          connectionId: "synthetic-optimization-route",
+          model: "synthetic-optimization-model"
+        }
+      }
+    );
+    await held.started;
+
+    const secondConnection = new DatabaseSync(
+      join(dataDir, "interviewall.sqlite")
+    );
+    let draftId: string;
+    try {
+      secondConnection.exec("PRAGMA busy_timeout = 5000;");
+      draftId = (
+        secondConnection
+          .prepare(`
+            SELECT id
+            FROM optimization_drafts
+            WHERE request_id = ?
+          `)
+          .get(requestId) as { id: string }
+      ).id;
+      secondConnection
+        .prepare("DELETE FROM optimization_drafts WHERE id = ?")
+        .run(draftId);
+    } finally {
+      secondConnection.close();
+    }
+
+    await held.aborted;
+    const lateFirst = await firstPending;
+    expect(lateFirst.status).toBe(201);
+    expect(lateFirst.data.id).toBe(draftId);
+    expect(held.resumeCalls).toBe(1);
+
+    const audit = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    try {
+      const remaining = audit
+        .prepare("SELECT COUNT(*) AS count FROM optimization_drafts WHERE id = ?")
+        .get(draftId!) as { count: number };
+      expect(remaining.count).toBe(0);
+    } finally {
+      audit.close();
+    }
   });
 });

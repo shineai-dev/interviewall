@@ -43,9 +43,13 @@ import {
   createVoiceDraftStore,
   createVoiceSettingsStore,
   transcribeSystemSpeechFile,
-  transcribeWithWhisperHttp
+  transcribeWithWhisperHttp,
+  type AudioFileRemovalCandidate
 } from "../apps/service/src/transcription.js";
-import { openLocalDatabase } from "../apps/service/src/db.js";
+import {
+  LOCAL_OWNER_ID,
+  openLocalDatabase
+} from "../apps/service/src/db.js";
 import { resolveWorkspaceIdentity } from "../apps/service/src/workspace.js";
 
 interface HttpResponse {
@@ -683,6 +687,62 @@ describe("voice drafts and local transcription", () => {
       upstream.mockRestore();
     }
   });
+
+  it("aborts a held transcription when a second connection deletes its draft", async () => {
+    let releaseFirst: (() => void) | undefined;
+    const firstBlocked = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const fixture = await startWhisperFixture(async (callIndex) => {
+      if (callIndex === 0) {
+        await firstBlocked;
+      }
+      return {
+        status: 200,
+        text: "late synthetic transcript"
+      };
+    });
+    const dataDir = await createWorkspace();
+    const server = await startWorkspace(dataDir);
+    const port = Number(new URL(server.origin).port);
+    await configureWhisper(port, fixture.endpoint, 5_000);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const draft = await uploadDraft(port, round);
+    const pending = transcribeDraft(port, draft.id);
+    await waitFor(() => fixture.requests.length === 1);
+
+    const secondConnection = new DatabaseSync(
+      join(dataDir, "interviewall.sqlite")
+    );
+    try {
+      secondConnection.exec("PRAGMA busy_timeout = 5000;");
+      secondConnection
+        .prepare("DELETE FROM voice_drafts WHERE id = ?")
+        .run(draft.id);
+    } finally {
+      secondConnection.close();
+    }
+
+    const response = await pending;
+    expect([404, 409]).toContain(response.status);
+
+    const audit = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    try {
+      const remaining = audit
+        .prepare("SELECT COUNT(*) AS count FROM voice_drafts WHERE id = ?")
+        .get(draft.id) as { count: number };
+      expect(remaining.count).toBe(0);
+    } finally {
+      audit.close();
+      releaseFirst?.();
+    }
+  });
+
   it("uses the configured local ASR connection and records its provider name", async () => {
     const fixture = await startWhisperFixture(async () => ({
       status: 200,
@@ -2194,4 +2254,238 @@ describe("voice drafts and local transcription", () => {
     },
     70_000
   );
+});
+
+describe("safe audio removal", () => {
+  async function createRemovalStore(dataDir: string) {
+    const database = await openLocalDatabase({
+      workspace: await resolveWorkspaceIdentity(dataDir)
+    });
+    const settings = createVoiceSettingsStore(database, {
+      ownerId: LOCAL_OWNER_ID
+    });
+    const store = createVoiceDraftStore(database, {
+      dataDir,
+      ownerId: LOCAL_OWNER_ID,
+      settings,
+      sweepIntervalMs: 0
+    });
+    return { database, store };
+  }
+
+  async function uploadSyntheticDraft(
+    options: Parameters<typeof uploadRecording>[2] = {}
+  ): Promise<{
+    dataDir: string;
+    draft: VoiceDraft;
+    fileName: string;
+    port: number;
+    round: RoundDetail;
+    server: LocalServer;
+  }> {
+    const dataDir = await createWorkspace();
+    const server = await startWorkspace(dataDir);
+    const port = Number(new URL(server.origin).port);
+    const resume = await createResume(port);
+    const interview = await createInterview(port, resume.id);
+    const round = await showCurrentPrompt(
+      port,
+      await startRound(port, interview.id)
+    );
+    const draft = await uploadDraft(port, round, options);
+    const database = new DatabaseSync(join(dataDir, "interviewall.sqlite"));
+    const row = database
+      .prepare("SELECT audio_file_name FROM voice_drafts WHERE id = ?")
+      .get(draft.id) as { audio_file_name: string };
+    database.close();
+    return {
+      dataDir,
+      draft,
+      fileName: row.audio_file_name,
+      port,
+      round,
+      server
+    };
+  }
+
+  it("returns an empty result without touching the audio directory", async () => {
+    const dataDir = await createWorkspace();
+    const { database, store } = await createRemovalStore(dataDir);
+    try {
+      await expect(store.removeAudioFiles([])).resolves.toEqual({
+        removed: [],
+        skipped: []
+      });
+    } finally {
+      await store.close();
+      database.close();
+    }
+  });
+
+  it("removes one bound candidate and reports invalid peer candidates", async () => {
+    const fixture = await uploadSyntheticDraft();
+    const { database, store } = await createRemovalStore(fixture.dataDir);
+    const audioDirectory = join(fixture.dataDir, "voice-audio");
+    const audioPath = join(audioDirectory, fixture.fileName);
+    const siblingPath = join(audioDirectory, "voice_sibling.wav");
+    await writeFile(siblingPath, syntheticWav());
+    const valid: AudioFileRemovalCandidate = {
+      draftId: fixture.draft.id,
+      fileName: fixture.fileName
+    };
+    try {
+      const result = await store.removeAudioFiles([
+        { draftId: "", fileName: "voice_missing.wav" },
+        { draftId: `${fixture.draft.id}-wrong`, fileName: fixture.fileName },
+        { draftId: fixture.draft.id, fileName: `${fixture.draft.id}.exe` },
+        { draftId: fixture.draft.id, fileName: `${fixture.draft.id}.WAV` },
+        { draftId: fixture.draft.id, fileName: "../outside.wav" },
+        {
+          draftId: fixture.draft.id,
+          fileName: `nested/${fixture.fileName}`
+        },
+        {
+          draftId: fixture.draft.id,
+          fileName: join(audioDirectory, fixture.fileName)
+        },
+        valid
+      ]);
+
+      expect(result.removed).toEqual([valid]);
+      expect(result.skipped).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ reason: "draft_not_found" }),
+          expect.objectContaining({ reason: "binding_mismatch" }),
+          expect.objectContaining({ reason: "extension_not_allowed" }),
+          expect.objectContaining({ reason: "path_not_owned" })
+        ])
+      );
+      expect(existsSync(audioPath)).toBe(false);
+      expect(existsSync(siblingPath)).toBe(true);
+    } finally {
+      await store.close();
+      database.close();
+      await stopWorkspace(fixture.server);
+    }
+  });
+
+  it("preserves audio referenced by a surviving draft", async () => {
+    const fixture = await uploadSyntheticDraft();
+    const survivor = await uploadDraft(fixture.port, fixture.round, {
+      requestId: nextRequestId("voice-survivor")
+    });
+    const { database, store } = await createRemovalStore(fixture.dataDir);
+    database.connection
+      .prepare("UPDATE voice_drafts SET audio_file_name = ? WHERE id = ?")
+      .run(fixture.fileName, survivor.id);
+    const audioPath = join(
+      fixture.dataDir,
+      "voice-audio",
+      fixture.fileName
+    );
+    const candidate = {
+      draftId: fixture.draft.id,
+      fileName: fixture.fileName
+    };
+    try {
+      await expect(
+        store.removeAudioFiles([candidate])
+      ).resolves.toEqual({
+        removed: [],
+        skipped: [{ ...candidate, reason: "still_referenced" }]
+      });
+      expect(existsSync(audioPath)).toBe(true);
+    } finally {
+      await store.close();
+      database.close();
+      await stopWorkspace(fixture.server);
+    }
+  });
+
+  it("reports missing files and unlink failures without throwing", async () => {
+    const fixture = await uploadSyntheticDraft();
+    const { database, store } = await createRemovalStore(fixture.dataDir);
+    const audioPath = join(
+      fixture.dataDir,
+      "voice-audio",
+      fixture.fileName
+    );
+    const missing = {
+      draftId: "voice_missing_file",
+      fileName: "voice_missing_file.wav"
+    };
+    const failed = {
+      draftId: fixture.draft.id,
+      fileName: fixture.fileName
+    };
+    try {
+      await rm(audioPath);
+      await mkdir(audioPath);
+      await expect(
+        store.removeAudioFiles([missing, failed])
+      ).resolves.toEqual({
+        removed: [],
+        skipped: [
+          { ...missing, reason: "file_missing" },
+          { ...failed, reason: "unlink_failed" }
+        ]
+      });
+    } finally {
+      await store.close();
+      database.close();
+      await stopWorkspace(fixture.server);
+    }
+  });
+
+  it("does not follow a replaced voice-audio junction", async () => {
+    const fixture = await uploadSyntheticDraft();
+    await stopWorkspace(fixture.server);
+    const audioDirectory = join(fixture.dataDir, "voice-audio");
+    const savedDirectory = join(fixture.dataDir, "saved-voice-audio");
+    const outside = await createWorkspace();
+    const outsideAudio = join(outside, fixture.fileName);
+    await writeFile(outsideAudio, syntheticWav());
+    await rename(audioDirectory, savedDirectory);
+    await symlink(outside, audioDirectory, "junction");
+    const { database, store } = await createRemovalStore(fixture.dataDir);
+    const candidate = {
+      draftId: fixture.draft.id,
+      fileName: fixture.fileName
+    };
+    try {
+      await expect(
+        store.removeAudioFiles([candidate])
+      ).resolves.toEqual({
+        removed: [],
+        skipped: [{ ...candidate, reason: "path_not_owned" }]
+      });
+      expect(existsSync(outsideAudio)).toBe(true);
+    } finally {
+      await store.close();
+      database.close();
+    }
+  });
+
+  it("returns file_missing when the bound audio directory is gone", async () => {
+    const fixture = await uploadSyntheticDraft();
+    const { database, store } = await createRemovalStore(fixture.dataDir);
+    const audioDirectory = join(fixture.dataDir, "voice-audio");
+    const candidate = {
+      draftId: fixture.draft.id,
+      fileName: fixture.fileName
+    };
+    try {
+      await rm(audioDirectory, { force: true, recursive: true });
+      await expect(
+        store.removeAudioFiles([candidate])
+      ).resolves.toEqual({
+        removed: [],
+        skipped: [{ ...candidate, reason: "file_missing" }]
+      });
+    } finally {
+      await store.close();
+      database.close();
+      await stopWorkspace(fixture.server);
+    }
+  });
 });

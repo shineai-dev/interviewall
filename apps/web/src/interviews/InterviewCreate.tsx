@@ -257,14 +257,16 @@ export function InterviewCreate({
           </label>
         ) : null}
 
-        <label className="check-row">
-          <input
-            type="checkbox"
-            checked={ignoreHistory}
-            onChange={(event) => setIgnoreHistory(event.target.checked)}
-          />
-          <span>本轮出题不读取以前正式轮的问答</span>
-        </label>
+        {nextFormalRound ? (
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={!ignoreHistory}
+              onChange={(event) => setIgnoreHistory(!event.target.checked)}
+            />
+            <span>出题时参考以往回答和薄弱项</span>
+          </label>
+        ) : null}
 
         <p className="setup-note">
           先做自我介绍，再逐题作答。正式轮至少进行 60 分钟并完成 5 道主问题后才会自动收尾。你也可以手动提前结束。

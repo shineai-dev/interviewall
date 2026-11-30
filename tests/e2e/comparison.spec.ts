@@ -372,6 +372,15 @@ test("compares formal rounds with nested retests and evidence links", async ({
     new RegExp(`/rounds/${formalOne.id}/topic/topic_2$`)
   );
   await expect(
+    page
+      .getByRole("tablist", { name: "复盘模块" })
+      .getByRole("tab", { name: "逐题" })
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(
+    page.getByRole("tab", { name: "故障处置" })
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(".report-question")).toHaveCount(1);
+  await expect(
     page.getByRole("article", { name: "故障处置" })
   ).toBeFocused();
 

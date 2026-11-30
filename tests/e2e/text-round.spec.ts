@@ -350,6 +350,12 @@ test("starts the next formal round on the same interview and latest resume", asy
 
   await page.goto(`${baseURL}/#/resumes`);
   await page.getByRole("button", { name: "开始模拟" }).click();
+  await expect(page.getByRole("heading", { name: "创建模拟面试" })).toBeVisible();
+  await expect(
+    page.getByRole("checkbox", {
+      name: "出题时参考以往回答和薄弱项"
+    })
+  ).toHaveCount(0);
   await page.getByLabel("目标岗位").fill("复用面试 SRE");
   await page
     .getByLabel("职位描述")
@@ -382,8 +388,24 @@ test("starts the next formal round on the same interview and latest resume", asy
   await expect(
     page.getByRole("heading", { name: "开始新一轮" })
   ).toBeVisible();
+  const memoryToggle = page.getByRole("checkbox", {
+    name: "出题时参考以往回答和薄弱项"
+  });
+  await expect(memoryToggle).toBeVisible();
   await expect(page.getByText("保存版本 v2")).toBeVisible();
+  await expect(memoryToggle).toBeChecked();
+  await memoryToggle.uncheck();
+  const nextRoundRequest = page.waitForRequest(
+    (nextRequest) =>
+      nextRequest.method() === "POST" &&
+      /\/api\/interviews\/[^/]+\/rounds$/.test(
+        new URL(nextRequest.url()).pathname
+      )
+  );
   await page.getByRole("button", { name: "开始新一轮" }).click();
+  expect((await nextRoundRequest).postDataJSON()).toMatchObject({
+    ignoreHistory: true
+  });
   await expect(page.getByText("第 2 轮 · 2 版简历")).toBeVisible();
   await expect(
     page.getByText("本轮使用简历 v2，上一轮为 v1。")

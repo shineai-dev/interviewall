@@ -122,9 +122,21 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(
     page.locator(".report-dimensions").getByText("技术准确性")
   ).toBeVisible();
+  const reviewModules = page.getByRole("tablist", { name: "复盘模块" });
+  await expect(reviewModules.getByRole("tab")).toHaveText([
+    "总览",
+    "逐题",
+    "补习计划",
+    "操作"
+  ]);
+  await expect(
+    reviewModules.getByRole("tab", { name: "总览" })
+  ).toHaveAttribute("aria-selected", "true");
+  await reviewModules.getByRole("tab", { name: "逐题" }).click();
   await expect(
     page.getByRole("article", { name: "容量治理" })
   ).toContainText(FIRST_TOPIC_ANSWER);
+  await expect(page.locator(".report-question")).toHaveCount(1);
   const evidenceArticle = page.getByRole("article", { name: "容量治理" });
   const firstAnswer = evidenceArticle.locator(".report-answer-text").first();
   expect(
@@ -152,6 +164,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
       .locator('[data-evidence-active="true"]')
       .first()
   ).toBeInViewport();
+  await reviewModules.getByRole("tab", { name: "总览" }).click();
   await expect(
     page.getByRole("heading", { name: "本轮模型配置" })
   ).toBeVisible();
@@ -159,6 +172,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(modelHistory.getByText("对话路由配置")).toBeVisible();
   await expect(modelHistory.getByText("评估实际模型")).toBeVisible();
   await expect(modelHistory.getByText(/e2e-model/)).toHaveCount(2);
+  await reviewModules.getByRole("tab", { name: "操作" }).click();
   await page.getByRole("button", { name: "根据本轮优化简历" }).click();
   const optimizationEditor = page.locator(".optimization-editor");
   await expect(
@@ -173,6 +187,23 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(
     optimizationEditor.getByLabel("优化后的简历 Markdown")
   ).toBeVisible();
+  const optimizedMarkdown = optimizationEditor.getByLabel(
+    "优化后的简历 Markdown"
+  );
+  const unsavedMarkdown = `${await optimizedMarkdown.inputValue()}\n- 切换标签时保留的合成编辑`;
+  await optimizedMarkdown.fill(unsavedMarkdown);
+  await page.evaluate(() => {
+    const tabs = document.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="复盘模块"] [role="tab"]'
+    );
+    const overview = Array.from(tabs).find(
+      (tab) => tab.textContent?.trim() === "总览"
+    );
+    overview?.click();
+  });
+  await expect(optimizationEditor).toBeHidden();
+  await reviewModules.getByRole("tab", { name: "操作" }).click();
+  await expect(optimizedMarkdown).toHaveValue(unsavedMarkdown);
   await expect(optimizationEditor.getByText("证据版本 v1")).toBeVisible();
   await expect(
     optimizationEditor.locator(".optimization-evidence")
@@ -181,14 +212,21 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     .getByRole("button", { name: "放弃草稿" })
     .click();
   await expect(optimizationEditor).toHaveCount(0);
+  await reviewModules.getByRole("tab", { name: "逐题" }).click();
   await expect(
     page.getByRole("article", { name: "容量治理" }).getByText("参考答法")
   ).toBeVisible();
 
+  await page.getByRole("tab", { name: "故障处置" }).click();
+  await expect(page.locator(".report-question")).toHaveCount(1);
+  await expect(
+    page.getByRole("article", { name: "容量治理" })
+  ).toHaveCount(0);
   const skipped = page.getByRole("article", { name: "故障处置" });
   await expect(skipped.getByText("跳过", { exact: true })).toBeVisible();
   await expect(skipped.getByText("参考答法")).toBeVisible();
   await expect(skipped.getByText("暂无分数")).toBeVisible();
+  await reviewModules.getByRole("tab", { name: "操作" }).click();
   await page
     .getByRole("checkbox", { name: "选择重练 故障处置" })
     .check();
@@ -217,6 +255,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     (item) => item.role === "复盘 SRE"
   )!;
   await page.reload();
+  await reviewModules.getByRole("tab", { name: "操作" }).click();
   await expect(
     page.getByRole("checkbox", { name: "选择重练 故障处置" })
   ).toBeChecked();
@@ -284,6 +323,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(retestModel).toBeDisabled();
 
   await page.reload();
+  await reviewModules.getByRole("tab", { name: "操作" }).click();
   await expect(selectedTopic).toBeChecked();
   await expect(selectedTopic).toBeDisabled();
   await expect(unselectedTopic).not.toBeChecked();
@@ -338,10 +378,27 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   ).toHaveLength(1);
 
   await page.goto(parentRoundUrl);
+  await page
+    .getByRole("tablist", { name: "复盘模块" })
+    .getByRole("tab", { name: "操作" })
+    .click();
   await expect(selectedTopic).toBeEnabled();
   await expect(unselectedTopic).toBeEnabled();
   await expect(retestModel).toBeEnabled();
+  await page.getByRole("button", { name: "开始新一轮" }).click();
+  await expect(page).toHaveURL(
+    new RegExp(`/new/${resume.id}/${interview.id}$`)
+  );
+  await expect(
+    page.getByRole("heading", { name: "开始新一轮" })
+  ).toBeVisible();
+  await expect(
+    page.getByRole("checkbox", {
+      name: "出题时参考以往回答和薄弱项"
+    })
+  ).toBeVisible();
 
+  await page.goto(parentRoundUrl);
   await page.getByRole("tab", { name: "面试" }).click();
   const interviewCard = page
     .locator(".interview-card")
@@ -369,6 +426,10 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     page.locator(".report-panel").getByText("第 1 轮重练 · 2 版简历")
   ).toBeVisible();
   await expect(page.getByText("覆盖率 1 / 1")).toBeVisible();
+  await page
+    .getByRole("tablist", { name: "复盘模块" })
+    .getByRole("tab", { name: "操作" })
+    .click();
   await expect(
     page.getByRole("heading", { name: "只重练选中的主题" })
   ).toHaveCount(0);

@@ -58,6 +58,7 @@ export function buildInterviewIntroMessages(
 
 export interface InterviewPlanHistoryEntry {
   prompt_text: string;
+  answer_text: string;
 }
 
 export interface InterviewPlanReportSummary {
@@ -93,6 +94,7 @@ export function buildInterviewPlanMessages(
         '{"version":1,"topics":[{"id":string,"title":string,"objective":string}]}. ' +
         "Use about six substantive, non-overlapping topics when the role and resume support them; never exceed six. " +
         "Do not generate full questions. " +
+        "Use prior answer text as interview memory to avoid contradictions and revisit unfinished claims. " +
         "When prior report summaries mark skipped or weak topics, " +
         "revisit some in a new scenario and vary old question wording.",
       role: "system"
