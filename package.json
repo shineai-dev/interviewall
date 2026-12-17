@@ -21,7 +21,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@learnall/ai": "file:vendor/learnall-ai-0.1.1-interviewall.2.tgz",
+    "agent-passage": "0.5.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "^10.1.0",

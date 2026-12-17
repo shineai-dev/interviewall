@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 
-import type { AgentCommand, AgentKind } from "@learnall/ai";
+import type { AgentCommand, AgentKind } from "./providers.js";
 import {
   APP_ID,
   PROTOCOL_VERSION,
@@ -291,6 +291,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     );
     stopStores.unshift(() => optimization.close());
     const deletions = createDeletionStore(database, {
+      deleteSession: (id) => providerGateway.deleteSession(id),
       ownerId: LOCAL_OWNER_ID,
       rounds,
       reports,
@@ -298,6 +299,8 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       voiceDrafts,
       now: options.now
     });
+    stopStores.unshift(() => deletions.close());
+    await deletions.flushSessions();
     const apiHandler = createApiHandler({
       workspaceId: workspace.id,
       database,

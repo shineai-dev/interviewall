@@ -1993,6 +1993,8 @@ describe("interviews and recoverable rounds", () => {
       expect(advanced.data.answers).toHaveLength(1);
       expect(advanced.data.answers[0]?.text).toBe(introText);
       expect(modelB.calls.map((entry) => entry.purpose)).toEqual(["question"]);
+      expect(modelB.calls[0]?.conversationId).toBe(round.conversationId);
+      expect(modelB.calls[0]?.requestId).not.toBe(modelA.calls.at(-1)?.requestId);
     } finally {
       modelA.releaseQuestion();
       await Promise.allSettled([pendingAnswer]);

@@ -44,6 +44,7 @@ const ROUND_RECEIPT_OPERATIONS = new Set([
 ]);
 
 export interface DeletionStoreOptions {
+  deleteSession: (id: string) => Promise<void>;
   ownerId: string;
   rounds: RoundStore;
   reports: ReportStore;
@@ -98,12 +99,52 @@ function hashRequest(value: { id: string; resource: "interview" | "round" }): st
 
 export class DeletionStore {
   private readonly now: Clock;
+  private retry?: NodeJS.Timeout;
+  private pending = Promise.resolve();
+  private closed = false;
 
   constructor(
     private readonly database: LocalDatabase,
     private readonly options: DeletionStoreOptions
   ) {
     this.now = options.now ?? Date.now;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    clearTimeout(this.retry);
+    await this.pending;
+  }
+
+  flushSessions(): Promise<void> {
+    this.pending = this.pending.then(async () => {
+      if (this.closed) return;
+      const db = this.database.connection;
+      const rows = db.prepare(
+        "SELECT session_id FROM pending_session_deletions WHERE owner_id = ?"
+      ).all(this.options.ownerId);
+      for (const row of rows) {
+        const id = String(row.session_id);
+        try {
+          await this.options.deleteSession(id);
+          db.prepare("DELETE FROM pending_session_deletions WHERE owner_id = ? AND session_id = ?")
+            .run(this.options.ownerId, id);
+        } catch {
+          // An in-flight turn in another process may still own the session.
+          this.scheduleRetry();
+        }
+      }
+    }).catch(() => this.scheduleRetry());
+    return this.pending;
+  }
+
+  private scheduleRetry(): void {
+    if (this.closed || this.retry) return;
+    this.retry = setTimeout(() => {
+      this.retry = undefined;
+      void this.flushSessions();
+    }, 15_000);
+    this.retry.unref();
   }
 
   async deleteRound(
@@ -150,6 +191,7 @@ export class DeletionStore {
       return result.replay;
     }
     this.cancelCallbacks(result.plan);
+    await this.flushSessions();
     await this.options.voiceDrafts.removeAudioFiles(result.plan.audioFiles);
     return result.response;
   }
@@ -201,6 +243,7 @@ export class DeletionStore {
       return result.replay;
     }
     this.cancelCallbacks(result.plan);
+    await this.flushSessions();
     await this.options.voiceDrafts.removeAudioFiles(result.plan.audioFiles);
     return result.response;
   }

@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -137,9 +137,14 @@ function agentCommand(kind: "codex" | "dsh" | "codebuddy") {
     : { args: [agentFixture, "acp"], executable: process.execPath };
 }
 
-function codexCommand(logPath?: string) {
+function codexCommand(logPath?: string, releasePath?: string) {
   return {
-    args: logPath ? [codexFixture, logPath] : [codexFixture],
+    args:
+      logPath === undefined
+        ? [codexFixture]
+        : releasePath === undefined
+          ? [codexFixture, logPath]
+          : [codexFixture, logPath, releasePath],
     executable: process.execPath
   };
 }
@@ -158,6 +163,40 @@ async function readProtocolLog(
           params?: Record<string, unknown>;
         }
     );
+}
+
+async function waitForProtocolLog(
+  path: string,
+  predicate: (
+    entries: Array<{ method?: string; params?: Record<string, unknown> }>
+  ) => boolean,
+  timeoutMs = 3_000
+): Promise<Array<{ method?: string; params?: Record<string, unknown> }>> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const entries = await readProtocolLog(path);
+      if (predicate(entries)) {
+        return entries;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(
+    `protocol condition timed out: ${lastError instanceof Error ? lastError.message : path}`
+  );
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function startWorkspace(
@@ -506,7 +545,7 @@ describe("provider settings and four routes", () => {
         model
       });
       expect(checked.status).toBe(200);
-      expect(checked.data).toMatchObject({
+      expect(checked.data, connectionId + checked.data.message).toMatchObject({
         valid: true,
         models: expect.arrayContaining([expect.objectContaining({ id: model })])
       });
@@ -743,6 +782,7 @@ describe("model transport integration", () => {
 
   it("discards a command resolution that finishes after the attempt deadline", async () => {
     const dataDir = await createWorkspace();
+    const logPath = join(dataDir, "late-codex.jsonl");
     const settings = await openProviderSettings({
       dataDir,
       vault: new MemoryCredentialVault()
@@ -757,13 +797,8 @@ describe("model transport integration", () => {
       args: string[];
       executable: string;
     }>();
-    let factoryCalls = 0;
     const gateway = new ProviderGateway({
       commandResolver: () => command.promise,
-      connectionFactory: () => {
-        factoryCalls += 1;
-        throw new Error("A late transport factory call is forbidden");
-      },
       dataDir,
       settings,
       timeoutMs: 10
@@ -783,100 +818,73 @@ describe("model transport integration", () => {
     );
 
     expect(outcome).toBe("rejected");
-    command.resolve({ args: [codexFixture], executable: process.execPath });
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(factoryCalls).toBe(0);
+    command.resolve(codexCommand(logPath));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await fileExists(`${logPath}.started`)).toBe(false);
+    expect(await fileExists(logPath)).toBe(false);
     expect(await settleWithin(150, gateway.close())).toBe("fulfilled");
   });
 
   it.each(["default route", "model catalog"] as const)(
-    "keeps a live Agent transport when another service changes only the %s",
+    "keeps a live SDK session when another service changes only the %s",
     async (changedSetting) => {
       const dataDir = await createWorkspace();
       const vault = new MemoryCredentialVault();
+      const logPath = join(dataDir, "live-sdk.jsonl");
+      const releasePath = join(dataDir, "release-first.jsonl");
       const writer = await openProviderSettings({ dataDir, vault });
       await writer.saveConnection("cached-agent", {
         defaultModel: "fixture-codex",
         kind: "codex",
-        models: ["alternate"],
+        models: ["fixture-codex", "alternate"],
         name: "Synthetic Agent"
       });
       const reader = await openProviderSettings({ dataDir, vault });
-      const firstStarted = deferred<void>();
-      const releaseFirst = deferred<void>();
-      const transportClosed = deferred<void>();
-      let factoryCalls = 0;
-      let closeCalls = 0;
       const gateway = new ProviderGateway({
-        commandResolver: async () => ({ executable: process.execPath, args: [] }),
-        connectionFactory: () => {
-          factoryCalls += 1;
-          return {
-            stateful: true,
-            async close() {
-              closeCalls += 1;
-              transportClosed.resolve();
-            },
-            async *stream(request) {
-              const text = request.messages.at(-1)!.content;
-              if (text === "first") {
-                firstStarted.resolve();
-                await Promise.race([
-                  releaseFirst.promise,
-                  transportClosed.promise.then(() => {
-                    throw new Error("The live Agent transport was closed");
-                  })
-                ]);
-              }
-              yield { type: "text-delta", delta: text };
-              yield {
-                type: "completed",
-                finishReason: "stop",
-                reportedModel: request.model,
-                usage: {
-                  inputTokens: null,
-                  outputTokens: null,
-                  reported: false,
-                  totalTokens: null
-                }
-              };
-            }
-          };
-        },
+        commandResolver: async () =>
+          codexCommand(logPath, releasePath),
         dataDir,
         settings: reader,
         timeoutMs: 5_000
       });
       const complete = (text: string) => gateway.complete(
         {
-          conversationId: `conversation-${text}`,
-          messages: [{ content: text, role: "user" }],
+          conversationId:
+            text === "first" ? "live-first-conversation" : "live-second-conversation",
+          messages: [
+            {
+              content: text === "first" ? "__fixture_hold__" : text,
+              role: "user"
+            }
+          ],
           purpose: "question",
           requestId: `request-${text}`,
           route: { connectionId: "cached-agent", model: "fixture-codex" }
         },
         new AbortController().signal
       );
-      const first = complete("first").then(
-        (text) => ({ text }),
-        (error: Error) => ({ error: error.message })
-      );
+      const first = complete("first");
+      let firstObserved = false;
       try {
-        await firstStarted.promise;
+        await waitForProtocolLog(
+          logPath,
+          (entries) => entries.some((entry) => entry.method === "turn/start")
+        );
         if (changedSetting === "default route") {
           await writer.setDefaultRoute({ connectionId: "cached-agent", model: "alternate" });
         } else {
           await writer.setModels("cached-agent", ["discovered"]);
         }
-        await expect(complete("second")).resolves.toBe("second");
-        releaseFirst.resolve();
-        expect(await first).toEqual({ text: "first" });
-        expect(factoryCalls).toBe(1);
-        expect(closeCalls).toBe(0);
+        await expect(complete("second")).resolves.toBe("CODEX");
+        firstObserved = true;
+        await writeFile(releasePath, "release\n");
+        await expect(first).resolves.toBe("CODEX");
       } finally {
-        releaseFirst.resolve();
+        if (!firstObserved) {
+          await writeFile(releasePath, "release\n").catch(() => undefined);
+        }
         await gateway.close();
-        await first;
+        await first.catch(() => undefined);
       }
     }
   );
@@ -893,32 +901,12 @@ describe("model transport integration", () => {
     } as const;
     await writer.saveConnection("cached-agent", registration);
     const reader = await openProviderSettings({ dataDir, now, vault });
-    let transportCount = 0;
-    const closedTransports: string[] = [];
+    const logPaths: string[] = [];
     const gateway = new ProviderGateway({
-      commandResolver: async () => ({ executable: process.execPath, args: [] }),
-      connectionFactory: () => {
-        const identity = `transport-${++transportCount}`;
-        return {
-          stateful: true,
-          async close() {
-            closedTransports.push(identity);
-          },
-          async *stream(request) {
-            yield { type: "text-delta", delta: identity };
-            yield {
-              type: "completed",
-              finishReason: "stop",
-              reportedModel: request.model,
-              usage: {
-                inputTokens: null,
-                outputTokens: null,
-                reported: false,
-                totalTokens: null
-              }
-            };
-          }
-        };
+      commandResolver: async () => {
+        const logPath = join(dataDir, `transport-${logPaths.length + 1}.jsonl`);
+        logPaths.push(logPath);
+        return codexCommand(logPath);
       },
       dataDir,
       settings: reader,
@@ -936,11 +924,35 @@ describe("model transport integration", () => {
     );
 
     try {
-      await expect(complete("before")).resolves.toBe("transport-1");
+      await expect(complete("before")).resolves.toBe("CODEX");
       await writer.deleteConnection("cached-agent");
       await writer.saveConnection("cached-agent", registration);
-      await expect(complete("after")).resolves.toBe("transport-2");
-      expect(closedTransports).toEqual(["transport-1"]);
+      await expect(complete("after")).resolves.toBe("CODEX");
+
+      expect(logPaths.length).toBeGreaterThanOrEqual(2);
+      const logs = await Promise.all(
+        logPaths.map(async (path) => ({
+          entries: await readProtocolLog(path).catch(() => []),
+          path
+        }))
+      );
+      const beforeLogs = logs.filter(({ entries }) =>
+        entries.some(
+          (entry) =>
+            entry.method === "turn/start" &&
+            JSON.stringify(entry.params).includes("before")
+        )
+      );
+      const afterLogs = logs.filter(({ entries }) =>
+        entries.some(
+          (entry) =>
+            entry.method === "turn/start" &&
+            JSON.stringify(entry.params).includes("after")
+        )
+      );
+      expect(beforeLogs).toHaveLength(1);
+      expect(afterLogs).toHaveLength(1);
+      expect(afterLogs[0]?.path).not.toBe(beforeLogs[0]?.path);
     } finally {
       await gateway.close();
     }
@@ -985,7 +997,7 @@ describe("model transport integration", () => {
     }
   });
 
-  it("uses a fresh stateful SDK session after malformed plan text", async () => {
+  it("repairs malformed plan text in the same round session with a new request id", async () => {
     const dataDir = await createWorkspace();
     const logPath = join(dataDir, "codex-protocol.jsonl");
     const workspace = await startWorkspace(dataDir, {
@@ -1027,20 +1039,27 @@ describe("model transport integration", () => {
     expect(advanced.data.answers).toHaveLength(1);
 
     const methods = entries.map((entry) => entry.method);
-    expect(methods.filter((method) => method === "thread/start").length).toBe(4);
-    expect(methods).not.toContain("thread/resume");
+    expect(methods.filter((method) => method === "thread/start")).toHaveLength(1);
+    expect(methods.filter((method) => method === "thread/resume")).toHaveLength(3);
     const planTurns = entries.filter(
       (entry) =>
         entry.method === "turn/start" &&
         JSON.stringify(entry.params).includes("interview_plan")
     );
     expect(planTurns).toHaveLength(2);
+    expect(planTurns.map((entry) => entry.params?.clientUserMessageId)).toEqual([
+      expect.any(String),
+      expect.any(String)
+    ]);
+    expect(planTurns[0]?.params?.clientUserMessageId).not.toBe(
+      planTurns[1]?.params?.clientUserMessageId
+    );
     expect(JSON.stringify(planTurns[1]?.params)).toContain(
       "八年合成系统 SRE 经验"
     );
   });
 
-  it("isolates report and resume stages that share a durable conversation ID", async () => {
+  it("uses conversationId as the SDK session identity and isolates report from resume", async () => {
     const dataDir = await createWorkspace();
     const logPath = join(dataDir, "codex-stages.jsonl");
     const settings = await openProviderSettings({
@@ -1062,7 +1081,7 @@ describe("model transport integration", () => {
     const signal = new AbortController().signal;
     const report = await gateway.complete(
       {
-        conversationId: "shared-durable-conversation",
+        conversationId: "durable-report-conversation",
         messages: [{ content: "provider_stage_report", role: "user" }],
         purpose: "report",
         requestId: "durable-report-job",
@@ -1072,7 +1091,7 @@ describe("model transport integration", () => {
     );
     const resume = await gateway.complete(
       {
-        conversationId: "shared-durable-conversation",
+        conversationId: "durable-resume-conversation",
         messages: [{ content: "provider_stage_resume", role: "user" }],
         purpose: "resume",
         requestId: "durable-resume-job",
@@ -1080,16 +1099,28 @@ describe("model transport integration", () => {
       },
       signal
     );
+    const reportFollowUp = await gateway.complete(
+      {
+        conversationId: "durable-report-conversation",
+        messages: [{ content: "provider_stage_report", role: "user" }],
+        purpose: "report",
+        requestId: "durable-report-follow-up",
+        route: { connectionId: "stage-codex", model: "fixture-codex" }
+      },
+      signal
+    );
 
     expect(report).toBe("REPORT");
     expect(resume).toBe("RESUME");
-    const methods = (await readProtocolLog(logPath)).map(
-      (entry) => entry.method
-    );
-    expect(methods.filter((method) => method === "thread/start")).toHaveLength(
-      2
-    );
-    expect(methods).not.toContain("thread/resume");
+    expect(reportFollowUp).toBe("REPORT");
+    const entries = await readProtocolLog(logPath);
+    const methods = entries.map((entry) => entry.method);
+    expect(methods.filter((method) => method === "thread/start")).toHaveLength(2);
+    expect(methods.filter((method) => method === "thread/resume")).toHaveLength(1);
+    const started = entries.filter((entry) => entry.method === "thread/started");
+    const resumed = entries.find((entry) => entry.method === "thread/resume");
+    expect(resumed?.params?.threadId).toBe(started[0]?.params?.threadId);
+    expect(resumed?.params?.threadId).not.toBe(started[1]?.params?.threadId);
     await gateway.close();
   });
 
@@ -1243,7 +1274,227 @@ describe("model transport integration", () => {
     expect(secondUpstream.requests).toHaveLength(1);
   });
 
-  it("sends explicit empty history so cached SDK exchanges do not enter a new model call", async () => {
+  it("resumes after restart with only new interview evidence and deletes the SDK history", async () => {
+    const dataDir = await createWorkspace();
+    const logPath = join(dataDir, "ongoing.jsonl");
+    const settings = await openProviderSettings({ dataDir, vault: new MemoryCredentialVault() });
+    await settings.saveConnection("ongoing", {
+      defaultModel: "fixture-codex", kind: "codex", models: ["fixture-codex"], name: "Codex"
+    });
+    const open = () => new ProviderGateway({
+      commandResolver: async () => codexCommand(logPath), dataDir, settings
+    });
+    const send = (gateway: ProviderGateway, answers: string[]) => gateway.complete({
+      conversationId: "ongoing-round", requestId: "turn-" + answers.length,
+      route: { connectionId: "ongoing", model: "fixture-codex" },
+      purpose: "question",
+      messages: [{ role: "user", content: JSON.stringify({
+        task: "interview_question", currentTopicId: "topic_1", resume: "LOCKED_RESUME",
+        plan: [{ id: "topic_1" }], prompts: [], answers: answers.map(text => ({ text }))
+      }) }]
+    }, new AbortController().signal);
+    const first = open();
+    try {
+      await send(first, ["ORIGINAL_ANSWER"]);
+    } finally {
+      await first.close();
+    }
+    const second = open();
+    try {
+      await send(second, ["ORIGINAL_ANSWER", "NEW_EVIDENCE"]);
+      const turns = (await readProtocolLog(logPath)).filter(row => row.method === "turn/start");
+      expect(turns).toHaveLength(2);
+      expect(JSON.stringify(turns[1])).toContain("NEW_EVIDENCE");
+      expect(JSON.stringify(turns[1])).not.toContain("ORIGINAL_ANSWER");
+      expect(JSON.stringify(turns[1])).not.toContain("LOCKED_RESUME");
+      await second.deleteSession("ongoing-round");
+      await expect(send(second, ["STALE_JOB"])).rejects.toThrow("MODEL_SESSION_DELETED");
+    } finally {
+      await second.close();
+    }
+  });
+
+  it("keeps one SDK session context across a connection switch", async () => {
+    const dataDir = await createWorkspace();
+    const codexLog = join(dataDir, "switch-codex.jsonl");
+    const acpLog = join(dataDir, "switch-acp.jsonl");
+    const modelFile = join(dataDir, "switch-models.json");
+    await writeFile(
+      modelFile,
+      JSON.stringify({
+        currentModelId: "fixture-agent",
+        models: ["fixture-agent"]
+      })
+    );
+    const settings = await openProviderSettings({
+      dataDir,
+      vault: new MemoryCredentialVault()
+    });
+    await settings.saveConnection("source-codex", {
+      defaultModel: "fixture-codex",
+      kind: "codex",
+      models: ["fixture-codex"],
+      name: "源 Codex"
+    });
+    await settings.saveConnection("target-acp", {
+      defaultModel: "fixture-agent",
+      kind: "dsh",
+      models: ["fixture-agent"],
+      name: "目标 ACP"
+    });
+    const gateway = new ProviderGateway({
+      commandResolver: async (kind) =>
+        kind === "codex"
+          ? codexCommand(codexLog)
+          : {
+              args: [agentFixture, "acp", modelFile, acpLog],
+              executable: process.execPath
+            },
+      dataDir,
+      settings,
+      timeoutMs: 5_000
+    });
+    const signal = new AbortController().signal;
+
+    try {
+      await expect(
+        gateway.complete(
+          {
+            conversationId: "shared-round-session",
+            messages: [{ content: "remember ORCHID", role: "user" }],
+            purpose: "question",
+            requestId: "switch-context-1",
+            route: {
+              connectionId: "source-codex",
+              model: "fixture-codex"
+            }
+          },
+          signal
+        )
+      ).resolves.toBe("CODEX");
+      await expect(
+        gateway.complete(
+          {
+            conversationId: "shared-round-session",
+            messages: [{ content: "provider_context_probe", role: "user" }],
+            purpose: "question",
+            requestId: "switch-context-2",
+            route: {
+              connectionId: "target-acp",
+              model: "fixture-agent"
+            }
+          },
+          signal
+        )
+      ).resolves.toBe("CONTEXT:ORCHID");
+
+      const acpEntries = await readProtocolLog(acpLog);
+      const prompts = acpEntries.filter((entry) => entry.method === "session/prompt");
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toMatchObject({ text: expect.stringContaining("ORCHID") });
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("denies protocol permission requests by default", async () => {
+    const dataDir = await createWorkspace();
+    const logPath = join(dataDir, "permission-codex.jsonl");
+    const settings = await openProviderSettings({
+      dataDir,
+      vault: new MemoryCredentialVault()
+    });
+    await settings.saveConnection("permission-codex", {
+      defaultModel: "fixture-codex",
+      kind: "codex",
+      models: ["fixture-codex"],
+      name: "权限测试 Codex"
+    });
+    const gateway = new ProviderGateway({
+      commandResolver: async () => codexCommand(logPath),
+      dataDir,
+      settings,
+      timeoutMs: 5_000
+    });
+
+    try {
+      await expect(
+        gateway.complete(
+          {
+            conversationId: "permission-conversation",
+            messages: [{ content: "__fixture_permission__", role: "user" }],
+            purpose: "question",
+            requestId: "permission-request",
+            route: {
+              connectionId: "permission-codex",
+              model: "fixture-codex"
+            }
+          },
+          new AbortController().signal
+        )
+      ).resolves.toBe("PERMISSION_DENIED");
+      const response = (await readProtocolLog(logPath)).find(
+        (entry) => entry.method === "server/response"
+      );
+      expect(response?.params?.result).toEqual({ decision: "decline" });
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it.each(["timeout", "cancel"] as const)(
+    "propagates AgentPassage %s to a held protocol turn",
+    async (mode) => {
+      const dataDir = await createWorkspace();
+      const logPath = join(dataDir, `${mode}-codex.jsonl`);
+      const settings = await openProviderSettings({
+        dataDir,
+        vault: new MemoryCredentialVault()
+      });
+      await settings.saveConnection("held-agent", {
+        defaultModel: "fixture-codex",
+        kind: "codex",
+        models: ["fixture-codex"],
+        name: "挂起协议"
+      });
+      const gateway = new ProviderGateway({
+        commandResolver: async () => codexCommand(logPath),
+        dataDir,
+        settings,
+        timeoutMs: mode === "timeout" ? 120 : 5_000
+      });
+      const controller = new AbortController();
+      try {
+        const pending = gateway.complete(
+          {
+            conversationId: `held-${mode}`,
+            messages: [{ content: "__fixture_hold__", role: "user" }],
+            purpose: "question",
+            requestId: `held-${mode}`,
+            route: {
+              connectionId: "held-agent",
+              model: "fixture-codex"
+            }
+          },
+          controller.signal
+        );
+        if (mode === "cancel") {
+          await waitForProtocolLog(logPath, (entries) =>
+            entries.some((entry) => entry.method === "turn/start")
+          );
+          controller.abort(new Error("synthetic cancellation"));
+        }
+        await expect(pending).rejects.toThrow(
+          mode === "timeout" ? "MODEL_TIMEOUT" : "MODEL_CANCELLED"
+        );
+      } finally {
+        controller.abort();
+        await gateway.close();
+      }
+    }
+  );
+
+  it("does not leak cached SDK history into stateless API calls", async () => {
     const upstream = await startOpenAIUpstream((request) => {
       const task = readTask(request);
       if (task === "interview_intro") {

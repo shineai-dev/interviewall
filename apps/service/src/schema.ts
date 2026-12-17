@@ -1225,6 +1225,38 @@ const migrations: Migration[] = [
           config.timeout_ms
         );
     }
+  },
+  {
+    version: 16,
+    name: "agent_passage_session_cleanup",
+    apply(database) {
+      // Queue cleanup atomically with deletion, including nested retests.
+      database.exec(`
+        CREATE TABLE pending_session_deletions (
+          owner_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          PRIMARY KEY (owner_id, session_id)
+        );
+      `);
+      for (const table of [
+        "interview_rounds", "round_route_changes", "round_reports", "optimization_drafts"
+      ]) {
+        database.exec(`
+          CREATE TRIGGER cleanup_${table}_session AFTER DELETE ON ${table}
+          BEGIN
+            INSERT OR IGNORE INTO pending_session_deletions(owner_id, session_id)
+            VALUES (OLD.owner_id, OLD.conversation_id);
+          END;
+        `);
+      }
+      database.exec(`
+        CREATE TRIGGER cleanup_previous_round_session AFTER DELETE ON round_route_changes
+        BEGIN
+          INSERT OR IGNORE INTO pending_session_deletions(owner_id, session_id)
+          VALUES (OLD.owner_id, OLD.previous_conversation_id);
+        END;
+      `);
+    }
   }
 ];
 

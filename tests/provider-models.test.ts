@@ -206,13 +206,13 @@ describe("automatic provider model discovery", () => {
       })
     );
     await expect(
-      gateway.complete(request, new AbortController().signal)
+      gateway.complete(
+        { ...request, requestId: "native-default-2", conversationId: "native-round-2" },
+        new AbortController().signal
+      )
     ).resolves.toBe("CERULEAN");
 
     const messages = await readAgentLog(requestLog);
-    expect(
-      messages.filter((message) => message.method === "session/new")
-    ).toHaveLength(2);
     expect(
       messages
         .filter((message) => message.method === "session/prompt")
@@ -224,6 +224,63 @@ describe("automatic provider model discovery", () => {
     expect((await settings.getPublicSettings()).connections[0]).toMatchObject({
       defaultModel: "auto",
       models: ["auto"]
+    });
+  });
+
+  it("discovers Codex client models and uses the advertised default for auto", async () => {
+    const dataDir = await workspace();
+    const requestLog = join(dataDir, "codex-models.jsonl");
+    const settings = await openProviderSettings({
+      dataDir,
+      vault: new MemoryCredentialVault()
+    });
+    await settings.saveConnection("codex", {
+      defaultModel: "",
+      kind: "codex",
+      name: "Codex catalog"
+    });
+    const gateway = new ProviderGateway({
+      commandResolver: async () => ({
+        args: [
+          join(directory, "fixtures", "codex-protocol-fixture.mjs"),
+          requestLog
+        ],
+        executable: process.execPath
+      }),
+      dataDir,
+      settings,
+      timeoutMs: 5_000
+    });
+    cleanups.unshift(() => gateway.close());
+
+    await expect(gateway.checkConnection("codex", "")).resolves.toMatchObject({
+      models: [
+        { id: "fixture-codex", label: "Fixture Codex" },
+        { id: "fixture-codex-alt", label: "Fixture Codex Alt" }
+      ],
+      valid: true
+    });
+    await expect(
+      gateway.complete(
+        {
+          conversationId: "codex-auto-default",
+          messages: [{ content: "client default", role: "user" }],
+          purpose: "question",
+          requestId: "codex-auto-default",
+          route: { connectionId: "codex", model: "auto" }
+        },
+        new AbortController().signal
+      )
+    ).resolves.toBe("CODEX");
+
+    const messages = await readAgentLog(requestLog);
+    const thread = messages.find((message) => message.method === "thread/start");
+    expect(thread?.params).toMatchObject({
+      model: "fixture-codex"
+    });
+    expect((await settings.getPublicSettings()).connections[0]).toMatchObject({
+      defaultModel: "auto",
+      models: ["auto", "fixture-codex", "fixture-codex-alt"]
     });
   });
 
@@ -363,13 +420,14 @@ describe("automatic provider model discovery", () => {
     await expect(gateway.checkConnection("acp", "")).resolves.toMatchObject({
       models: [
         { id: "native-new-first", label: "Fixture native-new-first" },
-        { id: "native-pinned", label: "Fixture native-pinned" }
+        { id: "native-pinned", label: "Fixture native-pinned" },
+        { id: "native-default", label: "native-default" }
       ],
       valid: true
     });
     expect((await settings.getPublicSettings()).connections[0]).toMatchObject({
       defaultModel: "native-pinned",
-      models: ["native-pinned", "native-new-first"]
+      models: ["native-pinned", "native-new-first", "native-default"]
     });
   });
 });

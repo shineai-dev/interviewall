@@ -84,9 +84,13 @@ npm run desktop:start
 
 ## 模型连接
 
+InterviewAll 服务使用 `agent-passage@0.5.0` 对接本地 Agent。每轮独立保存对话，同轮切换 Agent 时会向所选服务提供必要的上下文。复盘和简历优化各自使用独立会话。开始新一轮时，是否引用以前的回答仍由开轮选项决定。
+
+SDK 会话保存在当前工作区的 `agent-passage.sqlite`。删除面试或轮次时，业务库会同时登记关联会话的清理任务。服务在提交删除后调用 SDK 的 `deleteSession`，遇到占用等失败会定期重试，并在重启后继续。清理范围为 InterviewAll 的 SDK 记录，外部客户端的原生历史由相应客户端管理。
+
 在“设置”添加面试模型连接。API 连接可从服务提供的模型列表选择；ACP 连接可沿用客户端当前模型。
 
-- OpenAI Chat Completions 兼容 API。填写接口地址和 API 密钥。
+- OpenAI Chat Completions 兼容 API。填写接口地址和 API 密钥。API 直接发送业务消息，兼容 JSON 和 SSE 响应，不创建本地 Agent 会话。
 - Codex app-server。使用本机 Codex CLI 的 app-server。
 - DeepSeek Harness ACP。使用本机 DeepSeek Harness 的 ACP 命令。
 - CodeBuddy ACP。使用本机 CodeBuddy 的 ACP 命令。

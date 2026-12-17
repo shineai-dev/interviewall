@@ -3009,13 +3009,21 @@ export class RoundStore {
       throw new ModelOutputError("Generation job token is missing");
     }
     const messages = this.buildModelMessages(job, round);
+    // Route changes have their own audit IDs. Keep a single SDK history even
+    // when resuming a pre-migration round which has already changed routes.
+    const originalRoute = this.database.connection.prepare(`
+      SELECT previous_conversation_id FROM round_route_changes
+      WHERE owner_id = ? AND round_id = ?
+      ORDER BY rowid LIMIT 1
+    `).get(this.ownerId, round.id);
     const request: ModelCompletionRequest = {
       route: {
         connectionId: round.route_connection_id,
         model: round.route_model
       },
-      conversationId: round.conversation_id,
-      requestId: job.request_id,
+      conversationId: originalRoute ? String(originalRoute.previous_conversation_id) : round.conversation_id,
+      // A rejected model response is already a completed turn to the SDK.
+      requestId: `${job.request_id}:${job.attempt}`,
       purpose: this.isOpeningGeneration(round) ? "intro" : job.stage,
       messages
     };

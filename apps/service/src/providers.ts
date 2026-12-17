@@ -6,21 +6,6 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 
-import {
-  AcpAgentConnection,
-  CodexAgentConnection,
-  ConversationRuntime,
-  ModelClientError,
-  OpenAICompatibleConnection,
-  createConversationConnection,
-  normalizeOpenAIEndpoint,
-  resolveInstalledAgentCommand,
-  type AgentCommand,
-  type AgentKind,
-  type ConversationConnection,
-  type ModelEvent
-} from "@learnall/ai";
-
 import type {
   ModelCompletionRequest,
   ModelGateway,
@@ -33,6 +18,15 @@ import type {
   Route,
   SaveProviderConnectionRequest
 } from "../../../packages/contracts/src/index.js";
+import { normalizeOpenAIEndpoint, completeApi } from "./passage-api.js";
+import {
+  PassageTransport,
+  type AgentCommand,
+  type AgentConnectionTarget,
+  type AgentKind
+} from "./passage-transport.js";
+
+export type { AgentCommand, AgentKind } from "./passage-transport.js";
 
 const MAX_MODELS = 200;
 const MAX_MODEL_LENGTH = 240;
@@ -46,7 +40,6 @@ const PROVIDER_KINDS = new Set<ProviderKind>([
   "dsh",
   "codebuddy"
 ]);
-const ACP_PROVIDER_KINDS = new Set<ProviderKind>(["dsh", "codebuddy"]);
 
 interface PersistedConnection {
   id: string;
@@ -98,7 +91,6 @@ export interface ProviderGatewayOptions {
   dataDir: string;
   settings: ProviderSettingsService;
   commandResolver?: (kind: AgentKind) => Promise<AgentCommand>;
-  connectionFactory?: typeof createConversationConnection;
   timeoutMs?: number;
   newId?: () => string;
 }
@@ -846,31 +838,6 @@ export class ProviderSettingsService {
   }
 }
 
-interface CachedConnection {
-  connection: ConversationConnection;
-  signature: string;
-}
-
-interface ConnectionCloseResult {
-  close?: () => Promise<void>;
-}
-
-function textFromEvents(events: readonly ModelEvent[]): {
-  completed: boolean;
-  text: string;
-} {
-  return {
-    completed: events.some((event) => event.type === "completed"),
-    text: events
-      .filter(
-        (event): event is Extract<ModelEvent, { type: "text-delta" }> =>
-          event.type === "text-delta"
-      )
-      .map((event) => event.delta)
-      .join("")
-  };
-}
-
 function abortReason(signal: AbortSignal): Error {
   return signal.reason instanceof Error
     ? signal.reason
@@ -904,34 +871,118 @@ function raceWithSignal<T>(
   });
 }
 
-function closeWithoutWaiting(connection: unknown): void {
-  try {
-    void Promise.resolve(
-      (connection as ConnectionCloseResult | undefined)?.close?.()
-    ).catch(() => undefined);
-  } catch {
-    // Best-effort cleanup must not hold the request or shutdown path.
+const MODEL_CLIENT_ERROR_CODES = new Set([
+  "configuration",
+  "cancelled",
+  "unauthorized",
+  "rate_limited",
+  "server",
+  "upstream",
+  "malformed_response",
+  "network"
+]);
+
+function isModelClientErrorCode(value: unknown): value is string {
+  return typeof value === "string" && MODEL_CLIENT_ERROR_CODES.has(value);
+}
+
+function providerClientError(
+  message: string,
+  code: string,
+  cause?: unknown
+): Error {
+  const error = new Error(
+    message,
+    cause === undefined ? undefined : { cause }
+  ) as Error & { code?: string };
+  error.code = code;
+  return error;
+}
+
+function normalizeGatewayError(error: unknown): unknown {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    isModelClientErrorCode(error.code)
+  ) {
+    return new Error(`MODEL_${error.code.toUpperCase()}`, { cause: error });
   }
+  return error;
+}
+
+function apiModelsUrl(endpoint: string): string {
+  const url = new URL(endpoint);
+  let path = url.pathname.replace(/\/+$/, "");
+  if (/\/chat\/completions$/i.test(path)) {
+    path = path.replace(/\/chat\/completions$/i, "/models");
+  } else if (!/\/models$/i.test(path)) {
+    path = `${path}/models`;
+  }
+  url.pathname = path || "/models";
+  url.hash = "";
+  return url.toString();
+}
+
+function parseApiModels(raw: string): ProviderModel[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (cause) {
+    throw providerClientError(
+      "API model discovery returned invalid JSON",
+      "malformed_response",
+      cause
+    );
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw providerClientError(
+      "API model discovery returned an invalid payload",
+      "malformed_response"
+    );
+  }
+  const record = parsed as Record<string, unknown>;
+  const entries = Array.isArray(record.data)
+    ? record.data
+    : Array.isArray(record.models)
+      ? record.models
+      : [];
+  const seen = new Set<string>();
+  const models: ProviderModel[] = [];
+  for (const entry of entries) {
+    const candidate =
+      typeof entry === "string"
+        ? entry
+        : typeof entry === "object" && entry !== null && !Array.isArray(entry)
+          ? (entry as Record<string, unknown>).id
+          : undefined;
+    if (typeof candidate !== "string") {
+      continue;
+    }
+    const id = candidate.trim();
+    if (!id || id.length > MAX_MODEL_LENGTH || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    models.push({ id });
+    if (models.length >= MAX_MODELS) {
+      break;
+    }
+  }
+  return models;
 }
 
 export class ProviderGateway implements ModelGateway {
   readonly #settings: ProviderSettingsService;
   readonly #dataDir: string;
-  readonly #commandResolver: (kind: AgentKind) => Promise<AgentCommand>;
-  readonly #connectionFactory: typeof createConversationConnection;
   readonly #timeoutMs: number;
   readonly #newId: () => string;
-  readonly #connections = new Map<string, CachedConnection>();
+  readonly #transport: PassageTransport;
   #closed = false;
 
   constructor(options: ProviderGatewayOptions) {
     this.#settings = options.settings;
     this.#dataDir = options.dataDir;
-    this.#commandResolver =
-      options.commandResolver ??
-      ((kind) => resolveInstalledAgentCommand(kind));
-    this.#connectionFactory =
-      options.connectionFactory ?? createConversationConnection;
     this.#timeoutMs = options.timeoutMs ?? PROVIDER_TIMEOUT_MS;
     this.#newId = options.newId ?? randomUUID;
     if (
@@ -945,6 +996,11 @@ export class ProviderGateway implements ModelGateway {
         "Provider timeout must be between 1 and 90000 milliseconds"
       );
     }
+    this.#transport = new PassageTransport({
+      commandResolver: options.commandResolver,
+      dataDir: this.#dataDir,
+      timeoutMs: this.#timeoutMs
+    });
   }
 
   async complete(
@@ -968,56 +1024,31 @@ export class ProviderGateway implements ModelGateway {
     }, this.#timeoutMs);
     timeout.unref();
 
-    const attemptId = this.#newId();
-    let model: string;
     try {
-      model = await this.#resolveCompletionModel(input.route, controller.signal);
-    } catch (error) {
-      clearTimeout(timeout);
-      signal.removeEventListener("abort", abortFromCaller);
-      if (timedOut) {
-        throw new Error("MODEL_TIMEOUT", { cause: error });
-      }
-      if (signal.aborted) {
-        throw new Error("MODEL_CANCELLED", { cause: error });
-      }
-      if (error instanceof ModelClientError) {
-        throw new Error(`MODEL_${error.code.toUpperCase()}`, { cause: error });
-      }
-      throw error;
-    }
-    const runtime = new ConversationRuntime({
-      historyBudget: {
-        maxBytes: 128 * 1024,
-        maxMessages: 240
-      },
-      resolve: async (connectionId, workspace) =>
-        this.#resolve(connectionId, workspace, controller.signal)
-    });
-    const iterator = runtime
-      .sendTurn(
-        {
-          connectionId: input.route.connectionId,
-          conversationId: `transport_conversation_${attemptId}`,
-          history: [],
-          messages: [...input.messages],
-          model,
-          requestId: `transport_${attemptId}`
-        },
+      const { connection } = await raceWithSignal(
+        this.#settings.readConnection(input.route.connectionId, controller.signal),
         controller.signal
-      )
-      [Symbol.asyncIterator]();
-    const events: ModelEvent[] = [];
-    let exhausted = false;
-    try {
-      while (true) {
-        const next = await raceWithSignal(iterator.next(), controller.signal);
-        if (next.done) {
-          exhausted = true;
-          break;
-        }
-        events.push(next.value);
+      );
+      const model = await this.#resolveCompletionModel(
+        connection,
+        input.route,
+        controller.signal
+      );
+      const result =
+        connection.kind === "api"
+          ? await this.#completeApi(connection, model, input, controller.signal)
+          : await this.#transport.completeAgent({
+              conversationId: input.conversationId,
+              messages: input.messages,
+              model,
+              requestId: input.requestId,
+              signal: controller.signal,
+              target: this.#agentTarget(connection)
+            });
+      if (!result.trim()) {
+        throw new Error("MODEL_EMPTY_RESPONSE");
       }
+      return result;
     } catch (error) {
       if (timedOut) {
         throw new Error("MODEL_TIMEOUT", { cause: error });
@@ -1025,26 +1056,11 @@ export class ProviderGateway implements ModelGateway {
       if (signal.aborted) {
         throw new Error("MODEL_CANCELLED", { cause: error });
       }
-      if (error instanceof ModelClientError) {
-        throw new Error(`MODEL_${error.code.toUpperCase()}`, { cause: error });
-      }
-      throw error;
+      throw normalizeGatewayError(error);
     } finally {
       clearTimeout(timeout);
       signal.removeEventListener("abort", abortFromCaller);
-      if (!exhausted) {
-        void Promise.resolve(iterator.return?.()).catch(() => undefined);
-      }
     }
-
-    const result = textFromEvents(events);
-    if (!result.completed) {
-      throw new Error("MODEL_INCOMPLETE");
-    }
-    if (!result.text.trim()) {
-      throw new Error("MODEL_EMPTY_RESPONSE");
-    }
-    return result.text;
   }
 
   async checkConnection(
@@ -1060,6 +1076,7 @@ export class ProviderGateway implements ModelGateway {
     const signal = checkController.signal;
     let connection: PersistedConnection | undefined;
     let models: ProviderModel[] = [];
+    let temporaryConversationId: string | undefined;
     try {
       const snapshot = await raceWithSignal(
         this.#settings.readConnection(connectionId, signal),
@@ -1119,9 +1136,10 @@ export class ProviderGateway implements ModelGateway {
           valid: false
         };
       }
+      temporaryConversationId = `provider_check_${this.#newId()}`;
       const answer = await this.complete(
         {
-          conversationId: `provider_check_${this.#newId()}`,
+          conversationId: temporaryConversationId,
           messages: [
             {
               content:
@@ -1165,6 +1183,11 @@ export class ProviderGateway implements ModelGateway {
       };
     } finally {
       clearTimeout(checkTimeout);
+      if (temporaryConversationId && connection?.kind !== "api") {
+        await this.#transport
+          .deleteSession(temporaryConversationId)
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -1221,6 +1244,7 @@ export class ProviderGateway implements ModelGateway {
       updatedAt: 0
     };
     try {
+      signal.throwIfAborted();
       const discovery =
         input.kind === "api"
           ? {
@@ -1254,17 +1278,7 @@ export class ProviderGateway implements ModelGateway {
   }
 
   async invalidate(connectionId?: string): Promise<void> {
-    const ids =
-      connectionId === undefined
-        ? [...this.#connections.keys()]
-        : [connectionId];
-    for (const id of ids) {
-      const cached = this.#connections.get(id);
-      this.#connections.delete(id);
-      if (cached) {
-        closeWithoutWaiting(cached.connection);
-      }
-    }
+    await this.#transport.invalidate(connectionId);
   }
 
   async close(): Promise<void> {
@@ -1272,93 +1286,52 @@ export class ProviderGateway implements ModelGateway {
       return;
     }
     this.#closed = true;
-    await this.invalidate();
+    await this.#transport.close();
   }
 
-  async #resolve(
-    connectionId: string,
-    workspace: string | undefined,
+  async deleteSession(id: string): Promise<void> {
+    if (this.#closed) {
+      throw new Error("MODEL_GATEWAY_CLOSED");
+    }
+    await this.#transport.deleteSession(id);
+  }
+
+  #agentTarget(connection: PersistedConnection): AgentConnectionTarget {
+    if (connection.kind === "api") {
+      throw new ProviderSettingsError(
+        500,
+        "INVALID_PROVIDER_INPUT",
+        "API connections are not agent targets"
+      );
+    }
+    return {
+      connectionId: connection.id,
+      incarnation: connection.incarnation,
+      kind: connection.kind as AgentKind
+    };
+  }
+
+  async #completeApi(
+    connection: PersistedConnection,
+    model: string,
+    input: ModelCompletionRequest,
     signal: AbortSignal
-  ): Promise<ConversationConnection> {
-    signal.throwIfAborted();
-    const { connection, revision } = await raceWithSignal(
-      this.#settings.readConnection(connectionId, signal),
+  ): Promise<string> {
+    if (!connection.endpoint) {
+      throw new Error("MODEL_CONFIGURATION");
+    }
+    const apiKey = await raceWithSignal(
+      this.#settings.getApiKey(connection.id, signal),
       signal
     );
-    const cwd = join(
-      this.#dataDir,
-      "agent-cwd",
-      connectionId.replace(/[^A-Za-z0-9._-]/g, "_")
-    );
-    // Credential rotations can keep the same timestamp and endpoint.
-    const signature =
-      connection.kind === "api"
-        ? JSON.stringify([
-            connection.kind,
-            connection.endpoint,
-            revision,
-            connection.updatedAt,
-            workspace
-          ])
-        : JSON.stringify([
-            connection.kind,
-            connection.endpoint,
-            connection.incarnation,
-            cwd
-          ]);
-    const cached = this.#connections.get(connectionId);
-    if (cached?.signature === signature) {
-      signal.throwIfAborted();
-      return cached.connection;
-    }
-    if (cached) {
-      this.#connections.delete(connectionId);
-      closeWithoutWaiting(cached.connection);
-    }
-
-    let resolved: ConversationConnection;
-    if (connection.kind === "api") {
-      if (!connection.endpoint) {
-        throw new ModelClientError("API endpoint is missing", {
-          code: "configuration"
-        });
-      }
-      const apiKey = await raceWithSignal(
-        this.#settings.getApiKey(connectionId, signal),
-        signal
-      );
-      signal.throwIfAborted();
-      resolved = this.#connectionFactory({
-        kind: "api",
-        options: {
-          apiKey,
-          endpoint: connection.endpoint,
-          timeoutMs: this.#timeoutMs
-        }
-      });
-    } else {
-      await raceWithSignal(mkdir(cwd, { recursive: true }), signal);
-      const command = await raceWithSignal(
-        this.#commandResolver(connection.kind),
-        signal
-      );
-      signal.throwIfAborted();
-      resolved = this.#connectionFactory({
-        kind: connection.kind === "dsh" ? "acp" : connection.kind,
-        options: {
-          command,
-          connectionId,
-          cwd,
-          timeoutMs: this.#timeoutMs
-        }
-      });
-    }
-    if (signal.aborted) {
-      closeWithoutWaiting(resolved);
-      signal.throwIfAborted();
-    }
-    this.#connections.set(connectionId, { connection: resolved, signature });
-    return resolved;
+    signal.throwIfAborted();
+    return completeApi({
+      apiKey,
+      endpoint: connection.endpoint,
+      messages: input.messages,
+      model,
+      signal
+    });
   }
 
   async #listApiModels(
@@ -1367,7 +1340,7 @@ export class ProviderGateway implements ModelGateway {
     apiKeyOverride?: string
   ): Promise<ProviderModel[]> {
     if (!connection.endpoint) {
-      throw new Error("API endpoint is missing");
+      throw new Error("MODEL_CONFIGURATION");
     }
     const apiKey =
       apiKeyOverride ??
@@ -1376,93 +1349,124 @@ export class ProviderGateway implements ModelGateway {
         signal
       ));
     signal.throwIfAborted();
-    const api = new OpenAICompatibleConnection({
-      apiKey,
-      endpoint: connection.endpoint,
-      fetchImpl: (input, init) =>
-        fetch(input, {
-          ...init,
-          signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal
-        }),
-      timeoutMs: Math.min(this.#timeoutMs, 20_000)
-    });
-    const listed = await raceWithSignal(api.listModels(), signal);
-    return listed.map((item) => ({ id: item.id }));
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error("MODEL_TIMEOUT"));
+    }, Math.min(this.#timeoutMs, 20_000));
+    timer.unref();
+    const abortFromCaller = () => controller.abort(signal.reason);
+    signal.addEventListener("abort", abortFromCaller, { once: true });
+    try {
+      const response = await fetch(apiModelsUrl(connection.endpoint), {
+        headers: {
+          accept: "application/json",
+          ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {})
+        },
+        method: "GET",
+        redirect: "error",
+        signal: controller.signal
+      });
+      signal.throwIfAborted();
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw providerClientError(
+          `API model discovery failed (${response.status})`,
+          response.status === 401
+            ? "unauthorized"
+            : response.status === 429
+              ? "rate_limited"
+              : response.status >= 500
+                ? "server"
+                : "upstream"
+        );
+      }
+      const raw = await response.text();
+      signal.throwIfAborted();
+      return parseApiModels(raw);
+    } catch (error) {
+      if (signal.aborted) {
+        throw abortReason(signal);
+      }
+      if (timedOut) {
+        throw new Error("MODEL_TIMEOUT", { cause: error });
+      }
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        isModelClientErrorCode(error.code)
+      ) {
+        throw error;
+      }
+      throw providerClientError(
+        "API model discovery could not reach the provider",
+        "network",
+        error
+      );
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abortFromCaller);
+    }
   }
 
   async #listAgentModels(
     connection: PersistedConnection,
     signal: AbortSignal
   ): Promise<{ currentModel: string | null; models: ProviderModel[] }> {
-    const kind = connection.kind as AgentKind;
-    const cwd = join(
-      this.#dataDir,
-      "agent-probe",
-      connection.id.replace(/[^A-Za-z0-9._-]/g, "_")
+    const discovered = await this.#transport.listAgentModels(
+      this.#agentTarget(connection),
+      signal
     );
-    await raceWithSignal(mkdir(cwd, { recursive: true }), signal);
-    const command = await raceWithSignal(this.#commandResolver(kind), signal);
-    signal.throwIfAborted();
-    const options = {
-      command,
-      connectionId: connection.id,
-      cwd,
-      timeoutMs: Math.min(this.#timeoutMs, 20_000)
+    return {
+      currentModel: discovered.currentModel,
+      models: discovered.models.map((item) => ({
+        id: item.id,
+        ...(item.label ? { label: item.label } : {})
+      }))
     };
-    const agent =
-      kind === "codex"
-        ? new CodexAgentConnection(options)
-        : new AcpAgentConnection({ ...options, kind });
-    try {
-      const capabilities = await raceWithSignal(agent.probe(), signal);
-      if (!capabilities.available) {
-        throw new Error(capabilities.error ?? "Agent unavailable");
-      }
-      return {
-        currentModel: capabilities.currentModel ?? null,
-        models: capabilities.models.map((item) => ({
-          id: item.id,
-          label: item.label
-        }))
-      };
-    } finally {
-      if (signal.aborted) {
-        closeWithoutWaiting({ close: () => agent.close() });
-      } else {
-        await raceWithSignal(agent.close(), signal).catch(() => undefined);
-      }
-    }
   }
 
   async #resolveCompletionModel(
+    connection: PersistedConnection,
     route: Route,
     signal: AbortSignal
   ): Promise<string> {
     if (route.model !== AUTO_MODEL_ID) {
       return route.model;
     }
-    const { connection } = await raceWithSignal(
-      this.#settings.readConnection(route.connectionId, signal),
+    if (connection.kind === "api") {
+      const models = await this.#listApiModels(connection, signal);
+      const firstModel = models[0]?.id;
+      if (!firstModel) {
+        throw new ProviderSettingsError(
+          400,
+          "INVALID_PROVIDER_INPUT",
+          "The provider did not return an available model"
+        );
+      }
+      return firstModel;
+    }
+    // Omit the model so ACP uses the native session selection without a second probe.
+    if (connection.kind === "dsh" || connection.kind === "codebuddy") return "";
+    const discovered = await this.#transport.listAgentModels(
+      this.#agentTarget(connection),
       signal
     );
-    if (ACP_PROVIDER_KINDS.has(connection.kind)) {
-      // The ACP adapter consumes this bridge-only marker after session/new.
-      // It resolves the model from that exact session and never transmits it.
-      return AUTO_MODEL_ID;
-    }
-    const models =
-      connection.kind === "api"
-        ? await this.#listApiModels(connection, signal)
-        : (await this.#listAgentModels(connection, signal)).models;
-    const firstModel = models[0]?.id;
-    if (!firstModel) {
+    const selected =
+      discovered.defaultModel ??
+      discovered.currentModel ??
+      discovered.models[0]?.id;
+    if (!selected) {
       throw new ProviderSettingsError(
         400,
         "INVALID_PROVIDER_INPUT",
         "The provider did not return an available model"
       );
     }
-    return firstModel;
+    return selected;
   }
 }
 

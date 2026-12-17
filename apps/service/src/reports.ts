@@ -1402,7 +1402,7 @@ export class ReportStore {
       conversationId: claim.conversation_id,
       messages: buildInterviewReportMessages(reportContext),
       purpose: "report",
-      requestId: claim.request_id,
+      requestId: `${claim.request_id}:${claim.attempt}`,
       route: {
         connectionId: claim.assessment_connection_id,
         model: claim.assessment_model

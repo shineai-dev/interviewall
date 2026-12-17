@@ -2,6 +2,7 @@ import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { SqliteSessionStore } from "agent-passage";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type {
@@ -486,6 +487,65 @@ afterEach(async () => {
 });
 
 describe("server deletion contract", () => {
+  it("retries SDK cleanup after restart and preserves unrelated sessions", async () => {
+    const fixture = await startFixture();
+    const round = {
+      id: "round_sdk_delete",
+      interviewId: fixture.interview.id,
+      parentRoundId: null,
+      versionId: fixture.resume.latestVersionId
+    };
+    const audit = openAuditDatabase(fixture.databasePath);
+    const sdkStore = new SqliteSessionStore(join(fixture.dataDir, "agent-passage.sqlite"));
+    const key = (sessionId: string) => ({ projectId: "interviewall", sessionId });
+    const busy = key(`report_conversation_${round.id}`);
+    const sessions = [
+      `conversation_${round.id}`,
+      `optimization_conversation_${round.id}`,
+      "previous-session"
+    ];
+    try {
+      insertRound(audit, round, 1000);
+      audit.prepare(`
+        INSERT INTO round_route_changes (
+          id, owner_id, round_id, request_id, from_connection_id, from_model,
+          to_connection_id, to_model, previous_conversation_id, conversation_id, changed_at
+        ) VALUES ('switch', ?, ?, 'route-change', 'a', 'old', 'b', 'new', 'previous-session', ?, 1001)
+      `).run(LOCAL_OWNER_ID, round.id, `conversation_${round.id}`);
+      for (const id of [...sessions, "unrelated", busy.sessionId]) {
+        await sdkStore.create(key(id), {
+          historyVersion: "v1", messages: [], nativeBindings: [],
+          requests: id === busy.sessionId
+            ? [{ id: "running", owner: "another-service", expires: Date.now() + 60_000, status: "sent" }]
+            : [],
+          toolExecutions: [], compressionRecords: [], catalogSnapshots: []
+        });
+      }
+      const deleted = await callJson<DeleteInterviewResponse>(
+        fixture.server.origin, "DELETE", `/api/interviews/${fixture.interview.id}`,
+        { requestId: "delete-sdk-interview" }
+      );
+      expect(deleted.status).toBe(200);
+      for (const id of sessions) expect(await sdkStore.get(key(id))).toBeUndefined();
+      expect(await sdkStore.get(key("unrelated"))).toBeDefined();
+      await fixture.server.close();
+      servers.delete(fixture.server);
+      expect(audit.prepare("SELECT session_id FROM pending_session_deletions").all())
+        .toEqual([{ session_id: busy.sessionId }]);
+      const active = await sdkStore.get(busy);
+      expect(active).toBeDefined();
+      await sdkStore.update(busy, active!.revision, { requests: { deleteIds: ["running"] } });
+      const reopened = await startServer({ dataDir: fixture.dataDir, port: 0 });
+      servers.add(reopened);
+      expect(await sdkStore.get(busy)).toBeUndefined();
+      expect(await sdkStore.get(key("unrelated"))).toBeDefined();
+      expect(audit.prepare("SELECT * FROM pending_session_deletions").all()).toEqual([]);
+    } finally {
+      audit.close();
+      sdkStore.close();
+    }
+  });
+
   it("deletes a round subtree, round-scoped data, audio, and stale receipts", async () => {
     const fixture = await startFixture();
     const database = openAuditDatabase(fixture.databasePath);
