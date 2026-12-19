@@ -1,3 +1,4 @@
+import { FailureHint } from "../FailureHint.js";
 import {
   memo,
   useEffect,
@@ -15,6 +16,7 @@ import type {
 } from "../../../../packages/contracts/src/index.js";
 import { readSettings, WorkspaceApiError } from "../settings/api.js";
 import { ReportPanel } from "../reports/ReportPanel.js";
+import { speechEstimateText } from "../reports/speechEstimate.js";
 import {
   advanceRound,
   answerPrompt,
@@ -135,6 +137,25 @@ export function roundGenerationNote(
   return round.plan === null && round.currentPrompt === null
     ? "正在准备开场问题…"
     : "正在准备下一问…";
+}
+
+export function roundVersionNoticeText(
+  round: Pick<
+    RoundDetail,
+    "formalNumber" | "roundKind" | "versionNotice"
+  >
+): string | null {
+  if (!round.versionNotice.updated) {
+    return null;
+  }
+  const current = round.versionNotice.currentVersionNumber;
+  const previous = round.versionNotice.previousVersionNumber;
+  if (round.roundKind === "retest") {
+    return `本轮使用简历 v${current}，父轮为 v${previous}。`;
+  }
+  return round.formalNumber === 1
+    ? `本轮使用简历 v${current}，创建时为 v${previous}。`
+    : `本轮使用简历 v${current}，上一轮为 v${previous}。`;
 }
 
 export function isSpeechSynthesisConfigured(settings: unknown): boolean {
@@ -702,6 +723,10 @@ export const CommittedAnswerTabs = memo(function CommittedAnswerTabs({
 
   const activeTabId = `committed-tab-${activeItem.answer.id}`;
   const activePanelId = "committed-answer-panel";
+  const estimateText =
+    activeItem.answer.inputMode === "text"
+      ? speechEstimateText(activeItem.answer.text)
+      : null;
 
   return (
     <section
@@ -755,7 +780,10 @@ export const CommittedAnswerTabs = memo(function CommittedAnswerTabs({
       >
         <div className="committed-answers__meta">
           <span>问题</span>
-          <span>{formatElapsed(activeItem.answer.elapsedMs)}</span>
+          <span>
+            实际用时 {formatElapsed(activeItem.answer.elapsedMs)}
+            {estimateText ? ` · ${estimateText}` : null}
+          </span>
         </div>
         <p className="committed-answers__question">
           {activeItem.prompt.text}
@@ -1419,11 +1447,9 @@ function RoundSession({
         </section>
       ) : null}
 
-      {round.versionNotice.updated ? (
+      {roundVersionNoticeText(round) !== null ? (
         <p className="round-version-note" role="status">
-          {round.roundKind === "retest"
-            ? `本轮使用简历 v${round.versionNotice.currentVersionNumber}，父轮为 v${round.versionNotice.previousVersionNumber}。`
-            : `本轮使用简历 v${round.versionNotice.currentVersionNumber}，上一轮为 v${round.versionNotice.previousVersionNumber}。`}
+          {roundVersionNoticeText(round)}
         </p>
       ) : null}
       {reminderDue && round.roundKind === "formal" && round.status !== "ended" ? (
@@ -1461,6 +1487,7 @@ function RoundSession({
           <div>
             <p className="section-kicker">生成未完成</p>
             <h3 id="retry-title">已提交的回答仍然保留</h3>
+            <FailureHint error={round.generation.lastError} />
             <p>可以重试当前连接，或明确切换到其他模型后继续。</p>
           </div>
           <div className="retry-actions">

@@ -1,3 +1,5 @@
+import type { AgentDiscoveryResult } from "./agent-discovery.js";
+import { CallLog } from "./diagnostics.js";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 
@@ -50,6 +52,7 @@ export interface StartServerOptions {
   dataDir: string;
   port: number;
   modelGateway?: ModelGateway;
+  discoverAgents?: () => Promise<AgentDiscoveryResult>;
   credentialVault?: CredentialVault;
   commandResolver?: (kind: AgentKind) => Promise<AgentCommand>;
   providerTimeoutMs?: number;
@@ -229,6 +232,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       now: options.now
     });
     const providerGateway = new ProviderGateway({
+      log: new CallLog(database.connection),
       commandResolver: options.commandResolver,
       dataDir: workspace.physicalPath,
       newId: options.newId,
@@ -302,6 +306,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     stopStores.unshift(() => deletions.close());
     await deletions.flushSessions();
     const apiHandler = createApiHandler({
+      discoverAgents: options.discoverAgents,
       workspaceId: workspace.id,
       database,
       resumes,

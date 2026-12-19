@@ -1,3 +1,4 @@
+import { FailureHint } from "../FailureHint.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type {
@@ -639,6 +640,7 @@ export function OptimizationEditor({
             <div className="optimization-failed" role="alert">
               <div>
                 <strong>优化生成失败</strong>
+                <FailureHint error={draft.lastError} />
                 <p>原始简历和面试默认版本均未改变。可以沿用同一请求重试。</p>
               </div>
               <button

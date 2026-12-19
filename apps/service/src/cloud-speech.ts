@@ -16,6 +16,14 @@ const GOOGLE_API_REVISION = "2026-05-20";
 const GOOGLE_DEFAULT_ASR_MODEL = "gemini-3.5-transcribe";
 const GOOGLE_DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts";
 const GOOGLE_FILE_DELETE_TIMEOUT_MS = 3_000;
+export function speechModel(kind: string, category: "tts" | "asr", voice: string): string {
+  if (kind === "google") return category === "tts" ? GOOGLE_DEFAULT_TTS_MODEL : GOOGLE_DEFAULT_ASR_MODEL;
+  if (kind === "edge") return voice || EDGE_DEFAULT_VOICE;
+  if (kind === "groq") return "whisper-large-v3-turbo";
+  if (kind === "tencent") return "16k_zh";
+  return "";
+}
+
 const GROQ_TRANSCRIPTION_URL =
   "https://api.groq.com/openai/v1/audio/transcriptions";
 const TENCENT_FLASH_HOST = "asr.cloud.tencent.com";
@@ -60,6 +68,7 @@ export type TranscribeCloudKind = "tencent" | "groq" | "google";
 export type SynthesizeCloudKind = "edge" | "google";
 
 export type CloudSpeechErrorCode =
+  | "BILLING"
   | "AUTHENTICATION"
   | "CANCELLED"
   | "INVALID_AUDIO"
@@ -367,6 +376,15 @@ async function responseError(
     /audio|recording|decode|decod|codec|media|file format|unsupported format/.test(
       diagnostic
     ) && /invalid|corrupt|decode|unsupported|format|process/.test(diagnostic);
+  if (response.status === 402) {
+    const message = provider === "google" && /prepayment credits are depleted/.test(diagnostic)
+      ? "Google AI Studio 预付余额不足，请检查该项目的账单与预付余额。"
+      : "服务余额不足或尚未开通计费，请检查账单。";
+    return speechError(provider, "BILLING", message + "（HTTP 402）", false, 402);
+  }
+  if (response.status === 404) {
+    return speechError(provider, "INVALID_CONFIG", "接口或模型不存在，请检查服务配置（HTTP 404）。", false, 404);
+  }
   if (response.status === 401 || response.status === 403) {
     return speechError(
       provider,
@@ -477,7 +495,7 @@ async function transcribeGroq(
   const apiKey = requiredCredential("groq", credentials, "apiKey");
   const model = validateToken(
     "groq",
-    optionalCredential(credentials, "model") ?? "whisper-large-v3-turbo",
+    optionalCredential(credentials, "model") ?? speechModel("groq", "asr", ""),
     "转写模型"
   );
   const language = optionalCredential(credentials, "language");
@@ -660,7 +678,7 @@ async function transcribeTencent(
   const secretKey = requiredCredential("tencent", credentials, "secretKey");
   const engineType = validateToken(
     "tencent",
-    optionalCredential(credentials, "engineType") ?? "16k_zh",
+    optionalCredential(credentials, "engineType") ?? speechModel("tencent", "asr", ""),
     "腾讯云识别引擎"
   );
   const format = tencentAudioFormat(prepared.mime);

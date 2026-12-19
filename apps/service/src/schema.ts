@@ -1257,6 +1257,20 @@ const migrations: Migration[] = [
         END;
       `);
     }
+  },
+  {
+    version: 17,
+    name: "call_diagnostics",
+    apply(database) {
+      database.exec(`
+        CREATE TABLE call_diagnostics (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner_id TEXT NOT NULL,
+          metadata TEXT NOT NULL
+        );
+        CREATE INDEX call_diagnostics_owner ON call_diagnostics(owner_id, id);
+      `);
+    }
   }
 ];
 

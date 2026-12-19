@@ -1,3 +1,4 @@
+import { describeFailure, type CallLog } from "./diagnostics.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
@@ -88,6 +89,7 @@ export interface ProviderSettingsOptions {
 }
 
 export interface ProviderGatewayOptions {
+  log?: CallLog;
   dataDir: string;
   settings: ProviderSettingsService;
   commandResolver?: (kind: AgentKind) => Promise<AgentCommand>;
@@ -978,9 +980,11 @@ export class ProviderGateway implements ModelGateway {
   readonly #timeoutMs: number;
   readonly #newId: () => string;
   readonly #transport: PassageTransport;
+  readonly #log?: CallLog;
   #closed = false;
 
   constructor(options: ProviderGatewayOptions) {
+    this.#log = options.log;
     this.#settings = options.settings;
     this.#dataDir = options.dataDir;
     this.#timeoutMs = options.timeoutMs ?? PROVIDER_TIMEOUT_MS;
@@ -1024,19 +1028,34 @@ export class ProviderGateway implements ModelGateway {
     }, this.#timeoutMs);
     timeout.unref();
 
+    const diagnostic = this.#log?.start({
+      category: "model",
+      purpose: input.conversationId.startsWith("provider_check_") ? "check" : input.purpose,
+      connectionId: input.route.connectionId,
+      model: input.route.model,
+      requestId: input.requestId,
+      sessionId: input.conversationId,
+      attempt: Number(input.requestId.match(/:(\d+)$/)?.[1]) || 1
+    });
     try {
       const { connection } = await raceWithSignal(
         this.#settings.readConnection(input.route.connectionId, controller.signal),
         controller.signal
       );
+      if (diagnostic) {
+        diagnostic.info.provider = connection.kind;
+        diagnostic.info.connectionName = connection.name;
+        if (connection.kind === "api") diagnostic.info.sessionId = "";
+      }
       const model = await this.#resolveCompletionModel(
         connection,
         input.route,
         controller.signal
       );
+      if (diagnostic) diagnostic.info.model = model || "auto";
       const result =
         connection.kind === "api"
-          ? await this.#completeApi(connection, model, input, controller.signal)
+          ? await this.#completeApi(connection, model, input, controller.signal, diagnostic?.usage)
           : await this.#transport.completeAgent({
               conversationId: input.conversationId,
               messages: input.messages,
@@ -1048,8 +1067,10 @@ export class ProviderGateway implements ModelGateway {
       if (!result.trim()) {
         throw new Error("MODEL_EMPTY_RESPONSE");
       }
+      diagnostic?.finish();
       return result;
     } catch (error) {
+      diagnostic?.finish(timedOut ? new Error("MODEL_TIMEOUT") : signal.aborted ? new Error("MODEL_CANCELLED") : error ?? new Error());
       if (timedOut) {
         throw new Error("MODEL_TIMEOUT", { cause: error });
       }
@@ -1090,13 +1111,7 @@ export class ProviderGateway implements ModelGateway {
         );
       }
       connection = snapshot.connection;
-      const discovery =
-        connection.kind === "api"
-          ? {
-              currentModel: null,
-              models: await this.#listApiModels(connection, signal)
-            }
-          : await this.#listAgentModels(connection, signal);
+      const discovery = await this.#discoverModels(connection, signal);
       models = discovery.models;
       const requestedModel = model.trim();
       if (!requestedModel) {
@@ -1177,7 +1192,7 @@ export class ProviderGateway implements ModelGateway {
         throw error;
       }
       return {
-        message: "连接不可用，请检查地址、凭据或本机 Agent 安装。",
+        message: describeFailure(signal.aborted ? new Error("MODEL_TIMEOUT") : error).message,
         models,
         valid: false
       };
@@ -1245,13 +1260,7 @@ export class ProviderGateway implements ModelGateway {
     };
     try {
       signal.throwIfAborted();
-      const discovery =
-        input.kind === "api"
-          ? {
-              currentModel: null,
-              models: await this.#listApiModels(connection, signal, apiKey)
-            }
-          : await this.#listAgentModels(connection, signal);
+      const discovery = await this.#discoverModels(connection, signal, apiKey);
       signal.throwIfAborted();
       if (discovery.models.length === 0) {
         throw new ProviderSettingsError(
@@ -1270,7 +1279,7 @@ export class ProviderGateway implements ModelGateway {
         throw error;
       }
       return {
-        message: "未能读取该草稿连接的模型列表。",
+        message: describeFailure(error).message,
         models: [],
         valid: false
       };
@@ -1315,7 +1324,8 @@ export class ProviderGateway implements ModelGateway {
     connection: PersistedConnection,
     model: string,
     input: ModelCompletionRequest,
-    signal: AbortSignal
+    signal: AbortSignal,
+    onUsage?: (input: unknown, output: unknown) => void
   ): Promise<string> {
     if (!connection.endpoint) {
       throw new Error("MODEL_CONFIGURATION");
@@ -1326,6 +1336,7 @@ export class ProviderGateway implements ModelGateway {
     );
     signal.throwIfAborted();
     return completeApi({
+      onUsage,
       apiKey,
       endpoint: connection.endpoint,
       messages: input.messages,
@@ -1372,7 +1383,7 @@ export class ProviderGateway implements ModelGateway {
       signal.throwIfAborted();
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        throw providerClientError(
+        throw Object.assign(providerClientError(
           `API model discovery failed (${response.status})`,
           response.status === 401
             ? "unauthorized"
@@ -1381,7 +1392,7 @@ export class ProviderGateway implements ModelGateway {
               : response.status >= 500
                 ? "server"
                 : "upstream"
-        );
+        ), { status: response.status });
       }
       const raw = await response.text();
       signal.throwIfAborted();
@@ -1409,6 +1420,24 @@ export class ProviderGateway implements ModelGateway {
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", abortFromCaller);
+    }
+  }
+
+  async #discoverModels(connection: PersistedConnection, signal: AbortSignal, apiKey?: string) {
+    const call = this.#log?.start({
+      category: "model", purpose: "models", provider: connection.kind,
+      requestId: randomUUID(), connectionId: connection.id,
+      connectionName: connection.incarnation === "probe" ? "未保存的连接" : connection.name
+    });
+    try {
+      const discovery = connection.kind === "api"
+        ? { currentModel: null, models: await this.#listApiModels(connection, signal, apiKey) }
+        : await this.#listAgentModels(connection, signal);
+      call?.finish(discovery.models.length ? undefined : new Error("MODEL_EMPTY_RESPONSE"));
+      return discovery;
+    } catch (error) {
+      call?.finish(signal.aborted ? signal.reason ?? new Error("MODEL_CANCELLED") : error ?? new Error());
+      throw error;
     }
   }
 

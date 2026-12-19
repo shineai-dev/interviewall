@@ -3305,3 +3305,19 @@ select {
     grid-template-columns: 1fr;
   }
 }
+
+.app-tabs { flex-wrap: wrap; }
+.agent-scan .agent-scan-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: .65rem;
+}
+.agent-scan-list .connection-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding: .8rem;
+}
+.agent-scan-list .connection-card-heading { gap: .6rem; align-items: center; }
+.agent-scan-list .connection-actions { margin: 0; flex-shrink: 0; }

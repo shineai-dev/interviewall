@@ -15,6 +15,11 @@ import {
   saveConnection,
   setDefaultRoute
 } from "./api.js";
+import {
+  AgentDiscovery,
+  createAgentDraft,
+  type DiscoveredAgent
+} from "./AgentDiscovery.js";
 import { SpeechSettings } from "./SpeechSettings.js";
 
 const KIND_LABELS: Record<ProviderKind, string> = {
@@ -403,6 +408,15 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
     shouldProbe
   ]);
 
+  function selectDiscoveredAgent(agent: DiscoveredAgent): void {
+    if (state.status !== "ready" || !agent.available) {
+      return;
+    }
+    setDraft(createAgentDraft(agent, connections));
+    setMessage("");
+    setErrorMessage("");
+  }
+
   return (
     <section className="settings-workspace" aria-labelledby="settings-title">
       <header className="page-accent">
@@ -436,6 +450,8 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
       {state.status === "error" ? (
         <p className="notice notice--error" role="alert">{state.message}</p>
       ) : null}
+
+      <AgentDiscovery onSelect={selectDiscoveredAgent} />
 
       {state.status === "ready" ? (
         <>

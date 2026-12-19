@@ -198,6 +198,7 @@ const modelGateway = {
 };
 
 const server = await startServer({
+  discoverAgents: async () => ({ agents: [{ kind: "dsh", displayName: "DeepSeek Harness", available: true }] }),
   dataDir,
   modelGateway,
   port

@@ -1,3 +1,5 @@
+import { summarizeTextSpeechEstimates } from "../../../packages/contracts/src/speech-estimate.js";
+import { generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
@@ -191,6 +193,7 @@ function interviewRoutes(detail: RoundDetail): Route[] {
 export function summarizeInputTimings(
   answers: readonly {
     inputMode: ComparisonInputMode;
+    text?: string;
     elapsedMs: number;
     timing?: AnswerTiming;
   }[]
@@ -234,6 +237,9 @@ export function summarizeInputTimings(
     }
     grouped.set(answer.inputMode, current);
   }
+  const estimate = summarizeTextSpeechEstimates(
+    answers.map(({inputMode, text}) => ({ inputMode, text: text ?? "" }))
+  );
   return (["text", "voice"] as const).flatMap((inputMode) => {
     const value = grouped.get(inputMode);
     return value
@@ -243,6 +249,7 @@ export function summarizeInputTimings(
             answerCount: value.answerCount,
             elapsedMs: value.elapsedMs,
             averageMs: value.elapsedMs / value.answerCount,
+            ...(inputMode === "text" && estimate ? { textSpeechEstimate: estimate } : {}),
             ...(value.voiceTiming
               ? { voiceTiming: value.voiceTiming }
               : {})
@@ -1421,10 +1428,10 @@ export class ReportStore {
     let raw: string;
     try {
       raw = await this.modelGateway.complete(request, controller.signal);
-    } catch {
+    } catch (error) {
       this.activeControllers.delete(roundId);
       if (!this.closed) {
-        this.recordFailure(roundId, claim.token);
+        this.recordFailure(roundId, claim.token, error);
       }
       return;
     } finally {
@@ -1485,7 +1492,7 @@ export class ReportStore {
     });
   }
 
-  private recordFailure(roundId: string, token: string): void {
+  private recordFailure(roundId: string, token: string, error?: unknown): void {
     this.database.transaction((database) => {
       const row = this.readReportRow(database, roundId);
       if (
@@ -1504,11 +1511,11 @@ export class ReportStore {
             token = NULL,
             owner_instance_id = NULL,
             lease_expires_at = NULL,
-            last_error = 'REPORT_GENERATION_FAILED',
+            last_error = ?,
             updated_at = ?
           WHERE round_id = ? AND owner_id = ?
         `)
-        .run(now, roundId, this.ownerId);
+        .run(generationFailure(error, "REPORT_GENERATION_FAILED"), now, roundId, this.ownerId);
     });
   }
 

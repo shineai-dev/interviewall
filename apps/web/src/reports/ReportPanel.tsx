@@ -1,3 +1,4 @@
+import { FailureHint } from "../FailureHint.js";
 import {
   Fragment,
   useEffect,
@@ -24,6 +25,7 @@ import {
 } from "../resumes/pending.js";
 import { OptimizationEditor } from "../resumes/OptimizationEditor.js";
 import { generateReport, readReport, startRetest } from "./api.js";
+import { speechEstimateText } from "./speechEstimate.js";
 
 interface ReportPanelProps {
   focusTopicId?: string;
@@ -316,7 +318,13 @@ function EvidenceText({
   );
 }
 
-function QuestionReport({ question }: { question: ReportQuestion }) {
+export function QuestionReport({
+  answers = [],
+  question
+}: {
+  answers?: readonly RoundDetail["answers"][number][];
+  question: ReportQuestion;
+}) {
   const [activeKey, setActiveKey] = useState("");
   const [evidenceActivation, setEvidenceActivation] = useState<{
     answerId: string;
@@ -365,42 +373,56 @@ function QuestionReport({ question }: { question: ReportQuestion }) {
       </header>
 
       <div className="report-transcript">
-        {question.prompts.map((prompt) => (
-          <div className="report-transcript-item" key={prompt.id}>
-            <div className="report-prompt-line">
-              <span>{prompt.kind === "follow_up" ? "追问" : "原题"}</span>
-              <div>
-                <p>{prompt.text}</p>
-                {prompt.elapsedMs !== null ? (
-                  <time
-                    className="report-prompt-time"
-                    dateTime={`PT${Math.floor(prompt.elapsedMs / 1_000)}S`}
+        {question.prompts.map((prompt) => {
+          const answer =
+            answers.find((item) => item.id === prompt.answerId) ??
+            answers.find((item) => item.promptId === prompt.id);
+          const estimateText =
+            answer?.inputMode === "text"
+              ? speechEstimateText(prompt.answerText ?? answer.text)
+              : null;
+          return (
+            <div className="report-transcript-item" key={prompt.id}>
+              <div className="report-prompt-line">
+                <span>{prompt.kind === "follow_up" ? "追问" : "原题"}</span>
+                <div>
+                  <p>{prompt.text}</p>
+                  {prompt.elapsedMs !== null ? (
+                    <time
+                      className="report-prompt-time"
+                      dateTime={`PT${Math.floor(prompt.elapsedMs / 1_000)}S`}
+                    >
+                      作答用时 {formatElapsed(prompt.elapsedMs)}
+                    </time>
+                  ) : null}
+                  {estimateText ? (
+                    <span className="report-prompt-time">
+                      {estimateText}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+              {prompt.answerText && prompt.answerId ? (
+                <div className="report-answer-line">
+                  <span>原始回答</span>
+                  <p
+                    className="report-answer-text"
+                    id={answerElementId(prompt.answerId)}
+                    tabIndex={-1}
                   >
-                    作答用时 {formatElapsed(prompt.elapsedMs)}
-                  </time>
-                ) : null}
-              </div>
+                    <EvidenceText
+                      answerId={prompt.answerId}
+                      activeKey={activeKey}
+                      evidence={transcriptEvidence}
+                      onActivate={activateEvidence}
+                      text={prompt.answerText}
+                    />
+                  </p>
+                </div>
+              ) : null}
             </div>
-            {prompt.answerText && prompt.answerId ? (
-              <div className="report-answer-line">
-                <span>原始回答</span>
-                <p
-                  className="report-answer-text"
-                  id={answerElementId(prompt.answerId)}
-                  tabIndex={-1}
-                >
-                  <EvidenceText
-                    answerId={prompt.answerId}
-                    activeKey={activeKey}
-                    evidence={transcriptEvidence}
-                    onActivate={activateEvidence}
-                    text={prompt.answerText}
-                  />
-                </p>
-              </div>
-            ) : null}
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       <EvidenceLinks
@@ -816,6 +838,8 @@ export function ReportPanel({
     });
   }
 
+  const introAnswer = round.answers.find(answer => answer.id === report?.introduction.answerId);
+  const introEstimate = introAnswer?.inputMode === "text" ? speechEstimateText(introAnswer.text) : null;
   const activeQuestion =
     report?.questions.find(
       (question) => question.topicId === activeTopicId
@@ -932,6 +956,7 @@ export function ReportPanel({
         <div className="report-failed">
           <div>
             <h4>已提交的回答仍然保留</h4>
+            <FailureHint error={current.lastError} />
             <p>可沿用本轮实际评估模型重新生成报告。</p>
           </div>
           <button
@@ -1076,6 +1101,10 @@ export function ReportPanel({
                     <summary>查看自我介绍与反馈</summary>
                     {introExpanded ? (
                       <>
+                        {introAnswer && <p className="report-prompt-time">
+                          作答用时 {formatElapsed(introAnswer.elapsedMs)}
+                          {introEstimate && " · " + introEstimate}
+                        </p>}
                         <p
                           className="report-answer-text"
                           id={
@@ -1176,6 +1205,7 @@ export function ReportPanel({
                       role="tabpanel"
                     >
                       <QuestionReport
+                        answers={round.answers}
                         key={activeQuestion.topicId}
                         question={activeQuestion}
                       />

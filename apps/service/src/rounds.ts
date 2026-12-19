@@ -1,3 +1,4 @@
+import { generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 
 import type {
@@ -2842,7 +2843,7 @@ export class RoundStore {
       let raw: string;
       try {
         raw = await this.callModel(claim.job, claim.round);
-      } catch {
+      } catch (error) {
         this.activeControllers.delete(roundId);
         if (this.closed) {
           return;
@@ -2856,7 +2857,7 @@ export class RoundStore {
         if (this.isOpeningGeneration(claim.round)) {
           this.recordOpeningFailure(roundId, claim.token);
         } else {
-          this.recordGenerationFailure(roundId, claim.token);
+          this.recordGenerationFailure(roundId, claim.token, error);
         }
         if (this.hasPendingJob(roundId)) {
           continue;
@@ -2889,7 +2890,7 @@ export class RoundStore {
             error instanceof OpeningCompatibilityError
           );
         } else {
-          this.recordGenerationFailure(roundId, claim.token);
+          this.recordGenerationFailure(roundId, claim.token, error);
         }
         if (this.hasPendingJob(roundId)) {
           continue;
@@ -3891,7 +3892,7 @@ export class RoundStore {
     });
   }
 
-  private recordGenerationFailure(roundId: string, token: string): void {
+  private recordGenerationFailure(roundId: string, token: string, error: unknown): void {
     this.database.transaction((database) => {
       const now = readClock(this.now);
       const job = this.readJob(database, roundId);
@@ -3908,11 +3909,11 @@ export class RoundStore {
           SET
             status = 'failed',
             token = NULL,
-            last_error = 'MODEL_GENERATION_FAILED',
+            last_error = ?,
             updated_at = ?
           WHERE round_id = ? AND owner_id = ?
         `)
-        .run(now, roundId, this.ownerId);
+        .run(generationFailure(error, "MODEL_GENERATION_FAILED"), now, roundId, this.ownerId);
       database
         .prepare(`
           UPDATE interview_rounds

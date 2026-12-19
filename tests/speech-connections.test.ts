@@ -1,3 +1,4 @@
+import { CallLog } from "../apps/service/src/diagnostics.js";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test, vi } from "vitest";
 import { MemoryCredentialVault } from "../apps/service/src/providers.js";
@@ -87,6 +88,10 @@ test("cloud speech persists independent order, hides keys and respects explicit 
     await service.transcribe(Buffer.from("test"), "audio/wav", signal)
   ).toEqual({ value: "测试", provider: "备用" });
   expect(transcribe).toHaveBeenCalledTimes(3);
+  const entries = new CallLog(connection).list();
+  expect(entries[0]).toMatchObject({attempt:2, status:"success",provider:"groq"});
+  expect(entries[1]).toMatchObject({attempt:1, status:"failed",provider:"google",requestId:entries[0].requestId});
+  expect(JSON.stringify(entries)).not.toMatch(/private upstream|test-secret|测试/);
   transcribe.mockRejectedValueOnce(new CloudSpeechError("录音中没有语音。", true));
   await expect(service.transcribe(Buffer.from("silence"), "audio/wav", signal)).rejects.toThrow("没有语音");
   expect(transcribe).toHaveBeenCalledTimes(4);

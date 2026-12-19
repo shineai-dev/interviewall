@@ -1,3 +1,4 @@
+import { generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 
 import type {
@@ -1227,7 +1228,7 @@ export class OptimizationStore {
           );
         return this.readDraft(database, draftId);
       });
-    } catch {
+    } catch (error) {
       const row = this.database.transaction((database) =>
         this.readDraftRow(database, draftId)
       );
@@ -1251,12 +1252,12 @@ export class OptimizationStore {
                 token = NULL,
                 owner_instance_id = NULL,
                 lease_expires_at = NULL,
-                last_error = 'OPTIMIZATION_GENERATION_FAILED',
+                last_error = ?,
                 revision = revision + 1,
                 updated_at = ?
               WHERE id = ? AND owner_id = ?
             `)
-            .run(this.now(), draftId, this.ownerId);
+            .run(generationFailure(error, "OPTIMIZATION_GENERATION_FAILED"), this.now(), draftId, this.ownerId);
         }
         return this.readDraft(database, draftId);
       });

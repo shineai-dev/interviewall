@@ -3,6 +3,10 @@ import type {
   ComparisonModelIdentity,
   Route
 } from "../../../../packages/contracts/src/index.js";
+import {
+  formatEstimatedSpeechDuration,
+  SPEECH_ESTIMATE_BASIS
+} from "./speechEstimate.js";
 
 const INPUT_MODE_LABELS = {
   text: "文字",
@@ -85,6 +89,7 @@ export function ComparisonInputTimings({
   return (
     <div className="comparison-input-timings">
       {timings.map((timing) => {
+        const { textSpeechEstimate } = timing;
         const candidateElapsedMs = timing.voiceTiming
           ? timing.voiceTiming.recordingStartWaitMs +
             timing.voiceTiming.recordedMs
@@ -109,6 +114,19 @@ export function ComparisonInputTimings({
               </time>
             </span>
             <span>均 {formatDuration(candidateAverageMs)}</span>
+            {timing.inputMode === "text" && textSpeechEstimate ? (
+              <span className="comparison-voice-phases">
+                口述估算约{" "}
+                {formatEstimatedSpeechDuration(
+                  textSpeechEstimate.elapsedMs
+                )}{" "}
+                · 均{" "}
+                {formatEstimatedSpeechDuration(
+                  textSpeechEstimate.averageMs
+                )}{" "}
+                （{SPEECH_ESTIMATE_BASIS}）
+              </span>
+            ) : null}
             {timing.voiceTiming ? (
               <span className="comparison-voice-phases">
                 等待{" "}

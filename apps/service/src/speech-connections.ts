@@ -1,3 +1,4 @@
+import { CallLog } from "./diagnostics.js";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -9,6 +10,7 @@ import type { LocalDatabase } from "./db.js";
 import type { CredentialVault } from "./providers.js";
 import {
   CloudSpeechError,
+  speechModel,
   synthesizeCloud,
   transcribeCloud
 } from "./cloud-speech.js";
@@ -436,16 +438,26 @@ export class SpeechConnections {
     const failures: string[] = [];
     let lastError: unknown;
     let allTimedOut = true;
+    const requestId = randomUUID();
     for (const row of rows) {
       beforeCandidate?.();
       signal.throwIfAborted();
       const attempt = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
+      const diagnostic = new CallLog(this.db.connection).start({
+        category, purpose: testRow ? "check" : category === "asr" ? "transcribe" : "synthesize",
+        connectionId: row.id, connectionName: row.name, provider: row.kind,
+        model: row.local_backend ?? speechModel(row.kind, category, row.voice),
+        requestId, attempt: failures.length + 1
+      });
       try {
         const secrets = await this.secrets(row, attempt);
         const value = await run(row, secrets, attempt);
         attempt.throwIfAborted();
+        diagnostic.finish();
         return { value, provider: row.name };
       } catch (error) {
+        diagnostic.finish(signal.aborted ? new Error("MODEL_CANCELLED")
+          : attempt.aborted ? new Error("MODEL_TIMEOUT") : error ?? new Error());
         lastError = error;
         const timedOut =
           error instanceof Error &&

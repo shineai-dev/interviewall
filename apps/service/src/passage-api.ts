@@ -20,6 +20,7 @@ export interface NormalizeEndpointOptions {
 }
 
 export interface CompleteApiInput {
+  onUsage?: (input: unknown, output: unknown) => void;
   endpoint: string;
   apiKey?: string;
   model: string;
@@ -235,9 +236,17 @@ function httpError(
   });
 }
 
+function reportUsage(payload: Record<string,unknown>, onUsage?: CompleteApiInput["onUsage"]) {
+  const usage = record(payload.usage);
+  if (onUsage && (usage.prompt_tokens != null || usage.completion_tokens != null)) {
+    onUsage(usage.prompt_tokens, usage.completion_tokens);
+  }
+}
+
 function applySseFrames(
   frames: readonly SseFrame[],
-  apiKey: string | undefined
+  apiKey: string | undefined,
+  onUsage?: CompleteApiInput["onUsage"]
 ): { delta: string; done: boolean } {
   let delta = "";
   for (const frame of frames) {
@@ -274,6 +283,7 @@ function applySseFrames(
       });
     }
 
+    reportUsage(payload, onUsage);
     const choices = Array.isArray(payload.choices) ? payload.choices : [];
     for (const choiceValue of choices) {
       const choice = record(choiceValue);
@@ -286,7 +296,8 @@ function applySseFrames(
 
 function parseJsonCompletion(
   body: string,
-  apiKey: string | undefined
+  apiKey: string | undefined,
+  onUsage?: CompleteApiInput["onUsage"]
 ): string {
   let payload: unknown;
   try {
@@ -312,6 +323,7 @@ function parseJsonCompletion(
     });
   }
 
+  reportUsage(payload, onUsage);
   const choices = payload.choices;
   if (!Array.isArray(choices) || choices.length === 0) {
     throw new ModelClientError("模型响应缺少 choices。", {
@@ -383,7 +395,8 @@ function normalizeOperationError(
 
 function parseTextCompletion(
   body: string,
-  apiKey: string | undefined
+  apiKey: string | undefined,
+  onUsage?: CompleteApiInput["onUsage"]
 ): string {
   const probe = body.trimStart();
   if (!probe) {
@@ -392,11 +405,11 @@ function parseTextCompletion(
     });
   }
   if (probe.startsWith("{")) {
-    return parseJsonCompletion(body, apiKey);
+    return parseJsonCompletion(body, apiKey, onUsage);
   }
   const applied = applySseFrames(
     parseSseFrames(`${body}\n\n`).frames,
-    apiKey
+    apiKey, onUsage
   );
   if (!applied.done) {
     throw new ModelClientError("模型流在结束标记前中断。", {
@@ -409,13 +422,14 @@ function parseTextCompletion(
 async function readCompletionText(
   response: Response,
   apiKey: string | undefined,
-  signal: AbortSignal
+  signal: AbortSignal,
+  onUsage?: CompleteApiInput["onUsage"]
 ): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) {
     const body = await response.text();
     throwIfCancelled(signal);
-    return parseTextCompletion(body, apiKey);
+    return parseTextCompletion(body, apiKey, onUsage);
   }
 
   const decoder = new TextDecoder();
@@ -466,7 +480,7 @@ async function readCompletionText(
 
       const parsed = parseSseFrames(buffer);
       buffer = parsed.rest;
-      const applied = applySseFrames(parsed.frames, apiKey);
+      const applied = applySseFrames(parsed.frames, apiKey, onUsage);
       result += applied.delta;
       if (applied.done) {
         sawDone = true;
@@ -477,14 +491,14 @@ async function readCompletionText(
       return result;
     }
     if (mode === "detect") {
-      return parseTextCompletion(buffer, apiKey);
+      return parseTextCompletion(buffer, apiKey, onUsage);
     }
     if (mode === "json") {
-      return parseJsonCompletion(jsonBuffer, apiKey);
+      return parseJsonCompletion(jsonBuffer, apiKey, onUsage);
     }
 
     const parsed = parseSseFrames(`${buffer}\n\n`);
-    const applied = applySseFrames(parsed.frames, apiKey);
+    const applied = applySseFrames(parsed.frames, apiKey, onUsage);
     result += applied.delta;
     if (!applied.done) {
       throw new ModelClientError("模型流在结束标记前中断。", {
@@ -504,6 +518,7 @@ async function readCompletionText(
 export async function completeApi({
   endpoint,
   apiKey: rawApiKey,
+  onUsage,
   model,
   messages,
   signal
@@ -557,7 +572,7 @@ export async function completeApi({
       const body = await response.text().catch(() => "");
       throw httpError(response.status, body, apiKey);
     }
-    const text = await readCompletionText(response, apiKey, signal);
+    const text = await readCompletionText(response, apiKey, signal, onUsage);
     throwIfCancelled(signal);
     return text;
   } catch (cause) {

@@ -1,3 +1,5 @@
+import { CallLog } from "./diagnostics.js";
+import { discoverAgents } from "./agent-discovery.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, resolve, sep } from "node:path";
 import { readFile, stat } from "node:fs/promises";
@@ -105,6 +107,7 @@ export class ApiRequestError extends Error {
 }
 
 export interface ApiHandlerContext {
+  discoverAgents?: typeof discoverAgents;
   speech: SpeechConnections;
   workspaceId: string;
   database: LocalDatabase;
@@ -521,6 +524,20 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
         workspaceId: context.workspaceId
       };
       sendJson(response, 200, payload);
+      return true;
+    }
+
+    if (requestUrl.pathname === "/api/diagnostics") {
+      const log = new CallLog(context.database.connection);
+      if (request.method === "DELETE") log.clear();
+      else assertMethod(request, "GET");
+      sendJson(response, 200, { entries: log.list() });
+      return true;
+    }
+
+    if (requestUrl.pathname === "/api/settings/agents") {
+      assertMethod(request, "GET");
+      sendJson(response, 200, await (context.discoverAgents ?? discoverAgents)());
       return true;
     }
 

@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useState } from "react";
+import { lazy, Suspense, StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import type {
@@ -17,6 +17,10 @@ import { SettingsPage } from "./settings/SettingsPage.js";
 import { WorkspaceApiError } from "./settings/api.js";
 import "./styles.css";
 
+const DiagnosticsPage = lazy(async () => ({
+  default: (await import("./diagnostics/DiagnosticsPage.js")).DiagnosticsPage
+}));
+
 type ConnectionState =
   | { status: "checking" }
   | { status: "connected"; health: HealthResponse }
@@ -25,6 +29,7 @@ type ConnectionState =
 type AppRoute =
   | { page: "resumes" }
   | { page: "interviews" }
+  | { page: "diagnostics" }
   | { page: "settings" }
   | { page: "create"; resumeId: string; interviewId?: string }
   | { page: "round"; roundId: string; focusTopicId?: string };
@@ -58,6 +63,9 @@ function readRoute(): AppRoute {
   }
   if (page === "settings") {
     return { page: "settings" };
+  }
+  if (page === "diagnostics") {
+    return { page: "diagnostics" };
   }
   return { page: "resumes" };
 }
@@ -166,7 +174,9 @@ function App() {
   }, [resumes, route, selectedResume]);
 
   const activeTab =
-    route.page === "settings"
+    route.page === "diagnostics"
+      ? "diagnostics"
+      : route.page === "settings"
       ? "settings"
       : route.page === "interviews" ||
           route.page === "create" ||
@@ -184,7 +194,11 @@ function App() {
             <h1 id="page-title">InterviewAll 工作台</h1>
           </div>
         </div>
-        <nav className="app-tabs" aria-label="工作台" role="tablist">
+        <nav
+          className="app-tabs"
+          aria-label="工作台"
+          role="tablist"
+        >
           <button
             type="button"
             role="tab"
@@ -204,6 +218,19 @@ function App() {
             onClick={() => navigate("/interviews")}
           >
             面试
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "diagnostics"}
+            className={
+              activeTab === "diagnostics"
+                ? "app-tab app-tab--active"
+                : "app-tab"
+            }
+            onClick={() => navigate("/diagnostics")}
+          >
+            调用诊断
           </button>
           <button
             type="button"
@@ -248,6 +275,10 @@ function App() {
         />
       ) : connection.status === "connected" && route.page === "settings" ? (
         <SettingsPage onOpenInterviews={() => navigate("/interviews")} />
+      ) : connection.status === "connected" && route.page === "diagnostics" ? (
+        <Suspense fallback={<p role="status">正在加载调用诊断…</p>}>
+          <DiagnosticsPage />
+        </Suspense>
       ) : connection.status === "connected" && route.page === "create" ? (
         selectedResume?.id === route.resumeId ? (
           route.interviewId &&
