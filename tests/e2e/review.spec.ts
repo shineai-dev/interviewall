@@ -226,10 +226,13 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(evidenceArticle).toContainText(FIRST_TOPIC_ANSWER);
   const analyses = evidenceArticle.getByText("回答分析", { exact: true });
   await expect(analyses).toHaveCount(2);
-  await expect(evidenceArticle.getByText("明确了观察时长")).not.toBeVisible();
-  await analyses.nth(1).click();
   await expect(evidenceArticle.getByText("明确了观察时长")).toBeVisible();
-  await expect(evidenceArticle.getByText("主动排查变更")).not.toBeVisible();
+  await expect(evidenceArticle.getByText("主动排查变更")).toBeVisible();
+  for (const item of await evidenceArticle.locator(".report-transcript-item").all()) {
+    await expect(item.locator(":scope > div > span:first-child")).toHaveText([
+      /原题|追问/, "原始回答", "回答分析", "推荐回答"
+    ]);
+  }
   await evidenceArticle.getByText("说明为何选十分钟").click();
   await expect(evidenceArticle.locator('[data-evidence-active="true"]').first()).toHaveText("连续观察十分钟");
   await firstEvidenceLink.click();

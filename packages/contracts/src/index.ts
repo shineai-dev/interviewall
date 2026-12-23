@@ -648,6 +648,7 @@ export interface ReportAnswerAnalysis {
 export interface ReportPrompt {
   analysis?: ReportAnswerAnalysis;
   recommendedAnswer?: string;
+  recommendationBasedOnAnalysis?: boolean;
   id: string;
   kind: RoundPromptKind;
   text: string;

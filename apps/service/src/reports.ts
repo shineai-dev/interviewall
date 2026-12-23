@@ -40,6 +40,7 @@ import { startExternalTaskWatch } from "./external-task-watch.js";
 import {
   buildInterviewReportMessages,
   ANSWER_ANALYSIS_RULES,
+  RECOMMENDATION_RULES,
   type InterviewReportContext
 } from "./interviewer.js";
 import {
@@ -120,11 +121,11 @@ function hashRequest(value: unknown): string {
 function withRecommendations(prompts: ReportPrompt[], raw: unknown): ReportPrompt[] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return prompts;
   return prompts.map(prompt => {
-    if (!prompt.answerId || !prompt.answerText || prompt.recommendedAnswer) return prompt;
+    if (!prompt.answerId || !prompt.answerText || (prompt.recommendationBasedOnAnalysis && prompt.recommendedAnswer)) return prompt;
     const text = (raw as Record<string, unknown>)[prompt.answerId];
     if (typeof text !== "string" || !text.trim() || text.length > 2000 ||
         text.trim() === prompt.answerText.trim()) return prompt;
-    return { ...prompt, recommendedAnswer: text.trim() };
+    return { ...prompt, recommendedAnswer: text.trim(), recommendationBasedOnAnalysis: true };
   });
 }
 
@@ -748,7 +749,6 @@ function normalizeReport(
 
     return {
       ...source,
-      prompts: withRecommendations(source.prompts, entry.recommendations),
       score,
       dimensions,
       strengths: readStringArray(entry.strengths, "questions.strengths"),
@@ -1038,28 +1038,37 @@ export class ReportStore {
     if (!question?.prompts?.some(p => p.answerId && p.answerText)) {
       throw new ReportServiceError(400, "INVALID_REPORT_INPUT", "请选择一道已回答的题目");
     }
-    const missing = question.prompts.filter(p => p.answerId && p.answerText && (!p.recommendedAnswer || !p.analysis));
-    if (!missing.length) return collectFeedback(question);
-    const detail = this.rounds.readRound(roundId);
-    const conversationId = "recommendation_" + this.newId();
-    try {
-      const raw = await this.modelGateway.complete({
-        conversationId,
-        requestId: "recommendation_request_" + this.newId(),
-        purpose: "report",
-        route: { connectionId: row.assessment_connection_id, model: row.assessment_model },
-        messages: [
-          { role: "system", content: ANSWER_ANALYSIS_RULES },
-          { role: "user", content: JSON.stringify({
-            role: this.roundContext(roundId).role,
-            prompts: question.prompts.map(({ kind, text, answerId, answerText, recommendedAnswer }) =>
-              ({ kind, text, answerId, answerText, recommendedAnswer }))
-          }) }
-        ]
-      }, signal);
-      const { recommendations, analyses } = parseObject(raw);
+    const answered = question.prompts.filter(p => p.answerId && p.answerText);
+    if (answered.every(p => p.analysis && p.recommendedAnswer && p.recommendationBasedOnAnalysis)) {
+      return collectFeedback(question);
+    }
+    const role = this.roundContext(roundId).role;
+    const runStage = async (rules: string, prompts: ReportPrompt[]) => {
       signal.throwIfAborted();
-      // Re-read after inference so concurrent writes for other topics survive.
+      const conversationId = "recommendation_" + this.newId();
+      try {
+        const raw = await this.modelGateway.complete({
+          conversationId,
+          requestId: "recommendation_request_" + this.newId(),
+          purpose: "report",
+          route: { connectionId: row.assessment_connection_id, model: row.assessment_model },
+          messages: [
+            { role: "system", content: rules },
+            { role: "user", content: JSON.stringify({
+              role,
+              prompts: prompts.map(({ kind, text, answerId, answerText, analysis }) =>
+                ({ kind, text, answerId, answerText, analysis }))
+            }) }
+          ]
+        }, signal);
+        return parseObject(raw);
+      } finally {
+        await this.modelGateway.deleteSession?.(conversationId).catch(() => undefined);
+      }
+    };
+    // Commit each stage separately so a failed rewrite can reuse the validated analysis.
+    const saveStage = (update: (target: ReportQuestion) => void) => {
+      signal.throwIfAborted();
       return this.database.transaction(db => {
         const latest = this.readReportRow(db, roundId);
         if (!latest?.report_json || latest.status !== "ready" || latest.request_id !== row.request_id) {
@@ -1067,20 +1076,30 @@ export class ReportStore {
         }
         const saved = JSON.parse(latest.report_json) as InterviewReport;
         const target = saved.questions.find(q => q.topicId === topicId)!;
-        target.prompts = withRecommendations(target.prompts, recommendations);
-        applyAnalyses(target, analyses, detail);
-        const result = collectFeedback(target);
-        if (missing.some(p => !result.recommendations[p.answerId!])) throw new ReportModelOutputError("Incomplete recommendations");
+        update(target);
         db.prepare("UPDATE round_reports SET report_json = ? WHERE owner_id = ? AND round_id = ?")
           .run(JSON.stringify(saved), this.ownerId, roundId);
-        return result;
+        return target;
       });
+    };
+    try {
+      let analyzed = question;
+      if (answered.some(p => !p.analysis)) {
+        const detail = this.rounds.readRound(roundId);
+        const { analyses } = await runStage(ANSWER_ANALYSIS_RULES, question.prompts);
+        analyzed = saveStage(target => applyAnalyses(target, analyses, detail));
+      }
+      const { recommendations } = await runStage(RECOMMENDATION_RULES, analyzed.prompts);
+      return collectFeedback(saveStage(target => {
+        target.prompts = withRecommendations(target.prompts, recommendations);
+        if (target.prompts.some(p => p.answerId && p.answerText && (!p.recommendationBasedOnAnalysis || !p.recommendedAnswer))) {
+          throw new ReportModelOutputError("Incomplete recommendations");
+        }
+      }));
     } catch (error) {
       if (error instanceof ReportServiceError) throw error;
       throw new ReportServiceError(502, "RECOMMENDATION_FAILED",
-        error instanceof ReportModelOutputError ? "模型未返回完整的逐条分析或推荐回答，请重试" : "逐条分析生成失败，请查看调用诊断");
-    } finally {
-      await this.modelGateway.deleteSession?.(conversationId).catch(() => undefined);
+        error instanceof ReportModelOutputError ? "模型未返回完整的逐条分析或推荐回答，请重试" : "逐条分析或推荐回答生成失败，请查看调用诊断");
     }
   }
 

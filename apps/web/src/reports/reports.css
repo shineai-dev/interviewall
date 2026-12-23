@@ -199,7 +199,6 @@
 [data-theme="linear"] .report-outline-button:focus-visible,
 [data-theme="linear"] .report-evidence-link:focus-visible,
 [data-theme="linear"] .report-recommendation-button:focus-visible,
-[data-theme="linear"] .report-answer-analysis > summary:focus-visible,
 [data-theme="linear"] .report-analysis-improvement:focus-visible,
 [data-theme="linear"] .report-question-feedback > summary:focus-visible,
 [data-theme="linear"] .report-module-panel:focus-visible {
@@ -1001,6 +1000,7 @@
 
 [data-theme="linear"] .report-prompt-line,
 [data-theme="linear"] .report-answer-line,
+[data-theme="linear"] .report-answer-analysis,
 [data-theme="linear"] .report-recommendation-line {
   display: grid;
   grid-template-columns: 62px minmax(0, 1fr);
@@ -1010,6 +1010,7 @@
 
 [data-theme="linear"] .report-prompt-line > span,
 [data-theme="linear"] .report-answer-line > span,
+[data-theme="linear"] .report-answer-analysis > span,
 [data-theme="linear"] .report-recommendation-line > span {
   display: inline-flex;
   min-height: 24px;
@@ -1295,31 +1296,16 @@
   background: transparent;
 }
 
-[data-theme="linear"] .report-answer-analysis {
-  margin-left: 74px;
-  border: 1px solid #dce7f7;
-  border-radius: 9px;
-  background: #f8fbff;
-}
-
-[data-theme="linear"] .report-answer-analysis > summary {
-  padding: 9px 12px;
-  color: #2a61d8;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.5;
-  cursor: pointer;
-  user-select: none;
-}
-
-[data-theme="linear"] .report-answer-analysis[open] > summary {
-  border-bottom: 1px solid #e2ebf8;
+[data-theme="linear"] .report-answer-analysis > span {
+  color: #6443a2;
+  background: #f1edfc;
 }
 
 [data-theme="linear"] .report-answer-analysis__body {
   display: grid;
   gap: 10px;
-  padding: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 [data-theme="linear"] .report-answer-analysis__body section {
@@ -2301,6 +2287,7 @@
 
   [data-theme="linear"] .report-prompt-line,
   [data-theme="linear"] .report-answer-line,
+  [data-theme="linear"] .report-answer-analysis,
   [data-theme="linear"] .report-recommendation-line {
     grid-template-columns: minmax(0, 1fr);
     gap: 6px;
@@ -2310,9 +2297,6 @@
     padding-left: 0;
   }
 
-  [data-theme="linear"] .report-answer-analysis {
-    margin-left: 0;
-  }
 
   [data-theme="linear"] .report-question-dimensions {
     grid-template-columns: minmax(0, 1fr);

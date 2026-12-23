@@ -261,7 +261,7 @@ function withPromptBackfill(
       const analysis = analyses[prompt.answerId];
       const needsRecommendation =
         recommendation !== "" &&
-        promptRecommendedAnswer(prompt) !== recommendation;
+        (promptRecommendedAnswer(prompt) !== recommendation || !prompt.recommendationBasedOnAnalysis);
       const needsAnalysis =
         analysis !== undefined && prompt.analysis === undefined;
       if (!needsRecommendation && !needsAnalysis) {
@@ -271,7 +271,7 @@ function withPromptBackfill(
       return {
         ...prompt,
         ...(needsRecommendation
-          ? { recommendedAnswer: recommendation }
+          ? { recommendedAnswer: recommendation, recommendationBasedOnAnalysis: true }
           : {}),
         ...(needsAnalysis ? { analysis } : {})
       };
@@ -705,7 +705,7 @@ export function QuestionReport({
   );
   const missingPromptDetails = rawAnsweredPrompts.some(
     (prompt) =>
-      promptRecommendedAnswer(prompt) === "" || prompt.analysis === undefined
+      !prompt.recommendationBasedOnAnalysis || promptRecommendedAnswer(prompt) === "" || !prompt.analysis
   );
   const legacyReferenceAnswer = !hasPromptRecommendation
     ? question.referenceAnswer?.trim() ?? ""
@@ -812,15 +812,9 @@ export function QuestionReport({
                   </p>
                 </div>
               ) : null}
-              {prompt.answerText && prompt.answerId && recommendation ? (
-                <div className="report-recommendation-line">
-                  <span>推荐回答</span>
-                  <p>{recommendation}</p>
-                </div>
-              ) : null}
               {analysis ? (
-                <details className="report-answer-analysis">
-                  <summary>回答分析</summary>
+                <div className="report-answer-analysis">
+                  <span>回答分析</span>
                   <div className="report-answer-analysis__body">
                     {analysis.strengths.length > 0 ? (
                       <section>
@@ -879,7 +873,13 @@ export function QuestionReport({
                       </section>
                     ) : null}
                   </div>
-                </details>
+                </div>
+              ) : null}
+              {prompt.answerText && prompt.answerId && recommendation ? (
+                <div className="report-recommendation-line">
+                  <span>推荐回答</span>
+                  <p>{recommendation}</p>
+                </div>
               ) : null}
             </div>
           );
@@ -902,10 +902,12 @@ export function QuestionReport({
           >
             <Sparkles aria-hidden="true" size={15} />
             {recommendationRequest?.status === "loading"
-              ? "正在生成逐条分析…"
+              ? "正在生成分析与推荐回答…"
               : recommendationRequest?.status === "error"
                 ? "重试生成逐条分析"
-                : "生成逐条分析"}
+                : rawAnsweredPrompts.every(prompt => prompt.analysis)
+                  ? "根据分析更新推荐回答"
+                  : "生成逐条分析"}
           </button>
         </div>
       ) : null}
@@ -1382,7 +1384,6 @@ export function ReportPanel({
           return false;
         }
         const recommendation =
-          promptRecommendedAnswer(prompt) ||
           matchedRecommendations[prompt.answerId]?.trim() ||
           "";
         const analysis = prompt.analysis ?? matchedAnalyses[prompt.answerId];

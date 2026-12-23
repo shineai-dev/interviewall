@@ -588,34 +588,28 @@ describe("round reports", () => {
     ]);
   });
 
-  it("includes personalized answers in new reports without a second model request", async () => {
+  it("uses saved analysis after a failed rewrite without repeating analysis", async () => {
     const model = new ScenarioModel();
     const text = "我会先核对最近变更，再用错误率验证恢复情况。";
-    model.reportResolver = context => {
-      const draft = defaultReport(context) as { questions: Record<string, unknown>[] };
-      const id = context.answers.find(answer => answer.topicId === context.reportTopicStates[0]!.id)!.id;
-      draft.questions[0]!.recommendations = { [id]: text };
-      draft.questions[1]!.recommendations = { [id]: "不应出现在跳过的题目" };
-      return draft;
-    };
     const workspace = await startWorkspace(await createWorkspace(), model);
     const resume = await createResume(workspace);
     const interview = await createInterview(workspace, resume.id);
     const { round, firstAnswerText } = await createCoreRound(workspace, interview.id);
     const { report } = await waitForReport(workspace, round.id, "ready");
-    expect(report!.questions[0].prompts[0]).toMatchObject({ answerText: firstAnswerText, recommendedAnswer: text });
-    expect(report!.questions[1].prompts[0].recommendedAnswer).toBeUndefined();
-    expect(model.reportCalls).toBe(1);
-    expect(model.calls.find(call => call.purpose === "report")!.messages[0]!.content).toContain("each answered follow-up");
-
     const { topicId, answerId } = report!.questions[0];
+    const generate = () => callJson(workspace, "POST",
+      "/api/rounds/" + round.id + "/report/recommendations", { topicId });
     model.reportResolver = () => ({
-      recommendations: { [answerId]: "不应改写已保存的推荐回答" },
       analyses: { [answerId]: { strengths: ["先查变更"], improvements: [], gaps: ["验证恢复指标"] } }
     });
-    const response = await callJson(workspace, "POST",
-      "/api/rounds/" + round.id + "/report/recommendations", { topicId });
-    expect(response.status).toBe(200);
+    expect((await generate()).status).toBe(502);
+    expect((await readReport(workspace, round.id)).report!.questions[0].prompts[0].analysis.gaps).toEqual(["验证恢复指标"]);
+    model.reportResolver = () => ({ recommendations: { [answerId]: text } });
+    expect((await generate()).status).toBe(200);
+    expect(model.reportCalls).toBe(4);
+    expect(JSON.parse(model.calls.at(-1)!.messages[1]!.content).prompts[0]).toMatchObject({
+      answerText: firstAnswerText, analysis: { gaps: ["验证恢复指标"] }
+    });
     expect((await readReport(workspace, round.id)).report!.questions[0].prompts[0]).toMatchObject({
       recommendedAnswer: text, analysis: { gaps: ["验证恢复指标"] }
     });
@@ -657,7 +651,7 @@ describe("round reports", () => {
     expect(a.data).toEqual({ recommendations: { [answerId]: text }, analyses: { [answerId]: analysis } });
     expect(b.data).toEqual(a.data);
     expect((await generate()).data).toEqual(a.data);
-    expect(model.reportCalls).toBe(4);
+    expect(model.reportCalls).toBe(5);
     expect(model.calls.at(-1)!.messages[1]!.content).toContain(firstAnswerText);
     const saved = (await readReport(workspace, round.id)).report!;
     expect(saved.questions[0].prompts[0]).toMatchObject({ answerText: firstAnswerText, recommendedAnswer: text, analysis });
