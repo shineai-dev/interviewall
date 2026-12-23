@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { FileText, Plus } from "lucide-react";
 
 import type {
   Interview,
@@ -7,6 +8,7 @@ import type {
 } from "../../../../packages/contracts/src/index.js";
 import { Comparison } from "../reports/Comparison.js";
 import { deleteInterview, listInterviews, listRounds } from "./api.js";
+import "./interview-list.css";
 
 interface InterviewWithRounds {
   interview: Interview;
@@ -220,6 +222,7 @@ export function InterviewList({
           type="button"
           onClick={onOpenResumes}
         >
+          <FileText size={16} aria-hidden="true" />
           从简历开始
         </button>
       </header>
@@ -239,6 +242,7 @@ export function InterviewList({
             type="button"
             onClick={onOpenResumes}
           >
+            <FileText size={16} aria-hidden="true" />
             选择简历
           </button>
         </div>
@@ -363,6 +367,7 @@ export function InterviewList({
                       type="button"
                       onClick={() => onStartNextRound(interview, resume)}
                     >
+                      <Plus size={16} aria-hidden="true" />
                       开新一轮
                     </button>
                   ) : null}

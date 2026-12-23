@@ -1,4 +1,5 @@
 import { type FormEvent, useEffect, useState } from "react";
+import { Cable, Check, Plus, ServerCog } from "lucide-react";
 
 import type {
   ProviderConnection,
@@ -21,6 +22,7 @@ import {
   type DiscoveredAgent
 } from "./AgentDiscovery.js";
 import { SpeechSettings } from "./SpeechSettings.js";
+import "./SettingsLinear.css";
 
 const KIND_LABELS: Record<ProviderKind, string> = {
   api: "OpenAI 兼容接口",
@@ -418,17 +420,26 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
   }
 
   return (
-    <section className="settings-workspace" aria-labelledby="settings-title">
+    <section
+      className="settings-workspace linear-settings"
+      aria-labelledby="settings-title"
+    >
       <header className="page-accent">
         <div>
-          <p className="section-kicker">模型与连接</p>
+          <p className="section-kicker">
+            <span aria-hidden="true">
+              <Cable size={13} strokeWidth={2} />
+            </span>
+            模型与连接
+          </p>
           <h2 id="settings-title">连接设置</h2>
         </div>
         <button
-          className="button button--quiet"
+          className="button button--primary"
           type="button"
           onClick={() => setDraft(newDraft())}
         >
+          <Plus size={16} strokeWidth={2} aria-hidden="true" />
           新建连接
         </button>
       </header>
@@ -484,9 +495,17 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
                         key={connection.id}
                       >
                         <div className="connection-card-heading">
-                          <div>
-                            <strong>{connection.name}</strong>
-                            <p>{KIND_LABELS[connection.kind]}</p>
+                          <div className="linear-connection-title">
+                            <span
+                              className="linear-connection-logo"
+                              aria-hidden="true"
+                            >
+                              <ServerCog size={17} strokeWidth={1.8} />
+                            </span>
+                            <div>
+                              <strong>{connection.name}</strong>
+                              <p>{KIND_LABELS[connection.kind]}</p>
+                            </div>
                           </div>
                           {selected ? (
                             <span className="badge">面试默认</span>
@@ -669,6 +688,7 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
                   type="submit"
                   disabled={saving}
                 >
+                  <Check size={16} strokeWidth={2} aria-hidden="true" />
                   {saving ? "正在自动发现…" : "保存连接"}
                 </button>
               </div>

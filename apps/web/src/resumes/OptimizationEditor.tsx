@@ -1,5 +1,6 @@
 import { FailureHint } from "../FailureHint.js";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Save, Sparkles } from "lucide-react";
 
 import type {
   InterviewReport,
@@ -20,6 +21,7 @@ import {
   rebaseOptimizationDraft,
   updateOptimizationDraft
 } from "./optimization-api.js";
+import "./optimization-editor.css";
 
 interface OptimizationEditorProps {
   resumeId: string;
@@ -554,7 +556,10 @@ export function OptimizationEditor({
           <p className="section-kicker">
             {roundId ? "基于本轮复盘" : "简历库独立优化"}
           </p>
-          <h3 id="optimization-title">AI 简历优化</h3>
+          <h3 id="optimization-title">
+            <Sparkles size={18} aria-hidden="true" />
+            AI 简历优化
+          </h3>
         </div>
         <button
           className="button button--quiet"
@@ -843,6 +848,7 @@ export function OptimizationEditor({
                   markdown.trim() === ""
                 }
               >
+                <Save size={16} aria-hidden="true" />
                 {busy === "commit" ? "正在保存…" : "保存为新版本"}
               </button>
             )}

@@ -5,6 +5,7 @@ import {
   useRef,
   useState
 } from "react";
+import { Archive, Play, Plus, Save, Sparkles } from "lucide-react";
 
 import type {
   ResumeDetail,
@@ -34,6 +35,7 @@ import {
   reconcileConflictRecovery,
   reconcileSaveRefresh
 } from "./sync.js";
+import "./resume-library.css";
 
 export interface ResumeLibraryProps {
   onStartInterview?: (resume: ResumeSummary) => void;
@@ -629,6 +631,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
             setMessage("");
           }}
         >
+          <Plus size={16} aria-hidden="true" />
           新建简历
         </button>
       </header>
@@ -684,6 +687,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
             />
           </label>
           <button className="button button--primary" type="submit" disabled={creating}>
+            <Save size={16} aria-hidden="true" />
             {creating ? "正在创建…" : "创建并保存 v1"}
           </button>
         </form>
@@ -788,6 +792,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                       type="button"
                       onClick={() => onStartInterview(summaryOf(detail))}
                     >
+                      <Play size={16} aria-hidden="true" />
                       开始模拟
                     </button>
                   ) : null}
@@ -802,6 +807,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                       }}
                       disabled={saving || archiving}
                     >
+                      <Sparkles size={16} aria-hidden="true" />
                       AI 优化
                     </button>
                   ) : null}
@@ -817,6 +823,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                         onClick={() => void handleArchive()}
                         disabled={archiving || saving}
                       >
+                        <Archive size={16} aria-hidden="true" />
                         {archiving
                           ? "正在归档…"
                           : confirmArchive
@@ -899,6 +906,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                         onClick={() => void handleSave()}
                         disabled={saving || archiving || conflict !== null}
                       >
+                        <Save size={16} aria-hidden="true" />
                         {saving ? "正在保存…" : "保存为新版本"}
                       </button>
                       <span className="action-help">
@@ -1031,6 +1039,7 @@ export function ResumeLibrary({ onStartInterview }: ResumeLibraryProps) {
                 type="button"
                 onClick={() => setCreateOpen(true)}
               >
+                <Plus size={16} aria-hidden="true" />
                 新建第一份简历
               </button>
             </div>

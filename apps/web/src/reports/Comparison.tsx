@@ -11,6 +11,7 @@ import {
   ComparisonModelDetails
 } from "./ComparisonDetails.js";
 import { RetestSummary } from "./RetestSummary.js";
+import "./reports.css";
 
 interface ComparisonProps {
   interviewId: string;

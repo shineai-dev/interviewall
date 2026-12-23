@@ -67,42 +67,6 @@ p {
   margin-top: 0;
 }
 
-.app-shell {
-  width: min(90rem, calc(100% - 3rem));
-  margin: 0 auto;
-  padding: 2rem 0 4rem;
-}
-
-.app-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 2rem;
-  margin-bottom: 2rem;
-}
-
-.brand {
-  display: flex;
-  align-items: flex-start;
-  gap: 1.15rem;
-}
-
-.brand-mark {
-  display: grid;
-  flex: 0 0 auto;
-  place-items: center;
-  width: 3.2rem;
-  height: 3.2rem;
-  border-radius: 0.9rem;
-  color: #f7fbf7;
-  background: #214c3a;
-  font-family: Georgia, serif;
-  font-size: 1.15rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  box-shadow: 0 0.7rem 1.6rem rgba(28, 72, 53, 0.18);
-}
-
 .eyebrow,
 .section-kicker {
   margin-bottom: 0.55rem;
@@ -116,55 +80,11 @@ p {
 h1 {
   max-width: 42rem;
   margin-bottom: 0;
-  font-family: "Baskerville", "Times New Roman", serif;
+  font-family: inherit;
   font-size: clamp(1.75rem, 2.5vw, 2.2rem);
   font-weight: 500;
   letter-spacing: -0.035em;
   line-height: 1.08;
-}
-
-.status-card {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: flex-start;
-  gap: 0.7rem;
-  min-width: 10rem;
-  padding: 0.85rem 1rem;
-  border: 1px solid rgba(40, 74, 60, 0.13);
-  border-radius: 0.85rem;
-  background: rgba(255, 255, 255, 0.74);
-  box-shadow: 0 0.8rem 2rem rgba(38, 64, 52, 0.06);
-  backdrop-filter: blur(12px);
-}
-
-.status-card strong {
-  display: block;
-  margin-bottom: 0.2rem;
-  font-size: 0.85rem;
-}
-
-.status-card p {
-  margin-bottom: 0;
-  color: var(--muted);
-  font-size: 0.78rem;
-}
-
-.status-dot {
-  flex: 0 0 auto;
-  width: 0.62rem;
-  height: 0.62rem;
-  margin-top: 0.32rem;
-  border-radius: 50%;
-  background: #c18e38;
-}
-
-.status-dot--connected {
-  background: #3f805f;
-  box-shadow: 0 0 0 0.24rem rgba(63, 128, 95, 0.12);
-}
-
-.status-dot--unavailable {
-  background: var(--danger);
 }
 
 .resume-library,
@@ -185,7 +105,7 @@ h1 {
 }
 
 .service-gate h2 {
-  font-family: Georgia, serif;
+  font-family: inherit;
   font-size: 2rem;
   font-weight: 500;
 }
@@ -210,7 +130,7 @@ h1 {
 .library-header h2,
 .resume-titlebar h2 {
   margin-bottom: 0;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 2rem;
   font-weight: 500;
   letter-spacing: -0.025em;
@@ -564,7 +484,7 @@ select {
 .markdown-view h5,
 .markdown-view h6 {
   margin: 1.5rem 0 0.6rem;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-weight: 500;
   letter-spacing: -0.02em;
 }
@@ -650,7 +570,7 @@ select {
   grid-row: span 2;
   align-self: center;
   color: var(--green);
-  font-family: Georgia, serif;
+  font-family: inherit;
   font-size: 1.1rem;
   font-weight: 700;
 }
@@ -788,41 +708,9 @@ select {
 
 .empty-library h3 {
   color: var(--ink);
-  font-family: Georgia, serif;
+  font-family: inherit;
   font-size: 1.6rem;
   font-weight: 500;
-}
-
-.app-tabs {
-  display: inline-flex;
-  gap: 0.2rem;
-  padding: 0.28rem;
-  border: 1px solid rgba(38, 72, 55, 0.13);
-  border-radius: 0.8rem;
-  background: rgba(255, 255, 255, 0.76);
-  box-shadow: 0 0.7rem 2rem rgba(35, 59, 48, 0.06);
-}
-
-.app-tab {
-  min-width: 5.2rem;
-  padding: 0.58rem 0.9rem;
-  border: 0;
-  border-radius: 0.58rem;
-  color: #56645d;
-  background: transparent;
-  font-size: 0.86rem;
-  font-weight: 700;
-}
-
-.app-tab:hover {
-  color: var(--ink);
-  background: rgba(232, 241, 233, 0.72);
-}
-
-.app-tab--active {
-  color: #fff;
-  background: var(--green);
-  box-shadow: 0 0.35rem 0.9rem rgba(35, 92, 69, 0.2);
 }
 
 .settings-workspace,
@@ -848,7 +736,7 @@ select {
 .page-accent h2,
 .round-header h2 {
   margin-bottom: 0;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 2rem;
   font-weight: 500;
   letter-spacing: -0.025em;
@@ -988,7 +876,7 @@ select {
 
 .interview-card h3 {
   margin-bottom: 0.3rem;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 1.35rem;
   font-weight: 500;
 }
@@ -1082,7 +970,7 @@ select {
 }
 
 .empty-workspace h3 {
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 1.8rem;
   font-weight: 500;
 }
@@ -1573,7 +1461,7 @@ select {
 }
 
 .ended-panel h3 {
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 1.8rem;
   font-weight: 500;
 }
@@ -1596,7 +1484,7 @@ select {
 
 .ended-stats dd {
   margin: 0.3rem 0 0;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 1.8rem;
 }
 
@@ -1620,7 +1508,7 @@ select {
 
 .committed-answers__heading h3 {
   margin: 0.15rem 0 0;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 1.25rem;
   font-weight: 500;
 }
@@ -1823,7 +1711,7 @@ select {
 
 .report-heading h3 {
   margin-bottom: 0;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: clamp(1.8rem, 3vw, 2.45rem);
   font-weight: 500;
 }
@@ -1910,7 +1798,7 @@ select {
 
 .report-stats dd {
   margin: 0.35rem 0 0;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 1.75rem;
   font-weight: 600;
 }
@@ -1966,7 +1854,7 @@ select {
   align-self: center;
   margin: 0;
   color: var(--green);
-  font-family: Georgia, serif;
+  font-family: inherit;
   font-size: 1.4rem;
 }
 
@@ -2050,7 +1938,7 @@ select {
 
 .report-question-heading h4 {
   margin: 0.45rem 0 0.25rem;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 1.45rem;
   font-weight: 500;
 }
@@ -2092,7 +1980,7 @@ select {
 
 .report-question-score strong {
   color: var(--green);
-  font-family: Georgia, serif;
+  font-family: inherit;
   font-size: 1.4rem;
 }
 
@@ -2228,7 +2116,7 @@ select {
 .report-question-dimensions dd {
   margin: 0;
   color: var(--green);
-  font-family: Georgia, serif;
+  font-family: inherit;
   font-size: 1.2rem;
 }
 
@@ -2487,7 +2375,7 @@ select {
 .report-optimization h4,
 .optimization-heading h3 {
   margin: 0 0 0.35rem;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: inherit;
   font-size: 1.35rem;
   font-weight: 500;
 }
@@ -2680,20 +2568,6 @@ select {
 }
 
 @media (max-width: 980px) {
-  .app-header {
-    align-items: stretch;
-    flex-direction: column;
-    gap: 1rem;
-  }
-
-  .status-card {
-    align-self: flex-start;
-  }
-
-  .app-tabs {
-    align-self: flex-start;
-  }
-
   .library-grid {
     grid-template-columns: 1fr;
   }
@@ -2739,21 +2613,6 @@ select {
 }
 
 @media (max-width: 680px) {
-  .app-shell {
-    width: min(100% - 1.25rem, 90rem);
-    padding-top: 1rem;
-  }
-
-  .brand-mark {
-    width: 2.7rem;
-    height: 2.7rem;
-  }
-
-  .app-tab {
-    min-width: auto;
-    padding-inline: 0.75rem;
-  }
-
   .library-header,
   .resume-titlebar,
   .conflict-panel {
@@ -3306,7 +3165,7 @@ select {
   }
 }
 
-.app-tabs { flex-wrap: wrap; }
+
 .agent-scan .agent-scan-list {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));

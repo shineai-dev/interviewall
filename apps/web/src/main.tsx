@@ -1,5 +1,7 @@
 import { lazy, Suspense, StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import "./styles.css";
+import "./linear.css";
 
 import type {
   HealthResponse,
@@ -10,12 +12,19 @@ import type {
 import { InterviewCreate } from "./interviews/InterviewCreate.js";
 import { InterviewList } from "./interviews/InterviewList.js";
 import { readInterview } from "./interviews/api.js";
-import { RoundScreen } from "./rounds/RoundScreen.js";
 import { ResumeLibrary } from "./resumes/ResumeLibrary.js";
 import { listResumes } from "./resumes/api.js";
-import { SettingsPage } from "./settings/SettingsPage.js";
 import { WorkspaceApiError } from "./settings/api.js";
-import "./styles.css";
+import { Sidebar } from "./Sidebar.js";
+import { Dashboard } from "./dashboard/Dashboard.js";
+
+const RoundScreen = lazy(async () => ({
+  default: (await import("./rounds/RoundScreen.js")).RoundScreen
+}));
+
+const SettingsPage = lazy(async () => ({
+  default: (await import("./settings/SettingsPage.js")).SettingsPage
+}));
 
 const DiagnosticsPage = lazy(async () => ({
   default: (await import("./diagnostics/DiagnosticsPage.js")).DiagnosticsPage
@@ -27,19 +36,20 @@ type ConnectionState =
   | { status: "unavailable" };
 
 type AppRoute =
+  | { page: "home" }
+  | { page: "reports" }
   | { page: "resumes" }
   | { page: "interviews" }
   | { page: "diagnostics" }
   | { page: "settings" }
   | { page: "create"; resumeId: string; interviewId?: string }
-  | { page: "round"; roundId: string; focusTopicId?: string };
+  | { page: "round"; roundId: string; focusTopicId?: string; openActions?: boolean };
 
 function readRoute(): AppRoute {
   const hash = window.location.hash.replace(/^#\/?/, "");
   const [page, id, secondaryId, tertiaryId] = hash.split("/");
-  if (page === "interviews" && id) {
-    return { page: "interviews" };
-  }
+  if (!page || page === "home") return { page: "home" };
+  if (page === "reports") return { page };
   if (page === "new" && id) {
     return {
       page: "create",
@@ -53,6 +63,7 @@ function readRoute(): AppRoute {
     return {
       page: "round",
       roundId: decodeURIComponent(id),
+      openActions: secondaryId === "actions",
       ...(secondaryId === "topic" && tertiaryId
         ? { focusTopicId: decodeURIComponent(tertiaryId) }
         : {})
@@ -79,6 +90,7 @@ function App() {
     status: "checking"
   });
   const [route, setRoute] = useState<AppRoute>(readRoute);
+  const [reviewing, setReviewing] = useState(false);
   const [resumes, setResumes] = useState<ResumeSummary[]>([]);
   const [selectedResume, setSelectedResume] = useState<ResumeSummary | null>(
     null
@@ -108,10 +120,13 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const handleRoute = () => setRoute(readRoute());
+    const handleRoute = () => {
+      setRoute(readRoute());
+      window.scrollTo(0, 0);
+    };
     window.addEventListener("hashchange", handleRoute);
     if (!window.location.hash) {
-      navigate("/resumes");
+      navigate("/home");
     }
     return () => window.removeEventListener("hashchange", handleRoute);
   }, []);
@@ -121,6 +136,8 @@ function App() {
       return;
     }
     if (
+      route.page !== "home" &&
+      route.page !== "reports" &&
       route.page !== "resumes" &&
       route.page !== "interviews" &&
       route.page !== "create"
@@ -173,189 +190,133 @@ function App() {
     }
   }, [resumes, route, selectedResume]);
 
-  const activeTab =
-    route.page === "diagnostics"
-      ? "diagnostics"
-      : route.page === "settings"
-      ? "settings"
-      : route.page === "interviews" ||
-          route.page === "create" ||
-          route.page === "round"
-        ? "interviews"
-        : "resumes";
+  const activeTab = route.page === "round" && reviewing
+    ? "reports"
+    : route.page === "create" || route.page === "round" ? "interviews" : route.page;
 
   return (
-    <main className="app-shell">
-      <header className="app-header">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">IA</span>
-          <div>
-            <p className="eyebrow">个人面试练习</p>
-            <h1 id="page-title">InterviewAll 工作台</h1>
-          </div>
-        </div>
-        <nav
-          className="app-tabs"
-          aria-label="工作台"
-          role="tablist"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "resumes"}
-            className={activeTab === "resumes" ? "app-tab app-tab--active" : "app-tab"}
-            onClick={() => navigate("/resumes")}
-          >
-            简历
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "interviews"}
-            className={
-              activeTab === "interviews" ? "app-tab app-tab--active" : "app-tab"
+    <div className="workspace">
+      <Sidebar active={activeTab} navigate={navigate} status={connection.status} />
+      <main className="app-shell">
+        {connection.status === "connected" && (route.page === "home" || route.page === "reports") ? (
+          <Dashboard resumes={resumes} navigate={navigate} reportsOnly={route.page === "reports"} />
+        ) : connection.status === "connected" && route.page === "resumes" ? (
+          <ResumeLibrary
+            onStartInterview={(resume) => {
+              setSelectedResume(resume);
+              setResumes((current) => {
+                const rest = current.filter((item) => item.id !== resume.id);
+                return [resume, ...rest];
+              });
+              navigate(`/new/${encodeURIComponent(resume.id)}`);
+            }}
+          />
+        ) : connection.status === "connected" && route.page === "interviews" ? (
+          <InterviewList
+            resumes={resumes}
+            onOpenRound={(roundId) =>
+              navigate(`/rounds/${encodeURIComponent(roundId)}`)
             }
-            onClick={() => navigate("/interviews")}
-          >
-            面试
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "diagnostics"}
-            className={
-              activeTab === "diagnostics"
-                ? "app-tab app-tab--active"
-                : "app-tab"
-            }
-            onClick={() => navigate("/diagnostics")}
-          >
-            调用诊断
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "settings"}
-            className={
-              activeTab === "settings" ? "app-tab app-tab--active" : "app-tab"
-            }
-            onClick={() => navigate("/settings")}
-          >
-            设置
-          </button>
-        </nav>
-      </header>
-
-      {connection.status === "connected" && route.page === "resumes" ? (
-        <ResumeLibrary
-          onStartInterview={(resume) => {
-            setSelectedResume(resume);
-            setResumes((current) => {
-              const rest = current.filter((item) => item.id !== resume.id);
-              return [resume, ...rest];
-            });
-            navigate(`/new/${encodeURIComponent(resume.id)}`);
-          }}
-        />
-      ) : connection.status === "connected" && route.page === "interviews" ? (
-        <InterviewList
-          resumes={resumes}
-          onOpenRound={(roundId) =>
-            navigate(`/rounds/${encodeURIComponent(roundId)}`)
-          }
-          onStartNextRound={(interview, resume) => {
-            setSelectedInterview(interview);
-            setSelectedResume(resume);
-            navigate(
-              `/new/${encodeURIComponent(resume.id)}/` +
-                encodeURIComponent(interview.id)
-            );
-          }}
-          onOpenResumes={() => navigate("/resumes")}
-        />
-      ) : connection.status === "connected" && route.page === "settings" ? (
-        <SettingsPage onOpenInterviews={() => navigate("/interviews")} />
-      ) : connection.status === "connected" && route.page === "diagnostics" ? (
-        <Suspense fallback={<p role="status">正在加载调用诊断…</p>}>
-          <DiagnosticsPage />
-        </Suspense>
-      ) : connection.status === "connected" && route.page === "create" ? (
-        selectedResume?.id === route.resumeId ? (
-          route.interviewId &&
-          selectedInterview?.id !== route.interviewId ? (
-            <section className="service-gate">
-              <h2>正在读取面试</h2>
-            </section>
+            onStartNextRound={(interview, resume) => {
+              setSelectedInterview(interview);
+              setSelectedResume(resume);
+              navigate(
+                `/new/${encodeURIComponent(resume.id)}/` +
+                  encodeURIComponent(interview.id)
+              );
+            }}
+            onOpenResumes={() => navigate("/resumes")}
+          />
+        ) : connection.status === "connected" && route.page === "settings" ? (
+          <Suspense fallback={<p role="status">正在加载偏好设置…</p>}>
+            <SettingsPage onOpenInterviews={() => navigate("/interviews")} />
+          </Suspense>
+        ) : connection.status === "connected" && route.page === "diagnostics" ? (
+          <Suspense fallback={<p role="status">正在加载调用诊断…</p>}>
+            <DiagnosticsPage />
+          </Suspense>
+        ) : connection.status === "connected" && route.page === "create" ? (
+          selectedResume?.id === route.resumeId ? (
+            route.interviewId &&
+            selectedInterview?.id !== route.interviewId ? (
+              <section className="service-gate">
+                <h2>正在读取面试</h2>
+              </section>
+            ) : (
+              <InterviewCreate
+                key={`${selectedResume.id}:${route.interviewId ?? "new"}`}
+                resume={selectedResume}
+                interview={
+                  route.interviewId ? selectedInterview ?? undefined : undefined
+                }
+                onCancel={() =>
+                  navigate(route.interviewId ? "/interviews" : "/resumes")
+                }
+                onOpenSettings={() => navigate("/settings")}
+                onStarted={(roundId) =>
+                  navigate(`/rounds/${encodeURIComponent(roundId)}`)
+                }
+              />
+            )
           ) : (
-            <InterviewCreate
-              key={`${selectedResume.id}:${route.interviewId ?? "new"}`}
-              resume={selectedResume}
-              interview={
-                route.interviewId ? selectedInterview ?? undefined : undefined
+            <section className="service-gate">
+              <h2>找不到这份简历</h2>
+              <button
+                className="button button--primary"
+                type="button"
+                onClick={() => navigate("/resumes")}
+              >
+                返回简历库
+              </button>
+            </section>
+          )
+        ) : connection.status === "connected" && route.page === "round" ? (
+          <Suspense fallback={<p role="status">正在加载面试…</p>}>
+            <RoundScreen
+              roundId={route.roundId}
+              onReviewChange={setReviewing}
+              focusTopicId={route.focusTopicId}
+              openActions={route.openActions}
+              onDeleted={(parentRoundId) =>
+                navigate(
+                  parentRoundId
+                    ? `/rounds/${encodeURIComponent(parentRoundId)}`
+                    : "/interviews"
+                )
               }
-              onCancel={() =>
-                navigate(route.interviewId ? "/interviews" : "/resumes")
-              }
-              onOpenSettings={() => navigate("/settings")}
-              onStarted={(roundId) =>
+              onOpenRound={(roundId) =>
                 navigate(`/rounds/${encodeURIComponent(roundId)}`)
               }
+              onStartNextRound={(round: RoundDetail) =>
+                navigate(
+                  `/new/${encodeURIComponent(round.resumeVersion.resumeId)}/` +
+                    encodeURIComponent(round.interviewId)
+                )
+              }
+              onBack={() => navigate("/interviews")}
+              onOpenSettings={() => navigate("/settings")}
             />
-          )
+          </Suspense>
         ) : (
-          <section className="service-gate">
-            <h2>找不到这份简历</h2>
-            <button
-              className="button button--primary"
-              type="button"
-              onClick={() => navigate("/resumes")}
-            >
-              返回简历库
-            </button>
+          <section className="service-gate" aria-live="polite">
+            <h2>
+              {connection.status === "checking"
+                ? "正在读取本地工作区"
+                : connection.status === "connected"
+                  ? "页面不存在"
+                  : "本地服务尚未连接"}
+            </h2>
+            <p>
+              {connection.status === "checking"
+                ? "工作台将在连接完成后显示。"
+                : connection.status === "connected"
+                  ? "返回简历库继续。"
+                  : "运行 npm run serve 后刷新此页。"}
+            </p>
           </section>
-        )
-      ) : connection.status === "connected" && route.page === "round" ? (
-        <RoundScreen
-          roundId={route.roundId}
-          focusTopicId={route.focusTopicId}
-          onDeleted={(parentRoundId) =>
-            navigate(
-              parentRoundId
-                ? `/rounds/${encodeURIComponent(parentRoundId)}`
-                : "/interviews"
-            )
-          }
-          onOpenRound={(roundId) =>
-            navigate(`/rounds/${encodeURIComponent(roundId)}`)
-          }
-          onStartNextRound={(round: RoundDetail) =>
-            navigate(
-              `/new/${encodeURIComponent(round.resumeVersion.resumeId)}/` +
-                encodeURIComponent(round.interviewId)
-            )
-          }
-          onBack={() => navigate("/interviews")}
-          onOpenSettings={() => navigate("/settings")}
-        />
-      ) : (
-        <section className="service-gate" aria-live="polite">
-          <h2>
-            {connection.status === "checking"
-              ? "正在读取本地工作区"
-              : connection.status === "connected"
-                ? "页面不存在"
-                : "本地服务尚未连接"}
-          </h2>
-          <p>
-            {connection.status === "checking"
-              ? "工作台将在连接完成后显示。"
-              : connection.status === "connected"
-                ? "返回简历库继续。"
-                : "运行 npm run serve 后刷新此页。"}
-          </p>
-        </section>
-      )}
-    </main>
+        )}
+      </main>
+    </div>
   );
 }
 

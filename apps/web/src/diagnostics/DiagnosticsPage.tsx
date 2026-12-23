@@ -1,4 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  ChevronLeft,
+  ChevronRight,
+  Eraser,
+  History,
+  RefreshCw,
+  SearchX,
+  Trash2,
+  X
+} from "lucide-react";
 
 import type { CallDiagnostic } from "../../../../packages/contracts/src/index.js";
 import { clearDiagnostics, readDiagnostics } from "./api.js";
@@ -11,6 +22,7 @@ import {
   type DiagnosticStatusFilter
 } from "./diagnostics-state.js";
 import "./DiagnosticsPage.css";
+import "./DiagnosticsLinear.css";
 
 const PAGE_SIZE = 20;
 const CATEGORY_LABELS: Record<CallDiagnostic["category"], string> = {
@@ -277,12 +289,17 @@ export function DiagnosticsPage() {
 
   return (
     <section
-      className="diagnostics-workspace"
+      className="diagnostics-workspace linear-diagnostics"
       aria-labelledby="diagnostics-title"
     >
       <header className="diagnostics-header">
         <div>
-          <p className="section-kicker">本机调用记录</p>
+          <p className="section-kicker">
+            <span aria-hidden="true">
+              <Activity size={13} strokeWidth={2} />
+            </span>
+            本机调用记录
+          </p>
           <h2 id="diagnostics-title">调用诊断</h2>
           <p className="diagnostics-header__description">
             保留最近 500 次调用。选择记录可查看失败原因、耗时和语音服务切换顺序。
@@ -295,6 +312,7 @@ export function DiagnosticsPage() {
             onClick={() => void loadEntries(false)}
             disabled={refreshing || clearing}
           >
+            <RefreshCw size={15} strokeWidth={1.9} aria-hidden="true" />
             {refreshing ? "正在刷新…" : "刷新"}
           </button>
           <button
@@ -312,6 +330,7 @@ export function DiagnosticsPage() {
               loadState.status === "loading"
             }
           >
+            <Trash2 size={15} strokeWidth={1.9} aria-hidden="true" />
             清空记录
           </button>
         </div>
@@ -335,6 +354,7 @@ export function DiagnosticsPage() {
             onClick={() => void loadEntries(true)}
             disabled={refreshing}
           >
+            <RefreshCw size={14} strokeWidth={1.9} aria-hidden="true" />
             重试
           </button>
         </div>
@@ -379,6 +399,7 @@ export function DiagnosticsPage() {
               onClick={() => void confirmClear()}
               disabled={clearing}
             >
+              <Trash2 size={14} strokeWidth={1.9} aria-hidden="true" />
               {clearing ? "正在清空…" : "确认清空"}
             </button>
           </div>
@@ -393,6 +414,9 @@ export function DiagnosticsPage() {
 
       {loadState.status === "ready" && entries.length === 0 ? (
         <div className="diagnostics-empty">
+          <span className="linear-diagnostics__empty-icon" aria-hidden="true">
+            <History size={22} strokeWidth={1.8} />
+          </span>
           <h3>暂无调用记录</h3>
           <p>
             进行模型、转写或朗读操作后，逐次尝试会显示在这里。
@@ -466,6 +490,7 @@ export function DiagnosticsPage() {
                 onClick={resetFilters}
                 disabled={!filtersActive}
               >
+                <Eraser size={14} strokeWidth={1.9} aria-hidden="true" />
                 重置筛选
               </button>
             </div>
@@ -483,6 +508,12 @@ export function DiagnosticsPage() {
 
           {filtered.length === 0 ? (
             <div className="diagnostics-empty">
+              <span
+                className="linear-diagnostics__empty-icon"
+                aria-hidden="true"
+              >
+                <SearchX size={22} strokeWidth={1.8} />
+              </span>
               <h3>没有符合筛选条件的记录</h3>
               <p>调整筛选条件，或重置后查看全部调用记录。</p>
               <button
@@ -594,6 +625,11 @@ export function DiagnosticsPage() {
                     onClick={() => setPage(paginated.page - 1)}
                     disabled={paginated.page <= 1}
                   >
+                    <ChevronLeft
+                      size={14}
+                      strokeWidth={1.9}
+                      aria-hidden="true"
+                    />
                     上一页
                   </button>
                   <span aria-live="polite">
@@ -607,6 +643,11 @@ export function DiagnosticsPage() {
                     disabled={paginated.page >= paginated.pageCount}
                   >
                     下一页
+                    <ChevronRight
+                      size={14}
+                      strokeWidth={1.9}
+                      aria-hidden="true"
+                    />
                   </button>
                 </nav>
               </section>
@@ -630,6 +671,7 @@ export function DiagnosticsPage() {
                       aria-label="关闭调用详情"
                       onClick={() => setSelectedId(null)}
                     >
+                      <X size={14} strokeWidth={1.9} aria-hidden="true" />
                       关闭
                     </button>
                   </header>

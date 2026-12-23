@@ -7,6 +7,20 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent
 } from "react";
+import {
+  ArrowLeft,
+  ArrowUp,
+  AudioLines,
+  ChevronDown,
+  Clock3,
+  FileText,
+  Pause,
+  Play,
+  SkipForward,
+  Square,
+  Trash2,
+  Volume2
+} from "lucide-react";
 
 import type {
   ProviderSettings,
@@ -29,17 +43,20 @@ import {
 } from "../interviews/api.js";
 import { shouldSubmitAnswerOnKeyDown } from "./interaction.js";
 import { Recorder } from "./Recorder.js";
+import "./RoundScreen.css";
 
 export { shouldSubmitAnswerOnKeyDown } from "./interaction.js";
 
 interface RoundScreenProps {
   roundId: string;
   focusTopicId?: string;
+  openActions?: boolean;
   onDeleted: (parentRoundId: string | null) => void;
   onOpenRound: (roundId: string) => void;
   onStartNextRound: (round: RoundDetail) => void;
   onBack: () => void;
   onOpenSettings: () => void;
+  onReviewChange?: (ended: boolean) => void;
 }
 
 const AUTO_READ_STORAGE_KEY = "interviewall.auto-read-questions";
@@ -394,7 +411,8 @@ export function QuestionReadingControls({
           onClick={onStop}
           disabled={readingState === "idle"}
         >
-          停止
+          <Square aria-hidden="true" size={12} />
+          <span>停止</span>
         </button>
         <button
           className="button button--quiet"
@@ -407,7 +425,8 @@ export function QuestionReadingControls({
             readingState === "loading"
           }
         >
-          {readingState === "idle" ? "朗读题目" : "重播题目"}
+          <Volume2 aria-hidden="true" size={15} />
+          <span>{readingState === "idle" ? "朗读题目" : "重播题目"}</span>
         </button>
         <label className="question-auto-read">
           <input
@@ -533,7 +552,8 @@ export function RoundAnswerActions({
             }
             disabled={skipDisabled}
           >
-            {skipDisabled ? "正在跳过…" : "跳过本题"}
+            <SkipForward aria-hidden="true" size={15} />
+            <span>{skipDisabled ? "正在跳过…" : "跳过本题"}</span>
           </button>
         ) : null}
         <button
@@ -552,14 +572,15 @@ export function RoundAnswerActions({
       </div>
       {onSubmit ? (
         <div className="answer-action-bar__submit">
-          <span>Ctrl+Enter 提交</span>
+          <span className="answer-action-bar__shortcut">Ctrl+Enter 提交</span>
           <button
             className="button button--primary"
             type="button"
             onClick={onSubmit}
             disabled={!canSubmit || submitting}
           >
-            {submitting ? "正在提交…" : "提交回答"}
+            <span>{submitting ? "正在提交…" : "提交回答"}</span>
+            <ArrowUp aria-hidden="true" size={16} />
           </button>
         </div>
       ) : null}
@@ -753,6 +774,7 @@ export const CommittedAnswerTabs = memo(function CommittedAnswerTabs({
                   ? "committed-answers__tab committed-answers__tab--active"
                   : "committed-answers__tab"
               }
+              data-index={String(index + 1).padStart(2, "0")}
               type="button"
               role="tab"
               aria-controls={activePanelId}
@@ -766,7 +788,12 @@ export const CommittedAnswerTabs = memo(function CommittedAnswerTabs({
               }}
               tabIndex={selected ? 0 : -1}
             >
-              {item.label}
+              <span>{item.label}</span>
+              <ChevronDown
+                aria-hidden="true"
+                className="committed-answers__chevron"
+                size={16}
+              />
             </button>
           );
         })}
@@ -824,11 +851,13 @@ export function RoundScreen(props: RoundScreenProps) {
 function RoundSession({
   roundId,
   focusTopicId,
+  openActions,
   onDeleted,
   onOpenRound,
   onStartNextRound,
   onBack,
-  onOpenSettings
+  onOpenSettings,
+  onReviewChange
 }: RoundScreenProps) {
   const [round, setRound] = useState<RoundDetail | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -871,6 +900,10 @@ function RoundSession({
       onEnded: () => setReadingState("idle")
     });
   }
+
+  useEffect(() => {
+    onReviewChange?.(round?.status === "ended");
+  }, [onReviewChange, round?.status]);
 
   useEffect(() => {
     if (deleteConfirmationOpen) {
@@ -1336,31 +1369,174 @@ function RoundSession({
     round.status !== "ended";
   const canRecord = canRespond && currentPrompt.shownAt !== null;
   const recorderTransition = roundTransition.current;
+  const topics = round.plan?.topics ?? [];
+  const currentTopicId = currentPrompt?.topicId ?? null;
+  const activeTopicIndex =
+    currentTopicId
+      ? topics.findIndex((topic) => topic.id === currentTopicId)
+      : -1;
+  const activeTopicTitle =
+    activeTopicIndex >= 0 ? topics[activeTopicIndex]?.title ?? null : null;
+  const currentPosition =
+    activeTopicIndex >= 0
+      ? activeTopicIndex + 1
+      : topics.length > 0
+        ? Math.min(topics.length, Math.max(1, round.answers.length + 1))
+        : null;
+  const kindLabel = isIntro
+    ? "自我介绍"
+    : currentPrompt?.kind === "follow_up"
+      ? `追问 ${currentPrompt.ordinal - 1}`
+      : "主问题";
+  const showTopicLabel =
+    activeTopicTitle !== null && activeTopicTitle !== kindLabel;
+  const currentHistoryLabel =
+    activeTopicTitle !== null && activeTopicTitle !== kindLabel
+      ? activeTopicTitle
+      : isIntro
+        ? "开场"
+        : "当前题目";
+  const roundTag =
+    round.roundKind === "retest"
+      ? `第 ${round.formalNumber} 轮重练`
+      : `第 ${round.formalNumber} 轮`;
+
+  const deleteConfirmationPanel = deleteConfirmationOpen ? (
+    <section
+      className="destructive-confirmation"
+      role="group"
+      aria-label="删除本轮确认"
+    >
+      <div>
+        <strong>
+          {round.roundKind === "retest"
+            ? "删除本次重练？"
+            : `删除第 ${round.formalNumber} 轮？`}
+        </strong>
+        <p>
+          正式轮会同时删除它的重练；重练只删除自己，正式轮会保留。已经保存的简历版本会保留，此操作不能撤销。
+        </p>
+        {deleteError ? (
+          <p className="destructive-confirmation__error" role="alert">
+            {deleteError}
+          </p>
+        ) : null}
+      </div>
+      <div className="destructive-confirmation__actions">
+        <button
+          className="button button--quiet"
+          type="button"
+          onClick={cancelDeleteConfirmation}
+          disabled={deletingRound}
+        >
+          取消删除本轮
+        </button>
+        <button
+          className="button button--danger"
+          type="button"
+          ref={deleteConfirmButton}
+          onClick={() => void confirmDeleteRound()}
+          disabled={deletingRound}
+        >
+          {deletingRound ? "正在删除…" : "确认删除本轮"}
+        </button>
+      </div>
+    </section>
+  ) : null;
+
+  const versionNotice = roundVersionNoticeText(round) !== null ? (
+    <p className="round-version-note" role="status">
+      {roundVersionNoticeText(round)}
+    </p>
+  ) : null;
+
+  const actionErrorNotice = actionError ? (
+    <p className="notice notice--error" role="alert">{actionError}</p>
+  ) : null;
+
+  if (round.status === "ended") {
+    return (
+      <section
+        className="round-page round-page--report"
+        aria-labelledby="round-report-shell-title"
+      >
+        <header className="round-report-header">
+          <div className="round-report-header__title">
+            <button
+              className="round-back"
+              type="button"
+              aria-label="返回"
+              title="返回"
+              onClick={onBack}
+            >
+              <ArrowLeft aria-hidden="true" size={18} />
+              <span className="round-icon-label">返回</span>
+            </button>
+            <h1 id="round-report-shell-title">复盘报告</h1>
+          </div>
+          <button
+            className="text-button text-button--danger round-delete"
+            type="button"
+            aria-label="删除本轮"
+            title="删除本轮"
+            aria-expanded={deleteConfirmationOpen}
+            onClick={(event) =>
+              openDeleteConfirmation(event.currentTarget)
+            }
+          >
+            <Trash2 aria-hidden="true" size={16} />
+            <span className="round-icon-label">删除本轮</span>
+          </button>
+        </header>
+        {deleteConfirmationPanel}
+        {versionNotice}
+        {actionErrorNotice}
+        <ReportPanel
+          focusTopicId={focusTopicId}
+          openActions={openActions}
+          round={round}
+          onOpenRound={onOpenRound}
+          onOpenSettings={onOpenSettings}
+          onStartNextRound={onStartNextRound}
+        />
+      </section>
+    );
+  }
 
   return (
-    <section className="round-page" aria-labelledby="round-title">
+    <section
+      className="round-page round-page--session"
+      aria-labelledby="round-title"
+    >
       <header className="round-header">
-        <div>
-          <p className="section-kicker">
-            {round.roundKind === "retest"
-              ? `第 ${round.formalNumber} 轮重练`
-              : `第 ${round.formalNumber} 轮`} ·{" "}
-            {round.resumeVersion.versionNumber} 版简历
-          </p>
+        <div className="round-header__title">
+          <button
+            className="round-back"
+            type="button"
+            aria-label="返回"
+            title="返回"
+            onClick={onBack}
+          >
+            <ArrowLeft aria-hidden="true" size={18} />
+            <span className="round-icon-label">返回</span>
+          </button>
           <h2 id="round-title">
-            {currentPrompt?.topicId
-              ? round.plan?.topics.find(
-                  (topic) => topic.id === currentPrompt.topicId
-                )?.title ?? "面试进行中"
-              : "面试进行中"}
+            {activeTopicTitle ?? "面试进行中"}
           </h2>
+          <span className="tag round-round-tag">{roundTag} · {round.resumeVersion.versionNumber} 版简历</span>
         </div>
         <div className="round-controls">
-          <time className="round-clock" dateTime={`PT${Math.floor(elapsed / 1_000)}S`}>
-            {formatElapsed(elapsed)}
-          </time>
+          <span className="round-timer">
+            <Clock3 aria-hidden="true" size={17} />
+            <time
+              className="round-clock"
+              dateTime={`PT${Math.floor(elapsed / 1_000)}S`}
+            >
+              {formatElapsed(elapsed)}
+            </time>
+          </span>
           <button
-            className="button button--quiet"
+            className="button button--quiet round-pause"
             type="button"
             aria-label={paused ? "继续计时" : "暂停计时"}
             onClick={() =>
@@ -1380,86 +1556,45 @@ function RoundSession({
                   )
               )
             }
-            disabled={busyAction !== "" || round.status === "ended"}
+            disabled={busyAction !== ""}
           >
-            {busyAction === "pause" || busyAction === "resume"
-              ? "处理中…"
-              : paused
-                ? "继续计时"
-                : "暂停计时"}
-          </button>
-          <button className="text-button" type="button" onClick={onBack}>
-            返回
+            {paused ? (
+              <Play aria-hidden="true" size={15} />
+            ) : (
+              <Pause aria-hidden="true" size={15} />
+            )}
+            <span>
+              {busyAction === "pause" || busyAction === "resume"
+                ? "处理中…"
+                : paused
+                  ? "继续计时"
+                  : "暂停计时"}
+            </span>
           </button>
           <button
-            className="text-button text-button--danger"
+            className="text-button text-button--danger round-delete"
             type="button"
+            aria-label="删除本轮"
+            title="删除本轮"
             aria-expanded={deleteConfirmationOpen}
             onClick={(event) =>
               openDeleteConfirmation(event.currentTarget)
             }
           >
-            删除本轮
+            <Trash2 aria-hidden="true" size={16} />
+            <span className="round-icon-label">删除本轮</span>
           </button>
         </div>
       </header>
 
-      {deleteConfirmationOpen ? (
-        <section
-          className="destructive-confirmation"
-          role="group"
-          aria-label="删除本轮确认"
-        >
-          <div>
-            <strong>
-              {round.roundKind === "retest"
-                ? "删除本次重练？"
-                : `删除第 ${round.formalNumber} 轮？`}
-            </strong>
-            <p>
-              正式轮会同时删除它的重练；重练只删除自己，正式轮会保留。已经保存的简历版本会保留，此操作不能撤销。
-            </p>
-            {deleteError ? (
-              <p className="destructive-confirmation__error" role="alert">
-                {deleteError}
-              </p>
-            ) : null}
-          </div>
-          <div className="destructive-confirmation__actions">
-            <button
-              className="button button--quiet"
-              type="button"
-              onClick={cancelDeleteConfirmation}
-              disabled={deletingRound}
-            >
-              取消删除本轮
-            </button>
-            <button
-              className="button button--danger"
-              type="button"
-              ref={deleteConfirmButton}
-              onClick={() => void confirmDeleteRound()}
-              disabled={deletingRound}
-            >
-              {deletingRound ? "正在删除…" : "确认删除本轮"}
-            </button>
-          </div>
-        </section>
-      ) : null}
-
-      {roundVersionNoticeText(round) !== null ? (
-        <p className="round-version-note" role="status">
-          {roundVersionNoticeText(round)}
-        </p>
-      ) : null}
-      {reminderDue && round.roundKind === "formal" && round.status !== "ended" ? (
+      {deleteConfirmationPanel}
+      {versionNotice}
+      {reminderDue && round.roundKind === "formal" ? (
         <p className="round-reminder" role="status">
           本轮已达到 60 分钟。系统会在至少答过 5 道主问题后收尾，你也可以手动结束。
         </p>
       ) : null}
-      {actionError ? (
-        <p className="notice notice--error" role="alert">{actionError}</p>
-      ) : null}
+      {actionErrorNotice}
       {showError && currentPrompt?.shownAt === null ? (
         <section className="notice notice--error" role="alert">
           <p>{showError} 可以继续用文字回答，或重试记录展示时间。</p>
@@ -1474,277 +1609,363 @@ function RoundSession({
         </section>
       ) : null}
 
-      {round.status === "ended" ? (
-        <ReportPanel
-          focusTopicId={focusTopicId}
-          round={round}
-          onOpenRound={onOpenRound}
-          onOpenSettings={onOpenSettings}
-          onStartNextRound={onStartNextRound}
-        />
-      ) : round.status === "needs_retry" ? (
-        <section className="retry-panel" aria-labelledby="retry-title">
-          <div>
-            <p className="section-kicker">生成未完成</p>
-            <h3 id="retry-title">已提交的回答仍然保留</h3>
-            <FailureHint error={round.generation.lastError} />
-            <p>可以重试当前连接，或明确切换到其他模型后继续。</p>
-          </div>
-          <div className="retry-actions">
-            <button
-              className="button button--primary"
-              type="button"
-              onClick={() =>
-                void runAction("advance", "重试生成", () =>
-                  advanceRound(round.id)
-                )
-              }
-              disabled={busyAction !== ""}
-            >
-              {busyAction === "advance" ? "正在重试…" : "重试生成"}
-            </button>
-            {routeChoices.length > 0 ? (
-              <>
-                <select
-                  aria-label="切换模型"
-                  value={
-                    switchRoute
-                      ? `${switchRoute.connectionId}\n${switchRoute.model}`
-                      : ""
-                  }
-                  onChange={(event) => {
-                    const [connectionId, model] =
-                      event.target.value.split("\n");
-                    if (connectionId && model) {
-                      setSwitchRoute({ connectionId, model });
-                    }
-                  }}
-                >
-                  {routeChoices.map((choice) => (
-                    <option
-                      value={`${choice.connection.id}\n${choice.model}`}
-                      key={`${choice.connection.id}:${choice.model}`}
-                    >
-                      {choice.connection.name} · {choice.model}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  className="button button--quiet"
-                  type="button"
-                  disabled={switchRoute === null || busyAction !== ""}
-                  onClick={() => {
-                    if (switchRoute === null) {
-                      return;
-                    }
-                    void runAction(
-                      "switch-route",
-                      "切换模型",
-                      async () => {
-                        const routeKey =
-                          `switch-round-route:${switchRoute.connectionId}:` +
-                          switchRoute.model;
-                        await switchRoundRoute(round.id, {
-                          requestId: stableRequestId(
-                            routeKey,
-                            "switch-route"
-                          ),
-                          route: switchRoute
-                        });
-                        const refreshed = await readRound(round.id);
-                        return advanceRound(refreshed.id);
-                      }
-                    );
-                  }}
-                >
-                  {busyAction === "switch-route"
-                    ? "正在切换…"
-                    : "切换并继续"}
-                </button>
-              </>
-            ) : null}
-            <button
-              className="text-button"
-              type="button"
-              onClick={onOpenSettings}
-            >
-              连接设置
-            </button>
-          </div>
-        </section>
-      ) : (
-        <>
-          <article className="prompt-panel">
-            <div className="prompt-meta">
-              <span>
-                {isIntro
-                  ? "自我介绍"
-                  : currentPrompt?.kind === "follow_up"
-                    ? `追问 ${currentPrompt.ordinal - 1}`
-                    : "主问题"}
+      <div className="round-session">
+        <section className="round-focus panel" aria-label="作答区">
+          <div className="round-focus__progress">
+            <div className="round-focus__status">
+              <span
+                className={
+                  paused
+                    ? "round-live round-live--paused"
+                    : "round-live"
+                }
+              >
+                <i aria-hidden="true" />
+                {paused ? "已暂停" : "面试中"}
               </span>
-              <span>{round.route.model}</span>
+              <span className="round-progress-label">
+                {currentPosition !== null
+                  ? `第 ${currentPosition} / ${topics.length} 题`
+                  : "准备题目"}
+              </span>
             </div>
-            {round.status === "generating" ? (
-              <p className="generation-note" role="status">
-                {roundGenerationNote(round)}
-              </p>
-            ) : (
-              <h3 data-testid={isIntro ? undefined : "interview-question"}>
-                {currentPrompt?.text}
-              </h3>
-            )}
-            {promptForReading !== null ? (
-              <QuestionReadingControls
-                autoReadEnabled={autoReadEnabled}
-                canRespond={canRespond && currentPrompt !== null}
-                onChangeAutoRead={changeAutoRead}
-                onReplay={() => {
-                  void playQuestion(
-                    promptForReading.text,
-                    promptForReading.id
-                  );
-                }}
-                onStop={stopQuestionReading}
-                readingError={readingError}
-                readingState={readingState}
-                recordingActive={recordingActive}
-                speechAvailable={speechAvailable}
-              />
-            ) : null}
-            {currentPrompt?.answer ? (
-              <p className="submitted-answer">{currentPrompt.answer.text}</p>
-            ) : null}
-          </article>
-
-          <div className="answer-panel">
-            <div
-              className="answer-mode-switch"
-              role="group"
-              aria-label="输入方式"
-            >
-              <button
-                className={
-                  answerMode === "text"
-                    ? "answer-mode answer-mode--active"
-                    : "answer-mode"
-                }
-                type="button"
-                aria-pressed={answerMode === "text"}
-                onClick={() => setAnswerMode("text")}
-              >
-                文字回答
-              </button>
-              <button
-                className={
-                  answerMode === "voice"
-                    ? "answer-mode answer-mode--active"
-                    : "answer-mode"
-                }
-                type="button"
-                aria-pressed={answerMode === "voice"}
-                onClick={() => setAnswerMode("voice")}
-                disabled={!canRecord}
-              >
-                语音回答
-              </button>
-            </div>
-            {answerMode === "text" ? (
-              <>
-                <label className="field">
-                  <span>回答</span>
-                  <textarea
-                    value={answer}
-                    onChange={(event) => setAnswer(event.target.value)}
-                    onKeyDown={(event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-                      if (
-                        shouldSubmitAnswerOnKeyDown({
-                          ctrlKey: event.ctrlKey,
-                          isComposing: event.nativeEvent.isComposing,
-                          key: event.key,
-                          keyCode: event.nativeEvent.keyCode
-                        })
-                      ) {
-                        event.preventDefault();
-                        if (
-                          canRespond &&
-                          answer.trim() &&
-                          busyAction === ""
-                        ) {
-                          void submitAnswer();
-                        }
+            <div className="round-steps" aria-hidden="true">
+              {topics.length > 0 ? (
+                topics.map((topic, index) => {
+                  const done =
+                    topic.status === "answered" ||
+                    topic.status === "skipped" ||
+                    topic.status === "unanswered" ||
+                    (activeTopicIndex >= 0 && index < activeTopicIndex);
+                  const current = topic.id === currentPrompt?.topicId;
+                  return (
+                    <i
+                      className={
+                        done
+                          ? "round-step round-step--done"
+                          : current
+                            ? "round-step round-step--current"
+                            : "round-step"
                       }
-                    }}
-                    placeholder="按真实经历作答，提交后原文会保留。"
-                    disabled={!canRespond}
-                    rows={8}
-                  />
-                </label>
-              </>
-            ) : currentPrompt ? (
-              <Recorder
-                key={currentPrompt.id}
-                roundId={round.id}
-                promptId={currentPrompt.id}
-                disabled={!canRecord || busyAction !== ""}
-                onAnswered={(detail) => {
-                  if (recorderTransition !== roundTransition.current) {
-                    return false;
-                  }
-                  roundTransition.current += 1;
-                  applyRound(detail);
-                  return true;
-                }}
-                onSwitchToText={() => {
-                  if (recorderTransition === roundTransition.current) {
-                    setAnswerMode("text");
-                  }
-                }}
-                onRecordingActiveChange={setRecordingActive}
-                onRecordingStart={() => {
-                  setRecordingActive(true);
-                  stopQuestionReading();
-                }}
-                onOpenSettings={onOpenSettings}
-              />
-            ) : null}
-            <RoundAnswerActions
-              key={"actions-" + (currentPrompt?.id ?? round.id)}
-              canSubmit={
-                answerMode === "text" &&
-                canRespond &&
-                answer.trim().length > 0
-              }
-              canSkip={currentPrompt !== null && !isIntro}
-              endDisabled={busyAction !== ""}
-              onEnd={finishRound}
-              onSkip={() => {
-                if (currentPrompt) {
-                  void runAction("skip", "跳过本题", () =>
-                    skipPrompt(round.id, currentPrompt.id, {
-                      requestId: stableRequestId("skip", "skip-prompt")
-                    })
+                      key={topic.id}
+                    />
                   );
-                }
-              }}
-              onSubmit={
-                answerMode === "text"
-                  ? () => void submitAnswer()
-                  : undefined
-              }
-              skipDisabled={busyAction !== ""}
-              submitting={busyAction.startsWith("answer:")}
-            />
+                })
+              ) : (
+                <i className="round-step round-step--current" />
+              )}
+            </div>
           </div>
-        </>
-      )}
 
-      {round.status === "ended" ? null : (
-        <CommittedAnswerTabs
-          answers={round.answers}
-          prompts={round.prompts}
-        />
-      )}
+          {round.status === "needs_retry" ? (
+            <section className="retry-panel" aria-labelledby="retry-title">
+              <div>
+                <p className="section-kicker">生成未完成</p>
+                <h3 id="retry-title">已提交的回答仍然保留</h3>
+                <FailureHint error={round.generation.lastError} />
+                <p>可以重试当前连接，或明确切换到其他模型后继续。</p>
+              </div>
+              <div className="retry-actions">
+                <button
+                  className="button button--primary"
+                  type="button"
+                  onClick={() =>
+                    void runAction("advance", "重试生成", () =>
+                      advanceRound(round.id)
+                    )
+                  }
+                  disabled={busyAction !== ""}
+                >
+                  {busyAction === "advance" ? "正在重试…" : "重试生成"}
+                </button>
+                {routeChoices.length > 0 ? (
+                  <>
+                    <select
+                      aria-label="切换模型"
+                      value={
+                        switchRoute
+                          ? `${switchRoute.connectionId}\n${switchRoute.model}`
+                          : ""
+                      }
+                      onChange={(event) => {
+                        const [connectionId, model] =
+                          event.target.value.split("\n");
+                        if (connectionId && model) {
+                          setSwitchRoute({ connectionId, model });
+                        }
+                      }}
+                    >
+                      {routeChoices.map((choice) => (
+                        <option
+                          value={`${choice.connection.id}\n${choice.model}`}
+                          key={`${choice.connection.id}:${choice.model}`}
+                        >
+                          {choice.connection.name} · {choice.model}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="button button--quiet"
+                      type="button"
+                      disabled={switchRoute === null || busyAction !== ""}
+                      onClick={() => {
+                        if (switchRoute === null) {
+                          return;
+                        }
+                        void runAction(
+                          "switch-route",
+                          "切换模型",
+                          async () => {
+                            const routeKey =
+                              `switch-round-route:${switchRoute.connectionId}:` +
+                              switchRoute.model;
+                            await switchRoundRoute(round.id, {
+                              requestId: stableRequestId(
+                                routeKey,
+                                "switch-route"
+                              ),
+                              route: switchRoute
+                            });
+                            const refreshed = await readRound(round.id);
+                            return advanceRound(refreshed.id);
+                          }
+                        );
+                      }}
+                    >
+                      {busyAction === "switch-route"
+                        ? "正在切换…"
+                        : "切换并继续"}
+                    </button>
+                  </>
+                ) : null}
+                <button
+                  className="text-button"
+                  type="button"
+                  onClick={onOpenSettings}
+                >
+                  连接设置
+                </button>
+              </div>
+            </section>
+          ) : (
+            <>
+              <article className="prompt-panel">
+                <div className="prompt-meta">
+                  <div className="prompt-meta__context">
+                    <span
+                      className={
+                        showTopicLabel
+                          ? "prompt-kind-tag prompt-kind-tag--secondary"
+                          : "prompt-kind-tag"
+                      }
+                    >
+                      {kindLabel}
+                    </span>
+                    {showTopicLabel ? (
+                      <span className="prompt-topic-label">
+                        {activeTopicTitle}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className="prompt-model">{round.route.model}</span>
+                </div>
+                {promptForReading !== null ? (
+                  <QuestionReadingControls
+                    autoReadEnabled={autoReadEnabled}
+                    canRespond={canRespond && currentPrompt !== null}
+                    onChangeAutoRead={changeAutoRead}
+                    onReplay={() => {
+                      void playQuestion(
+                        promptForReading.text,
+                        promptForReading.id
+                      );
+                    }}
+                    onStop={stopQuestionReading}
+                    readingError={readingError}
+                    readingState={readingState}
+                    recordingActive={recordingActive}
+                    speechAvailable={speechAvailable}
+                  />
+                ) : null}
+                {round.status === "generating" ? (
+                  <p className="generation-note" role="status">
+                    {roundGenerationNote(round)}
+                  </p>
+                ) : (
+                  <h3 data-testid={isIntro ? undefined : "interview-question"}>
+                    {currentPrompt?.text}
+                  </h3>
+                )}
+                {currentPrompt?.answer ? (
+                  <p className="submitted-answer">
+                    {currentPrompt.answer.text}
+                  </p>
+                ) : null}
+              </article>
+
+              <div className="answer-panel">
+                <div className="round-answer-editor">
+                  {answerMode === "text" ? (
+                    <label className="field round-answer-field">
+                      <span className="round-answer-label">回答</span>
+                      <textarea
+                        value={answer}
+                        onChange={(event) => setAnswer(event.target.value)}
+                        onKeyDown={(
+                          event: ReactKeyboardEvent<HTMLTextAreaElement>
+                        ) => {
+                          if (
+                            shouldSubmitAnswerOnKeyDown({
+                              ctrlKey: event.ctrlKey,
+                              isComposing: event.nativeEvent.isComposing,
+                              key: event.key,
+                              keyCode: event.nativeEvent.keyCode
+                            })
+                          ) {
+                            event.preventDefault();
+                            if (
+                              canRespond &&
+                              answer.trim() &&
+                              busyAction === ""
+                            ) {
+                              void submitAnswer();
+                            }
+                          }
+                        }}
+                        placeholder="按真实经历作答，提交后原文会保留。"
+                        disabled={!canRespond}
+                        rows={8}
+                      />
+                    </label>
+                  ) : currentPrompt ? (
+                    <Recorder
+                      key={currentPrompt.id}
+                      roundId={round.id}
+                      promptId={currentPrompt.id}
+                      disabled={!canRecord || busyAction !== ""}
+                      onAnswered={(detail) => {
+                        if (
+                          recorderTransition !== roundTransition.current
+                        ) {
+                          return false;
+                        }
+                        roundTransition.current += 1;
+                        applyRound(detail);
+                        return true;
+                      }}
+                      onSwitchToText={() => {
+                        if (
+                          recorderTransition === roundTransition.current
+                        ) {
+                          setAnswerMode("text");
+                        }
+                      }}
+                      onRecordingActiveChange={setRecordingActive}
+                      onRecordingStart={() => {
+                        setRecordingActive(true);
+                        stopQuestionReading();
+                      }}
+                      onOpenSettings={onOpenSettings}
+                    />
+                  ) : null}
+                  <div className="round-answer-editor__footer">
+                    <div
+                      className="answer-mode-switch"
+                      role="group"
+                      aria-label="输入方式"
+                    >
+                      <button
+                        className={
+                          answerMode === "text"
+                            ? "answer-mode answer-mode--active"
+                            : "answer-mode"
+                        }
+                        type="button"
+                        aria-pressed={answerMode === "text"}
+                        onClick={() => setAnswerMode("text")}
+                      >
+                        文字回答
+                      </button>
+                      <button
+                        className={
+                          answerMode === "voice"
+                            ? "answer-mode answer-mode--active"
+                            : "answer-mode"
+                        }
+                        type="button"
+                        aria-pressed={answerMode === "voice"}
+                        onClick={() => setAnswerMode("voice")}
+                        disabled={!canRecord}
+                      >
+                        语音回答
+                      </button>
+                    </div>
+                    {answerMode === "text" ? (
+                      <span className="round-answer-count">
+                        {answer.length} 字
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+                <RoundAnswerActions
+                  key={"actions-" + (currentPrompt?.id ?? round.id)}
+                  canSubmit={
+                    answerMode === "text" &&
+                    canRespond &&
+                    answer.trim().length > 0
+                  }
+                  canSkip={currentPrompt !== null && !isIntro}
+                  endDisabled={busyAction !== ""}
+                  onEnd={finishRound}
+                  onSkip={() => {
+                    if (currentPrompt) {
+                      void runAction("skip", "跳过本题", () =>
+                        skipPrompt(round.id, currentPrompt.id, {
+                          requestId: stableRequestId("skip", "skip-prompt")
+                        })
+                      );
+                    }
+                  }}
+                  onSubmit={
+                    answerMode === "text"
+                      ? () => void submitAnswer()
+                      : undefined
+                  }
+                  skipDisabled={busyAction !== ""}
+                  submitting={busyAction.startsWith("answer:")}
+                />
+              </div>
+            </>
+          )}
+        </section>
+
+        <aside className="round-history panel" aria-label="历史问答">
+          <div className="round-history__header">
+            <h2>历史问答</h2>
+            <span>已答 {round.answers.length} 题</span>
+          </div>
+          <div className="round-history__body">
+            {round.answers.length > 0 ? (
+              <CommittedAnswerTabs
+                answers={round.answers}
+                prompts={round.prompts}
+              />
+            ) : (
+              <p className="round-history__empty">
+                提交后可在这里回看回答
+              </p>
+            )}
+          </div>
+          <div className="round-current-topic">
+            <AudioLines aria-hidden="true" size={16} />
+            <span>当前 · {currentHistoryLabel}</span>
+          </div>
+          <div className="round-resume-note">
+            <FileText aria-hidden="true" size={16} />
+            <span>简历 v{round.resumeVersion.versionNumber}</span>
+          </div>
+        </aside>
+      </div>
     </section>
   );
 }

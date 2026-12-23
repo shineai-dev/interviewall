@@ -406,7 +406,7 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
   }
   const foreignOrigin = `http://127.0.0.1:${foreignAddress.port}`;
   try {
-    await expect(desktop.page).toHaveURL(`${baseURL}/#/resumes`);
+    await expect(desktop.page).toHaveURL(`${baseURL}/#/home`);
     const trustedUrl = desktop.page.url();
     expect(new URL(trustedUrl).origin).toBe(baseURL);
     await desktop.page.evaluate((url) => {

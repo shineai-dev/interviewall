@@ -274,6 +274,12 @@ describe("round answer interactions", () => {
       readingState: "idle" as const
     };
 
+    function readingButton(markup: string) {
+      const button = markup.match(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?朗读题目/);
+      expect(button).not.toBeNull();
+      return button![0].split(">")[0];
+    }
+
     const unavailable = renderToStaticMarkup(
       createElement(module.QuestionReadingControls, {
         ...baseProps,
@@ -281,9 +287,7 @@ describe("round answer interactions", () => {
         speechAvailable: false
       })
     );
-    expect(unavailable).toContain(
-      'type="button" disabled="">朗读题目</button>'
-    );
+    expect(readingButton(unavailable)).toContain('disabled=""');
     expect(unavailable).toContain("请先在语音设置中启用朗读连接");
 
     const recording = renderToStaticMarkup(
@@ -293,9 +297,7 @@ describe("round answer interactions", () => {
         speechAvailable: true
       })
     );
-    expect(recording).toContain(
-      'type="button" disabled="">朗读题目</button>'
-    );
+    expect(readingButton(recording)).toContain('disabled=""');
     expect(recording).toContain("录音期间暂停题目朗读");
 
     const available = renderToStaticMarkup(
@@ -305,7 +307,7 @@ describe("round answer interactions", () => {
         speechAvailable: true
       })
     );
-    expect(available).not.toContain('type="button" disabled="">朗读题目</button>');
+    expect(readingButton(available)).not.toContain('disabled=""');
   });
 });
 

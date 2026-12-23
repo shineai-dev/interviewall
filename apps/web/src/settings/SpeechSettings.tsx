@@ -6,6 +6,20 @@ import {
   useRef,
   useState
 } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  AudioLines,
+  Check,
+  GripVertical,
+  Mic2,
+  Pencil,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Volume2
+} from "lucide-react";
 
 import type {
   OrderSpeechConnectionsRequest,
@@ -18,6 +32,7 @@ import type {
   TranscriptionBackendKind
 } from "../../../../packages/contracts/src/index.js";
 import "./SpeechSettings.css";
+import "./SpeechSettingsLinear.css";
 
 export type SpeechCategory = ContractSpeechCategory;
 export type { SpeechKind };
@@ -568,6 +583,7 @@ function SpeechConnectionForm({
           type="submit"
           disabled={saving || !canSaveDraft(draft, existing)}
         >
+          <Check size={15} strokeWidth={2} aria-hidden="true" />
           {saving ? "正在保存…" : "保存连接"}
         </button>
       </div>
@@ -625,7 +641,9 @@ function ConnectionRow({
       onDrop={(event) => onDrop(event, connection)}
     >
       <div className="speech-connection__order" aria-hidden="true">
-        <span className="speech-connection__grip">⠿</span>
+        <span className="speech-connection__grip">
+          <GripVertical size={14} strokeWidth={1.9} />
+        </span>
         <span>{index + 1}</span>
       </div>
 
@@ -686,6 +704,7 @@ function ConnectionRow({
           disabled={busy || !connection.enabled}
           onClick={() => onTest(connection)}
         >
+          <RefreshCw size={13} strokeWidth={1.9} aria-hidden="true" />
           {busy ? "测试中…" : "测试"}
         </button>
         <button
@@ -695,6 +714,7 @@ function ConnectionRow({
           disabled={busy}
           onClick={() => onEdit(connection)}
         >
+          <Pencil size={13} strokeWidth={1.9} aria-hidden="true" />
           编辑
         </button>
         <div className="speech-connection__move">
@@ -705,7 +725,7 @@ function ConnectionRow({
             disabled={busy || index === 0}
             onClick={() => onMove(connection, -1)}
           >
-            ↑
+            <ArrowUp size={14} strokeWidth={1.9} aria-hidden="true" />
           </button>
           <button
             className="speech-icon-button"
@@ -714,7 +734,7 @@ function ConnectionRow({
             disabled={busy || index === total - 1}
             onClick={() => onMove(connection, 1)}
           >
-            ↓
+            <ArrowDown size={14} strokeWidth={1.9} aria-hidden="true" />
           </button>
         </div>
         <button
@@ -724,6 +744,7 @@ function ConnectionRow({
           disabled={busy}
           onClick={() => onDelete(connection)}
         >
+          <Trash2 size={13} strokeWidth={1.9} aria-hidden="true" />
           删除
         </button>
       </div>
@@ -803,14 +824,26 @@ function SpeechCategoryPanel({
       aria-labelledby={panelTitleId}
     >
       <div className="speech-panel__heading">
-        <div>
-          <p className="section-kicker">{category === "asr" ? "ASR" : "TTS"}</p>
-          <h3 id={panelTitleId}>
-            {category === "asr" ? "录音转写" : "问题朗读"}
-          </h3>
-          <p>{CATEGORY_DESCRIPTIONS[category]}</p>
+        <div className="linear-speech-panel__title">
+          <span className="linear-speech-panel__icon" aria-hidden="true">
+            {category === "asr" ? (
+              <Mic2 size={18} strokeWidth={1.8} />
+            ) : (
+              <Volume2 size={18} strokeWidth={1.8} />
+            )}
+          </span>
+          <div>
+            <p className="section-kicker">
+              {category === "asr" ? "ASR" : "TTS"}
+            </p>
+            <h3 id={panelTitleId}>
+              {category === "asr" ? "录音转写" : "问题朗读"}
+            </h3>
+            <p>{CATEGORY_DESCRIPTIONS[category]}</p>
+          </div>
         </div>
         <button className="button button--quiet" type="button" onClick={onOpenAdd}>
+          <Plus size={15} strokeWidth={2} aria-hidden="true" />
           添加{categoryLabel}连接
         </button>
       </div>
@@ -855,6 +888,7 @@ function SpeechCategoryPanel({
       ) : null}
 
       <p className="speech-panel__sort-help">
+        <GripVertical size={14} strokeWidth={1.9} aria-hidden="true" />
         拖动连接，或使用上移、下移按钮调整顺序。第一条已启用连接为默认。
       </p>
 
@@ -1263,15 +1297,23 @@ export function SpeechSettings({
   }
 
   return (
-    <section className="speech-settings" aria-labelledby="speech-settings-title">
+    <section
+      className="speech-settings linear-speech"
+      aria-labelledby="speech-settings-title"
+    >
       <header className="speech-settings__header">
-        <div>
-          <p className="section-kicker">录音与朗读</p>
-          <h2 id="speech-settings-title">转写与朗读</h2>
+        <div className="linear-speech__title">
+          <span className="linear-speech__icon" aria-hidden="true">
+            <AudioLines size={20} strokeWidth={1.8} />
+          </span>
+          <div>
+            <p className="section-kicker">录音与朗读</p>
+            <h2 id="speech-settings-title">转写与朗读</h2>
+          </div>
         </div>
         <p className="speech-settings__privacy">
-          云端服务会接收测试、转写或朗读所需的录音及问题原文。本地转写只调用本机回环服务或
-          Windows 语音功能。凭据只由本地后端保存和使用。
+          <ShieldCheck size={15} strokeWidth={1.9} aria-hidden="true" />
+          <span>云端服务会接收测试、转写或朗读所需的录音及问题原文。本地转写只调用本机回环服务或 Windows 语音功能。凭据只由本地后端保存和使用。</span>
         </p>
       </header>
 

@@ -5,6 +5,8 @@ import {
   useRef,
   useState
 } from "react";
+import { Bot, Plus, Radar, RefreshCw } from "lucide-react";
+import "./AgentDiscoveryLinear.css";
 
 export type DiscoveredAgentKind = "dsh" | "codex" | "codebuddy";
 
@@ -179,13 +181,19 @@ export function AgentDiscovery({
 
   return (
     <section
-      className="create-panel agent-scan"
+      className="create-panel agent-scan linear-agent"
       aria-labelledby="agent-discovery-title"
       aria-busy={loading}
     >
-      <div className="panel-heading panel-heading--compact">
-        <div>
-          <h3 id="agent-discovery-title">本机 Agent 自动发现</h3>
+      <div className="panel-heading panel-heading--compact linear-agent__heading">
+        <div className="linear-agent__title">
+          <span className="linear-agent__icon" aria-hidden="true">
+            <Radar size={18} strokeWidth={1.8} />
+          </span>
+          <div>
+            <p className="section-kicker">本机运行环境</p>
+            <h3 id="agent-discovery-title">本机 Agent 自动发现</h3>
+          </div>
         </div>
         <button
           className="button button--quiet"
@@ -193,6 +201,7 @@ export function AgentDiscovery({
           onClick={() => void scan()}
           disabled={loading}
         >
+          <RefreshCw size={15} strokeWidth={1.9} aria-hidden="true" />
           重新扫描
         </button>
       </div>
@@ -214,8 +223,13 @@ export function AgentDiscovery({
           {agents.map((agent) => (
             <li className="connection-card" key={agent.kind}>
               <div className="connection-card-heading">
-                <div>
-                  <strong>{agent.displayName}</strong>
+                <div className="linear-agent__identity">
+                  <span className="linear-agent__logo" aria-hidden="true">
+                    <Bot size={16} strokeWidth={1.8} />
+                  </span>
+                  <div>
+                    <strong>{agent.displayName}</strong>
+                  </div>
                 </div>
                 <span
                   className={agent.available ? "badge" : "badge badge--muted"}
@@ -231,6 +245,9 @@ export function AgentDiscovery({
                   aria-label={`使用 ${agent.displayName} 新增连接`}
                   onClick={() => onSelect(agent)}
                 >
+                  {agent.available ? (
+                    <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                  ) : null}
                   {agent.available ? "添加连接" : "暂不可用"}
                 </button>
               </div>

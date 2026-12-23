@@ -1,4 +1,5 @@
 import { type FormEvent, useEffect, useMemo, useState } from "react";
+import { ArrowLeft, Play } from "lucide-react";
 
 import type {
   Interview,
@@ -8,6 +9,7 @@ import type {
 } from "../../../../packages/contracts/src/index.js";
 import { readSettings } from "../settings/api.js";
 import { createInterview, startRound } from "./api.js";
+import "./interview-create.css";
 
 const AUTO_MODEL = "auto";
 const ACP_KINDS = new Set<ProviderSettings["connections"][number]["kind"]>([
@@ -162,6 +164,7 @@ export function InterviewCreate({
           </h2>
         </div>
         <button className="button button--quiet" type="button" onClick={onCancel}>
+          <ArrowLeft size={16} aria-hidden="true" />
           返回
         </button>
       </header>
@@ -279,6 +282,7 @@ export function InterviewCreate({
           type="submit"
           disabled={submitting || route === null || !role.trim()}
         >
+          {!submitting ? <Play size={16} aria-hidden="true" /> : null}
           {submitting
             ? "正在开始…"
             : nextFormalRound

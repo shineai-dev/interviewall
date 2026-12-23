@@ -1,0 +1,404 @@
+[data-theme="linear"] .linear-settings {
+  --linear-card-border: #dfe5f0;
+  --linear-card-shadow:
+    0 2px 4px rgba(20, 37, 80, 0.025),
+    0 5px 18px rgba(20, 37, 80, 0.035);
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  color: var(--ink);
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+[data-theme="linear"] .linear-settings > .page-accent {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  min-height: 40px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+[data-theme="linear"] .linear-settings > .page-accent .section-kicker,
+[data-theme="linear"] .linear-settings .settings-grid .section-kicker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 5px;
+  color: var(--blue);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
+[data-theme="linear"] .linear-settings > .page-accent .section-kicker > span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+[data-theme="linear"] .linear-settings > .page-accent h2 {
+  margin: 0;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.4px;
+}
+
+[data-theme="linear"] .linear-settings > .page-accent .button,
+[data-theme="linear"] .linear-settings .connection-form .form-actions .button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+[data-theme="linear"] .linear-settings > .page-accent .button {
+  min-height: 40px;
+  padding: 0 16px;
+}
+
+[data-theme="linear"] .linear-settings > .notice,
+[data-theme="linear"] .linear-settings > .loading-note {
+  margin: 0;
+  padding: 11px 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+[data-theme="linear"] .linear-settings .settings-grid {
+  display: grid;
+  grid-template-columns: minmax(270px, 0.72fr) minmax(0, 1.28fr);
+  align-items: start;
+  gap: var(--gap);
+  min-height: 0;
+  margin: 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+[data-theme="linear"] .linear-settings .connection-list,
+[data-theme="linear"] .linear-settings .connection-form {
+  min-width: 0;
+  margin: 0;
+  padding: clamp(18px, 1.7vw, 24px);
+  border: 1px solid var(--linear-card-border);
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: var(--linear-card-shadow);
+}
+
+[data-theme="linear"] .linear-settings .connection-form {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+}
+
+[data-theme="linear"] .linear-settings .settings-grid .panel-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 0;
+  margin: 0 0 2px;
+  padding: 0 0 15px;
+  border-bottom: 1px solid var(--line);
+}
+
+[data-theme="linear"] .linear-settings .settings-grid .panel-heading h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.2px;
+}
+
+[data-theme="linear"] .linear-settings .settings-grid .base-label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 0;
+  padding: 4px 9px;
+  border-radius: 6px;
+  color: var(--sub);
+  background: #f1f4f9;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+[data-theme="linear"] .linear-settings .connection-list > .connection-list-items {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .connection-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid #e2e8f1;
+  border-radius: 11px;
+  background: #fff;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .connection-card:hover {
+  border-color: #bfd0fb;
+  background: #fbfcff;
+  box-shadow: 0 3px 10px rgba(37, 93, 245, 0.06);
+}
+
+[data-theme="linear"] .linear-settings .connection-list .connection-card--default {
+  border-color: #b9cdfc;
+  background: linear-gradient(135deg, #f7faff 0%, #fff 78%);
+  box-shadow: inset 3px 0 var(--blue);
+}
+
+[data-theme="linear"] .linear-settings .connection-list .connection-card--default:hover {
+  border-color: #a9c2fa;
+  background: linear-gradient(135deg, #f5f9ff 0%, #fff 82%);
+  box-shadow:
+    inset 3px 0 var(--blue),
+    0 3px 10px rgba(37, 93, 245, 0.07);
+}
+
+[data-theme="linear"] .linear-settings .connection-list .connection-card-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+[data-theme="linear"] .linear-settings .linear-connection-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+[data-theme="linear"] .linear-settings .linear-connection-title > div {
+  min-width: 0;
+}
+
+[data-theme="linear"] .linear-settings .linear-connection-logo {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  color: var(--blue);
+  background: #edf3ff;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .connection-card-heading strong {
+  display: block;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .connection-card-heading p {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .badge {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  min-height: 0;
+  padding: 3px 8px;
+  border-radius: 6px;
+  color: #245ddd;
+  background: #eaf1ff;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .connection-model {
+  overflow: hidden;
+  margin: 10px 0 0;
+  padding: 6px 9px;
+  border: 1px solid #edf0f5;
+  border-radius: 7px;
+  color: #4d5e78;
+  background: #f7f9fc;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .connection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 13px;
+  margin-top: 11px;
+  padding-top: 10px;
+  border-top: 1px solid #edf0f5;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .text-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 4px;
+  color: var(--blue);
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  text-decoration: none;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .text-button:not(:disabled):hover {
+  color: #174bdc;
+  text-decoration: none;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .text-button--danger {
+  color: #b83b44;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .text-button--danger:not(:disabled):hover {
+  color: #a62f38;
+}
+
+[data-theme="linear"] .linear-settings .connection-list .text-button:disabled {
+  color: #9ba6b8;
+}
+
+[data-theme="linear"] .linear-settings .connection-list > .empty-note {
+  margin: 12px 0 0;
+  padding: 28px 16px;
+  border: 1px dashed #d9e2f1;
+  border-radius: 10px;
+  color: var(--sub);
+  background: #f8faff;
+  font-size: 13px;
+  line-height: 1.65;
+  text-align: center;
+}
+
+[data-theme="linear"] .linear-settings .connection-form .field {
+  gap: 6px;
+  margin: 0;
+  color: #42506a;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+[data-theme="linear"] .linear-settings .connection-form .field input,
+[data-theme="linear"] .linear-settings .connection-form .field select {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 11px;
+  border: 1px solid #dce3ee;
+  border-radius: 8px;
+  color: var(--ink);
+  background: #fff;
+  font-size: 13.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  box-shadow: none;
+}
+
+[data-theme="linear"] .linear-settings .connection-form .field input::placeholder {
+  color: #95a1b4;
+}
+
+[data-theme="linear"] .linear-settings .connection-form .field input[readonly],
+[data-theme="linear"] .linear-settings .connection-form .field select:disabled {
+  color: #647087;
+  background: #f4f6fa;
+  opacity: 1;
+}
+
+[data-theme="linear"] .linear-settings .connection-form .setup-note {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #e9eef7;
+  border-radius: 8px;
+  color: var(--sub);
+  background: #f7f9fc;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+[data-theme="linear"] .linear-settings .connection-form .form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+[data-theme="linear"] .linear-settings .connection-form .form-actions .button {
+  min-height: 38px;
+  padding: 0 16px;
+}
+
+@media (max-width: 900px) {
+  [data-theme="linear"] .linear-settings .settings-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 620px) {
+  [data-theme="linear"] .linear-settings > .page-accent h2 {
+    font-size: 22px;
+  }
+
+  [data-theme="linear"] .linear-settings .connection-list,
+  [data-theme="linear"] .linear-settings .connection-form {
+    padding: 16px;
+  }
+
+  [data-theme="linear"] .linear-settings .connection-list .connection-actions {
+    gap: 7px 12px;
+  }
+}

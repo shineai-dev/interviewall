@@ -179,12 +179,17 @@ test("persists synthetic ASR connections through add, edit, order, fallback, rel
       rowNamesBeforeEdit.indexOf(secondInitialName)
     );
 
+    // Bring both cards into view before pointer-down so the browser doesn't
+    // scroll the destination underneath the source during the drag.
+    await enabledRow.scrollIntoViewIfNeeded();
+    await expect(disabledRow).toBeInViewport();
+    await expect(enabledRow).toBeInViewport();
     const dragDownResponse = page.waitForResponse(
       (response) =>
         response.request().method() === "PUT" &&
         new URL(response.url()).pathname === "/api/speech/order"
     );
-    await disabledRow.dragTo(enabledRow);
+    await disabledRow.locator(".speech-connection__grip").dragTo(enabledRow);
     const draggedDown = await dragDownResponse;
     expect(draggedDown.ok()).toBe(true);
     expect(draggedDown.request().postDataJSON()).toMatchObject({
@@ -203,7 +208,7 @@ test("persists synthetic ASR connections through add, edit, order, fallback, rel
         response.request().method() === "PUT" &&
         new URL(response.url()).pathname === "/api/speech/order"
     );
-    await disabledRow.dragTo(enabledRow);
+    await disabledRow.locator(".speech-connection__grip").dragTo(enabledRow);
     const draggedUp = await dragUpResponse;
     expect(draggedUp.ok()).toBe(true);
     expect(draggedUp.request().postDataJSON()).toMatchObject({
