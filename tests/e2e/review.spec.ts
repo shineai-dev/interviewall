@@ -217,15 +217,26 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     page.getByRole("article", { name: "容量治理" }).getByText("参考答法")
   ).toBeVisible();
 
+  await page.route("**/report/recommendations", route => route.fulfill({
+    status: 502, json: { error: { code: "RECOMMENDATION_FAILED", message: "模型未返回完整的推荐回答，请重试" } }
+  }), { times: 1 });
+  await evidenceArticle.getByRole("button", { name: "生成推荐回答" }).click();
+  await evidenceArticle.getByRole("button", { name: "重试生成推荐回答" }).click();
+  await expect(evidenceArticle).toContainText("我会先核对最近变更，再用错误率验证恢复情况。");
+  await expect(evidenceArticle).toContainText(FIRST_TOPIC_ANSWER);
   await page.getByRole("tab", { name: "故障处置" }).click();
   await expect(page.locator(".report-question")).toHaveCount(1);
   await expect(
     page.getByRole("article", { name: "容量治理" })
   ).toHaveCount(0);
   const skipped = page.getByRole("article", { name: "故障处置" });
+  await expect(skipped.getByRole("button", { name: "生成推荐回答" })).toHaveCount(0);
   await expect(skipped.getByText("跳过", { exact: true })).toBeVisible();
   await expect(skipped.getByText("参考答法")).toBeVisible();
   await expect(skipped.getByText("暂无分数")).toBeVisible();
+  await page.getByRole("tab", { name: "容量治理" }).click();
+  await expect(evidenceArticle.getByText("推荐回答", { exact: true }).first()).toBeVisible();
+  await expect(evidenceArticle.getByRole("button", { name: "生成推荐回答" })).toHaveCount(0);
   await reviewModules.getByRole("tab", { name: "操作" }).click();
   await page
     .getByRole("checkbox", { name: "选择重练 故障处置" })

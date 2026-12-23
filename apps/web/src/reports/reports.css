@@ -198,6 +198,7 @@
 [data-theme="linear"] .report-link-button:focus-visible,
 [data-theme="linear"] .report-outline-button:focus-visible,
 [data-theme="linear"] .report-evidence-link:focus-visible,
+[data-theme="linear"] .report-recommendation-button:focus-visible,
 [data-theme="linear"] .report-module-panel:focus-visible {
   border-radius: 4px;
   outline: 2px solid #6c98ff;
@@ -996,7 +997,8 @@
 }
 
 [data-theme="linear"] .report-prompt-line,
-[data-theme="linear"] .report-answer-line {
+[data-theme="linear"] .report-answer-line,
+[data-theme="linear"] .report-recommendation-line {
   display: grid;
   grid-template-columns: 62px minmax(0, 1fr);
   align-items: start;
@@ -1004,7 +1006,8 @@
 }
 
 [data-theme="linear"] .report-prompt-line > span,
-[data-theme="linear"] .report-answer-line > span {
+[data-theme="linear"] .report-answer-line > span,
+[data-theme="linear"] .report-recommendation-line > span {
   display: inline-flex;
   min-height: 24px;
   align-items: center;
@@ -1023,6 +1026,11 @@
 [data-theme="linear"] .report-answer-line > span {
   color: #2a61d8;
   background: var(--report-blue-soft);
+}
+
+[data-theme="linear"] .report-recommendation-line > span {
+  color: #1d7556;
+  background: #eaf7f1;
 }
 
 [data-theme="linear"] .report-prompt-line p {
@@ -1054,6 +1062,70 @@
   line-height: 1.75;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+[data-theme="linear"] .report-recommendation-line p {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid #d3e9df;
+  border-left: 3px solid #35a477;
+  border-radius: 9px;
+  color: #29433b;
+  background: linear-gradient(180deg, #f8fcfa, #f3faf7);
+  font-size: 13px;
+  line-height: 1.72;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+[data-theme="linear"] .report-recommendation-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 8px;
+  padding-left: 74px;
+}
+
+[data-theme="linear"] .report-recommendation-error {
+  flex: 1 1 220px;
+  margin: 0;
+  color: #b13d48;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+[data-theme="linear"] .report-recommendation-button {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 12px;
+  border: 1px solid #c5d8f8;
+  border-radius: 8px;
+  color: #2459c8;
+  background: #f5f9ff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: color 0.15s, background 0.15s, border-color 0.15s;
+}
+
+[data-theme="linear"] .report-recommendation-button:not(:disabled):hover {
+  border-color: #9dbcf7;
+  color: var(--report-blue);
+  background: #edf4ff;
+}
+
+[data-theme="linear"] .report-recommendation-button:disabled {
+  border-color: #dde5f0;
+  color: #7b8aa3;
+  background: #f5f7fb;
+  cursor: wait;
 }
 
 [data-theme="linear"] .report-answer-text mark {
@@ -2050,9 +2122,14 @@
   }
 
   [data-theme="linear"] .report-prompt-line,
-  [data-theme="linear"] .report-answer-line {
+  [data-theme="linear"] .report-answer-line,
+  [data-theme="linear"] .report-recommendation-line {
     grid-template-columns: minmax(0, 1fr);
     gap: 6px;
+  }
+
+  [data-theme="linear"] .report-recommendation-action {
+    padding-left: 0;
   }
 
   [data-theme="linear"] .report-question-dimensions {

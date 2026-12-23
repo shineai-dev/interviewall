@@ -588,6 +588,53 @@ describe("round reports", () => {
     ]);
   });
 
+  it("includes personalized answers in new reports without a second model request", async () => {
+    const model = new ScenarioModel();
+    const text = "我会先核对最近变更，再用错误率验证恢复情况。";
+    model.reportResolver = context => {
+      const draft = defaultReport(context) as { questions: Record<string, unknown>[] };
+      const id = context.answers.find(answer => answer.topicId === context.reportTopicStates[0]!.id)!.id;
+      draft.questions[0]!.recommendations = { [id]: text };
+      draft.questions[1]!.recommendations = { [id]: "不应出现在跳过的题目" };
+      return draft;
+    };
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const { round, firstAnswerText } = await createCoreRound(workspace, interview.id);
+    const { report } = await waitForReport(workspace, round.id, "ready");
+    expect(report!.questions[0].prompts[0]).toMatchObject({ answerText: firstAnswerText, recommendedAnswer: text });
+    expect(report!.questions[1].prompts[0].recommendedAnswer).toBeUndefined();
+    expect(model.reportCalls).toBe(1);
+    expect(model.calls.find(call => call.purpose === "report")!.messages[0]!.content).toContain("each answered follow-up");
+  });
+
+  it("stores only matching recommendations and fills old reports without rescoring", async () => {
+    const model = new ScenarioModel();
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const { round, firstAnswerText } = await createCoreRound(workspace, interview.id);
+    const { report } = await waitForReport(workspace, round.id, "ready");
+    const { topicId, answerId } = report!.questions[0];
+    const generate = (id = topicId) => callJson(workspace, "POST",
+      "/api/rounds/" + round.id + "/report/recommendations", { topicId: id });
+    expect((await generate(report!.questions[1].topicId)).status).toBe(400);
+    model.reportResolver = () => ({ recommendations: { unrelated: "忽略" } });
+    expect((await generate()).status).toBe(502);
+    const text = "我会先排查最近变更，再核对关键指标是否恢复。";
+    model.reportResolver = () => ({ recommendations: { [answerId]: text, unrelated: "忽略" } });
+    const [a, b] = await Promise.all([generate(), generate()]);
+    expect(a.data).toEqual({ recommendations: { [answerId]: text } });
+    expect(b.data).toEqual(a.data);
+    expect((await generate()).data).toEqual(a.data);
+    expect(model.reportCalls).toBe(3);
+    expect(model.calls.at(-1)!.messages[1]!.content).toContain(firstAnswerText);
+    const saved = (await readReport(workspace, round.id)).report!;
+    expect(saved.questions[0].prompts[0]).toMatchObject({ answerText: firstAnswerText, recommendedAnswer: text });
+    expect(saved.scores).toEqual(report!.scores);
+  });
+
   it("scores only answered main questions and reports skipped gaps without a numeric score", async () => {
     const model = new ScenarioModel();
     const workspace = await startWorkspace(await createWorkspace(), model);

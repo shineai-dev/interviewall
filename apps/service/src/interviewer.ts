@@ -128,6 +128,13 @@ export interface InterviewReportContext {
   questions: ReportQuestion[];
 }
 
+export const RECOMMENDATION_RULES =
+  "For each answered main prompt and each answered follow-up in the topic, include its own entry in recommendations keyed by exact answerId. " +
+  "Write a concise, directly speakable first-person Chinese answer (about 80–160 Chinese characters) to that specific prompt. " +
+  "Rewrite the candidate's original answer, retaining their actual approach and concrete details, correcting technical errors and addressing gaps. " +
+  "Do not give coaching notes or copy the original. Never invent experience, metrics, responsibilities or results. " +
+  "Phrase additional steps as hypothetical (我会), not as past accomplishments. Omit missing or skipped answers. ";
+
 export function buildInterviewReportMessages(
   context: InterviewReportContext
 ): ModelMessage[] {
@@ -144,13 +151,14 @@ export function buildInterviewReportMessages(
         '"evidence":[{"answerId":string,"quote":string}]}],' +
         '"evidence":[{"answerId":string,"quote":string}],' +
         '"strengths":[string],"improvements":[string],"referenceAnswer":string|null,' +
-        '"gaps":[string]}],"learningPlan":[{"id":string,"priority":number,' +
+        '"recommendations":{"<answerId>":string},"gaps":[string]}],"learningPlan":[{"id":string,"priority":number,' +
         '"title":string,"lookAt":string,"practice":string,"verify":string,' +
         '"wording":string}]}. ' +
         "Return between 1 and 3 learningPlan actions with unique priorities 1 through 3, " +
         "ordered from 1 to 3, and keep the output concise. " +
         "Return exactly one question entry for every planned topic. Use scores from 1 to 5 only for answered main questions; " +
         "skipped, unanswered, and unasked topics must use null. Every skipped topic must include a concrete referenceAnswer and gaps. " +
+        RECOMMENDATION_RULES +
         "For all evidence, including introduction feedback, use only the matching answerId and a verbatim continuous quote " +
         "that occurs exactly once in that answer. Preserve punctuation and whitespace. If repeated, include more surrounding words. " +
         "The application locates the quote automatically. Never calculate or return character positions. " +

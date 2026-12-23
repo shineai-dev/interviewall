@@ -39,6 +39,11 @@ const modelGateway = {
     ) {
       throw new Error("Synthetic route failure");
     }
+    if (input.conversationId.startsWith("recommendation_")) {
+      return JSON.stringify({ recommendations: Object.fromEntries(
+        payload.prompts.filter(p => p.answerId).map(p => [p.answerId, "我会先核对最近变更，再用错误率验证恢复情况。"])
+      ) });
+    }
     if (input.purpose === "report") {
       if (payload.role.includes("E2E_REPORT_POLLING")) {
         await new Promise((resolve) => setTimeout(resolve, 1_800));

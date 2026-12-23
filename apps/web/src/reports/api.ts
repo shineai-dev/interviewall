@@ -7,6 +7,14 @@ import type {
 } from "../../../../packages/contracts/src/index.js";
 import { WorkspaceApiError } from "../settings/api.js";
 
+export interface ReportRecommendationsRequest {
+  topicId: string;
+}
+
+export interface ReportRecommendationsResponse {
+  recommendations: Record<string, string>;
+}
+
 async function requestJson<T>(
   path: string,
   init?: RequestInit
@@ -56,6 +64,19 @@ export function generateReport(
 ): Promise<ReportState> {
   return requestJson<ReportState>(
     `/api/rounds/${encodeURIComponent(roundId)}/report`,
+    {
+      body: JSON.stringify(input),
+      method: "POST"
+    }
+  );
+}
+
+export function generateReportRecommendations(
+  roundId: string,
+  input: ReportRecommendationsRequest
+): Promise<ReportRecommendationsResponse> {
+  return requestJson<ReportRecommendationsResponse>(
+    `/api/rounds/${encodeURIComponent(roundId)}/report/recommendations`,
     {
       body: JSON.stringify(input),
       method: "POST"

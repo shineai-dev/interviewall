@@ -31,7 +31,12 @@ import {
   type PendingMutation
 } from "../resumes/pending.js";
 import { OptimizationEditor } from "../resumes/OptimizationEditor.js";
-import { generateReport, readReport, startRetest } from "./api.js";
+import {
+  generateReport,
+  generateReportRecommendations,
+  readReport,
+  startRetest
+} from "./api.js";
 import { speechEstimateText } from "./speechEstimate.js";
 import "./reports.css";
 
@@ -51,6 +56,10 @@ interface RetestMutationPayload {
 }
 
 type ReportModule = "overview" | "questions" | "learning" | "actions";
+
+type RecommendationRequestState =
+  | { status: "loading" }
+  | { status: "error"; message: string };
 
 const REPORT_MODULES: ReadonlyArray<{
   id: ReportModule;
@@ -174,6 +183,58 @@ function evidenceKey(evidence: ReportEvidence): string {
 
 function answerElementId(answerId: string): string {
   return `report-answer-${answerId}`;
+}
+
+function promptRecommendedAnswer(
+  prompt: ReportQuestion["prompts"][number]
+): string {
+  const value = prompt.recommendedAnswer;
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function recommendationRequestKey(roundId: string, topicId: string): string {
+  return `${roundId}\n${topicId}`;
+}
+
+function withPromptRecommendations(
+  report: InterviewReport,
+  topicId: string,
+  recommendations: Readonly<Record<string, string>>
+): InterviewReport {
+  let changed = false;
+  const questions = report.questions.map((question) => {
+    if (question.topicId !== topicId) {
+      return question;
+    }
+    let questionChanged = false;
+    const prompts = question.prompts.map((prompt) => {
+      if (prompt.answerId === null || !prompt.answerText) {
+        return prompt;
+      }
+      const recommendation = recommendations[prompt.answerId]?.trim();
+      if (
+        recommendation === undefined ||
+        recommendation === "" ||
+        promptRecommendedAnswer(prompt) === recommendation
+      ) {
+        return prompt;
+      }
+      questionChanged = true;
+      return {
+        ...prompt,
+        recommendedAnswer: recommendation
+      };
+    });
+    if (!questionChanged) {
+      return question;
+    }
+    changed = true;
+    return {
+      ...question,
+      prompts
+    };
+  });
+  return changed ? { ...report, questions } : report;
 }
 
 function focusActiveEvidence(answerId: string): void {
@@ -534,10 +595,14 @@ function EvidenceText({
 
 export function QuestionReport({
   answers = [],
-  question
+  onGenerateRecommendations,
+  question,
+  recommendationRequest
 }: {
   answers?: readonly RoundDetail["answers"][number][];
+  onGenerateRecommendations?: () => void;
   question: ReportQuestion;
+  recommendationRequest?: RecommendationRequestState;
 }) {
   const [activeKey, setActiveKey] = useState("");
   const [evidenceActivation, setEvidenceActivation] = useState<{
@@ -549,6 +614,18 @@ export function QuestionReport({
     ...question.evidence,
     ...question.dimensions.flatMap((dimension) => dimension.evidence)
   ];
+  const rawAnsweredPrompts = question.prompts.filter(
+    (prompt) => Boolean(prompt.answerText && prompt.answerId)
+  );
+  const hasPromptRecommendation = rawAnsweredPrompts.some(
+    (prompt) => promptRecommendedAnswer(prompt) !== ""
+  );
+  const missingPromptRecommendation = rawAnsweredPrompts.some(
+    (prompt) => promptRecommendedAnswer(prompt) === ""
+  );
+  const legacyReferenceAnswer = !hasPromptRecommendation
+    ? question.referenceAnswer?.trim() ?? ""
+    : "";
 
   useEffect(() => {
     if (evidenceActivation) {
@@ -595,6 +672,7 @@ export function QuestionReport({
             answer?.inputMode === "text"
               ? speechEstimateText(prompt.answerText ?? answer.text)
               : null;
+          const recommendation = promptRecommendedAnswer(prompt);
           return (
             <div className="report-transcript-item" key={prompt.id}>
               <div className="report-prompt-line">
@@ -634,10 +712,40 @@ export function QuestionReport({
                   </p>
                 </div>
               ) : null}
+              {prompt.answerText && prompt.answerId && recommendation ? (
+                <div className="report-recommendation-line">
+                  <span>推荐回答</span>
+                  <p>{recommendation}</p>
+                </div>
+              ) : null}
             </div>
           );
         })}
       </div>
+
+      {onGenerateRecommendations && missingPromptRecommendation ? (
+        <div className="report-recommendation-action">
+          {recommendationRequest?.status === "error" ? (
+            <p className="report-recommendation-error" role="alert">
+              {recommendationRequest.message}
+            </p>
+          ) : null}
+          <button
+            aria-busy={recommendationRequest?.status === "loading"}
+            className="report-recommendation-button"
+            disabled={recommendationRequest?.status === "loading"}
+            type="button"
+            onClick={onGenerateRecommendations}
+          >
+            <Sparkles aria-hidden="true" size={15} />
+            {recommendationRequest?.status === "loading"
+              ? "正在生成推荐回答…"
+              : recommendationRequest?.status === "error"
+                ? "重试生成推荐回答"
+                : "生成推荐回答"}
+          </button>
+        </div>
+      ) : null}
 
       <EvidenceLinks
         activeKey={activeKey}
@@ -709,10 +817,10 @@ export function QuestionReport({
           )}
         </section>
       ) : null}
-      {question.referenceAnswer ? (
+      {legacyReferenceAnswer ? (
         <section className="report-reference">
           <h5>参考答法</h5>
-          <p>{question.referenceAnswer}</p>
+          <p>{legacyReferenceAnswer}</p>
         </section>
       ) : null}
       {question.notes.length > 0 ? (
@@ -750,6 +858,10 @@ export function ReportPanel({
   );
   const [busy, setBusy] = useState("");
   const [actionError, setActionError] = useState("");
+  const [recommendationRequests, setRecommendationRequests] = useState<
+    Record<string, RecommendationRequestState>
+  >({});
+  const recommendationInFlight = useRef(new Set<string>());
   const [introActiveKey, setIntroActiveKey] = useState("");
   const [introActivation, setIntroActivation] = useState<{
     answerId: string;
@@ -1025,6 +1137,106 @@ export function ReportPanel({
     clearPendingRetest(round.id);
     setPendingRetest(null);
     setActionError("");
+  }
+
+  async function generateQuestionRecommendations(
+    topicId: string
+  ): Promise<void> {
+    const roundId = round.id;
+    const requestKey = recommendationRequestKey(roundId, topicId);
+    if (recommendationInFlight.current.has(requestKey)) {
+      return;
+    }
+    const question = loadedReport?.questions.find(
+      (item) => item.topicId === topicId
+    );
+    const answerIds = new Set(
+      question?.prompts.flatMap((prompt) =>
+        prompt.answerId === null || !prompt.answerText
+          ? []
+          : [prompt.answerId]
+      ) ?? []
+    );
+    if (answerIds.size === 0) {
+      return;
+    }
+
+    recommendationInFlight.current.add(requestKey);
+    setRecommendationRequests((current) => ({
+      ...current,
+      [requestKey]: { status: "loading" }
+    }));
+    try {
+      const response = await generateReportRecommendations(roundId, {
+        topicId
+      });
+      const rawRecommendations = response?.recommendations;
+      if (
+        typeof rawRecommendations !== "object" ||
+        rawRecommendations === null ||
+        Array.isArray(rawRecommendations)
+      ) {
+        throw new Error("推荐回答响应格式无效，请重试。");
+      }
+      const matchedRecommendations: Record<string, string> = {};
+      for (const [answerId, value] of Object.entries(rawRecommendations)) {
+        if (
+          answerIds.has(answerId) &&
+          typeof value === "string" &&
+          value.trim() !== ""
+        ) {
+          matchedRecommendations[answerId] = value.trim();
+        }
+      }
+      if (Object.keys(matchedRecommendations).length === 0) {
+        throw new Error("推荐回答与当前题目不匹配，请重试。");
+      }
+
+      setState((current) => {
+        if (
+          current.status !== "loaded" ||
+          current.value.roundId !== roundId ||
+          current.value.report === null
+        ) {
+          return current;
+        }
+        const nextReport = withPromptRecommendations(
+          current.value.report,
+          topicId,
+          matchedRecommendations
+        );
+        return nextReport === current.value.report
+          ? current
+          : {
+              ...current,
+              value: {
+                ...current.value,
+                report: nextReport
+              }
+            };
+      });
+      setRecommendationRequests((current) => {
+        if (!(requestKey in current)) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[requestKey];
+        return next;
+      });
+    } catch (error) {
+      setRecommendationRequests((current) => ({
+        ...current,
+        [requestKey]: {
+          status: "error",
+          message:
+            error instanceof Error && error.message !== ""
+              ? error.message
+              : "推荐回答生成失败，请重试。"
+        }
+      }));
+    } finally {
+      recommendationInFlight.current.delete(requestKey);
+    }
   }
 
   if (state.status === "loading") {
@@ -1587,7 +1799,20 @@ export function ReportPanel({
                       <QuestionReport
                         answers={round.answers}
                         key={activeQuestion.topicId}
+                        recommendationRequest={
+                          recommendationRequests[
+                            recommendationRequestKey(
+                              round.id,
+                              activeQuestion.topicId
+                            )
+                          ]
+                        }
                         question={activeQuestion}
+                        onGenerateRecommendations={() =>
+                          void generateQuestionRecommendations(
+                            activeQuestion.topicId
+                          )
+                        }
                       />
                     </div>
                   </>

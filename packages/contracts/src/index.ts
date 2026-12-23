@@ -170,6 +170,7 @@ export interface ModelCompletionRequest {
 }
 
 export interface ModelGateway {
+  deleteSession?(id: string): Promise<void>;
   complete(
     input: ModelCompletionRequest,
     signal: AbortSignal
@@ -639,6 +640,7 @@ export interface ReportDimensionScore {
 }
 
 export interface ReportPrompt {
+  recommendedAnswer?: string;
   id: string;
   kind: RoundPromptKind;
   text: string;
