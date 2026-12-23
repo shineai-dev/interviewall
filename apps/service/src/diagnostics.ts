@@ -11,6 +11,7 @@ const reasons: Record<string, string> = {
   NOT_FOUND: "接口或模型不存在，请核对地址并刷新模型列表。",
   CONFIGURATION: "连接配置无效，请检查客户端安装、接口和模型设置。",
   MALFORMED_RESPONSE: "服务返回格式异常，请重试或切换模型。",
+  REPORT_TOOL_INTERRUPTED: "Agent 在生成复盘时尝试执行命令，调用中断，未返回报告。请重试报告，无需开放命令执行权限。",
   INVALID_AUDIO: "录音格式无效，请重新录制。",
   NO_SPEECH: "未识别到语音，请检查麦克风并重新录制。",
   CANCELLED: "请求已取消。",

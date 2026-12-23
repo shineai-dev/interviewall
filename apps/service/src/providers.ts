@@ -1057,6 +1057,7 @@ export class ProviderGateway implements ModelGateway {
         connection.kind === "api"
           ? await this.#completeApi(connection, model, input, controller.signal, diagnostic?.usage)
           : await this.#transport.completeAgent({
+              purpose: input.purpose,
               conversationId: input.conversationId,
               messages: input.messages,
               model,

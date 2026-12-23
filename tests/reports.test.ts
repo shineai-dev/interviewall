@@ -566,6 +566,28 @@ afterEach(async () => {
 });
 
 describe("round reports", () => {
+  it("locates a verbatim quote locally for an introduction-only round without scoring it", async () => {
+    const model = new ScenarioModel();
+    model.reportResolver = (context) => ({
+      ...(defaultReport(context) as object),
+      introduction: {
+        strengths: ["职责明确"], improvements: ["补充指标"],
+        evidence: [{ answerId: context.answers[0]!.id, quote: "容量治理" }]
+      }
+    });
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const round = await startRound(workspace, interview.id);
+    await answerCurrent(workspace, round, "😀负责容量治理。");
+    await finishRound(workspace, round.id);
+    const { report } = await waitForReport(workspace, round.id, "ready");
+    expect(report!.summary.averageScore).toBeNull();
+    expect(report!.introduction.evidence).toEqual([
+      expect.objectContaining({ quote: "容量治理", start: 4, end: 8 })
+    ]);
+  });
+
   it("scores only answered main questions and reports skipped gaps without a numeric score", async () => {
     const model = new ScenarioModel();
     const workspace = await startWorkspace(await createWorkspace(), model);

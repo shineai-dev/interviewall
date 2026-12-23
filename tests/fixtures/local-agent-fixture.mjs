@@ -372,6 +372,18 @@ process.stdin.on("data", (chunk) => {
         continue;
       }
 
+      if (text.includes("__fixture_report_tool__")) {
+        send({
+          jsonrpc: "2.0", method: "session/update",
+          params: { sessionId: session.id, update: {
+            sessionUpdate: "tool_call", toolCallId: "offsets", kind: "execute",
+            status: "pending", title: "private command"
+          }}
+        });
+        send({ jsonrpc: "2.0", id: message.id,
+          error: {code: -32603, message: "private upstream error"} });
+        continue;
+      }
       if (text.includes("__fixture_permission__")) {
         const permissionId = `permission-${nextServerRequest++}`;
         pendingPermissions.set(permissionId, (response) => {

@@ -119,5 +119,10 @@ describe("interviewer system guidance", () => {
     expect(report[0]?.content).not.toContain(CANDIDATE_GUIDANCE);
     expect(plan[0]?.content).not.toContain(INTERVIEWER_PERSONA);
     expect(report[0]?.content).not.toContain(INTERVIEWER_PERSONA);
+    const instructions = report[0]!.content;
+    expect(instructions).toContain("Do not use tools");
+    expect(instructions).toContain("occurs exactly once");
+    expect(instructions.match(/"answerId":string,"quote":string/g)).toHaveLength(3);
+    expect(instructions).not.toMatch(/"start"|"end"|UTF-16/);
   });
 });

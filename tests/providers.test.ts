@@ -17,6 +17,7 @@ import type {
   StartRoundRequest
 } from "../packages/contracts/src/index.js";
 import { openLocalDatabase } from "../apps/service/src/db.js";
+import { describeFailure } from "../apps/service/src/diagnostics.js";
 import {
   MemoryCredentialVault,
   openProviderSettings,
@@ -1392,6 +1393,29 @@ describe("model transport integration", () => {
       const prompts = acpEntries.filter((entry) => entry.method === "session/prompt");
       expect(prompts).toHaveLength(1);
       expect(prompts[0]).toMatchObject({ text: expect.stringContaining("ORCHID") });
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("identifies an interrupted report command without exposing its content", async () => {
+    const dataDir = await createWorkspace();
+    const settings = await openProviderSettings({ dataDir, vault: new MemoryCredentialVault() });
+    await settings.saveConnection("report-agent", {
+      defaultModel: "fixture-agent", kind: "codebuddy",
+      models: ["fixture-agent"], name: "CodeBuddy"
+    });
+    const gateway = new ProviderGateway({
+      commandResolver: async (kind) => agentCommand(kind), dataDir, settings, timeoutMs: 5000
+    });
+    try {
+      const issue = await gateway.complete({
+        conversationId: "report_conversation_fixture", purpose: "report",
+        messages: [{role: "user", content: "__fixture_report_tool__"}],
+        requestId: "report:1", route: {connectionId: "report-agent", model: "fixture-agent"}
+      }, new AbortController().signal).catch(describeFailure);
+      expect(issue).toMatchObject({errorCode: "REPORT_TOOL_INTERRUPTED"});
+      expect(JSON.stringify(issue)).not.toContain("private");
     } finally {
       await gateway.close();
     }

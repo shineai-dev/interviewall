@@ -40,6 +40,7 @@ export interface PassageTransportOptions {
 }
 
 export interface AgentCompletionInput {
+  purpose: ModelCompletionRequest["purpose"];
   target: AgentConnectionTarget;
   conversationId: string;
   requestId: string;
@@ -408,17 +409,30 @@ export class PassageTransport {
         replayInput ??
         this.#composeForSession(input.messages, storedMessageTexts(inspected));
       let result;
+      const pendingCommands = new Set<string>();
       try {
         result = await session.send(text, {
           requestId: input.requestId,
           signal,
+          onEvent(event) {
+            if (input.purpose !== "report" || event.type !== "tool-status") return;
+            if (event.status === "pending" || event.status === "in_progress") {
+              if (event.kind === "execute") pendingCommands.add(event.toolCallId);
+            } else {
+              pendingCommands.delete(event.toolCallId);
+            }
+          },
           onPermissionRequest: () => "deny"
         });
       } catch (error) {
         await this.#confirmSafeRequests(session).catch(() => undefined);
+        if (!signal.aborted && pendingCommands.size) {
+          throw new Error("MODEL_REPORT_TOOL_INTERRUPTED", { cause: error });
+        }
         throw error;
       }
       if (!result.text.trim()) {
+        if (pendingCommands.size) throw new Error("MODEL_REPORT_TOOL_INTERRUPTED");
         throw new Error("MODEL_EMPTY_RESPONSE");
       }
       return result.text;
