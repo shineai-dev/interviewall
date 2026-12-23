@@ -1,5 +1,6 @@
 import type {
   GenerateReportRequest,
+  ReportPrompt,
   ReportState,
   RoundComparison,
   RoundDetail,
@@ -13,6 +14,7 @@ export interface ReportRecommendationsRequest {
 
 export interface ReportRecommendationsResponse {
   recommendations: Record<string, string>;
+  analyses: Record<string, NonNullable<ReportPrompt["analysis"]>>;
 }
 
 async function requestJson<T>(

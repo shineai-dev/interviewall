@@ -1161,10 +1161,10 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
         assertMethod(request, "POST");
         if (controlAction === "/report/recommendations") {
           const { topicId } = readJsonObject(body);
-          const recommendations = await withServiceErrorsAsync(() =>
+          const feedback = await withServiceErrorsAsync(() =>
             context.reports.recommend(roundId, topicId)
           );
-          sendJson(response, 200, { recommendations });
+          sendJson(response, 200, feedback);
           return true;
         }
         if (controlAction === "/retest") {

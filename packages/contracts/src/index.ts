@@ -639,7 +639,14 @@ export interface ReportDimensionScore {
   evidence: ReportEvidence[];
 }
 
+export interface ReportAnswerAnalysis {
+  strengths: string[];
+  improvements: Array<{ text: string; evidence: ReportEvidence | null }>;
+  gaps: string[];
+}
+
 export interface ReportPrompt {
+  analysis?: ReportAnswerAnalysis;
   recommendedAnswer?: string;
   id: string;
   kind: RoundPromptKind;

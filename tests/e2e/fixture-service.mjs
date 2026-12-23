@@ -40,9 +40,19 @@ const modelGateway = {
       throw new Error("Synthetic route failure");
     }
     if (input.conversationId.startsWith("recommendation_")) {
-      return JSON.stringify({ recommendations: Object.fromEntries(
-        payload.prompts.filter(p => p.answerId).map(p => [p.answerId, "我会先核对最近变更，再用错误率验证恢复情况。"])
-      ) });
+      const answers = payload.prompts.filter(p => p.answerId);
+      return JSON.stringify({
+        recommendations: Object.fromEntries(answers.map(p => [p.answerId,
+          p.kind === "follow_up" ? "我会对比回滚前后的错误率，再观察十分钟。" : "我会先核对最近变更，再用错误率验证恢复情况。"
+        ])),
+        analyses: Object.fromEntries(answers.map(p => [p.answerId, p.kind === "follow_up" ? {
+          strengths: ["明确了观察时长"], improvements: [{ text: "说明为何选十分钟", quote: "连续观察十分钟" }],
+          gaps: ["恢复阈值", "回滚验证方法"]
+        } : {
+          strengths: ["主动排查变更"], improvements: [{ text: "给出延迟阈值", quote: "错误率和延迟" }],
+          gaps: ["恢复阈值"]
+        }]))
+      });
     }
     if (input.purpose === "report") {
       if (payload.role.includes("E2E_REPORT_POLLING")) {

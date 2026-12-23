@@ -18,7 +18,9 @@ import {
 import type {
   InterviewReport,
   ProviderSettings,
+  ReportAnswerAnalysis,
   ReportEvidence,
+  ReportPrompt,
   ReportQuestion,
   ReportState,
   RoundDetail,
@@ -186,20 +188,64 @@ function answerElementId(answerId: string): string {
 }
 
 function promptRecommendedAnswer(
-  prompt: ReportQuestion["prompts"][number]
+  prompt: ReportPrompt
 ): string {
   const value = prompt.recommendedAnswer;
   return typeof value === "string" ? value.trim() : "";
+}
+
+function isReportEvidence(value: unknown): value is ReportEvidence {
+  return (
+    isRecord(value) &&
+    typeof value.answerId === "string" &&
+    typeof value.start === "number" &&
+    typeof value.end === "number" &&
+    typeof value.quote === "string"
+  );
+}
+
+function isReportAnswerAnalysis(
+  value: unknown
+): value is ReportAnswerAnalysis {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.strengths) &&
+    value.strengths.every((item) => typeof item === "string") &&
+    Array.isArray(value.gaps) &&
+    value.gaps.every((item) => typeof item === "string") &&
+    Array.isArray(value.improvements) &&
+    value.improvements.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.text === "string" &&
+        (item.evidence === null || isReportEvidence(item.evidence))
+    )
+  );
+}
+
+function uniqueTextItems(items: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of items) {
+    const text = item.trim();
+    if (text === "" || seen.has(text)) {
+      continue;
+    }
+    seen.add(text);
+    result.push(text);
+  }
+  return result;
 }
 
 function recommendationRequestKey(roundId: string, topicId: string): string {
   return `${roundId}\n${topicId}`;
 }
 
-function withPromptRecommendations(
+function withPromptBackfill(
   report: InterviewReport,
   topicId: string,
-  recommendations: Readonly<Record<string, string>>
+  recommendations: Readonly<Record<string, string>>,
+  analyses: Readonly<Record<string, ReportAnswerAnalysis>>
 ): InterviewReport {
   let changed = false;
   const questions = report.questions.map((question) => {
@@ -211,18 +257,23 @@ function withPromptRecommendations(
       if (prompt.answerId === null || !prompt.answerText) {
         return prompt;
       }
-      const recommendation = recommendations[prompt.answerId]?.trim();
-      if (
-        recommendation === undefined ||
-        recommendation === "" ||
-        promptRecommendedAnswer(prompt) === recommendation
-      ) {
+      const recommendation = recommendations[prompt.answerId]?.trim() ?? "";
+      const analysis = analyses[prompt.answerId];
+      const needsRecommendation =
+        recommendation !== "" &&
+        promptRecommendedAnswer(prompt) !== recommendation;
+      const needsAnalysis =
+        analysis !== undefined && prompt.analysis === undefined;
+      if (!needsRecommendation && !needsAnalysis) {
         return prompt;
       }
       questionChanged = true;
       return {
         ...prompt,
-        recommendedAnswer: recommendation
+        ...(needsRecommendation
+          ? { recommendedAnswer: recommendation }
+          : {}),
+        ...(needsAnalysis ? { analysis } : {})
       };
     });
     if (!questionChanged) {
@@ -514,24 +565,30 @@ function EvidenceText({
   answerId,
   activeKey,
   evidence,
+  highlightEvidence = null,
   onActivate,
   text
 }: {
   answerId: string;
   activeKey: string;
   evidence: readonly ReportEvidence[];
+  highlightEvidence?: ReportEvidence | null;
   onActivate: (evidence: ReportEvidence) => void;
   text: string;
 }) {
   const spans = uniqueEvidence(
     evidence.filter((item) => item.answerId === answerId)
   ).sort((left, right) => left.start - right.start || left.end - right.end);
-  if (spans.length === 0) {
+  const highlightedSpans = uniqueEvidence(
+    highlightEvidence?.answerId === answerId ? [highlightEvidence] : []
+  );
+  const allSpans = uniqueEvidence([...spans, ...highlightedSpans]);
+  if (allSpans.length === 0) {
     return <>{text}</>;
   }
 
   const boundaries = new Set<number>([0, text.length]);
-  for (const span of spans) {
+  for (const span of allSpans) {
     boundaries.add(span.start);
     boundaries.add(span.end);
   }
@@ -541,9 +598,13 @@ function EvidenceText({
     const keys = spans
       .filter((span) => span.start < end && span.end > start)
       .map(evidenceKey);
+    const highlighted = highlightedSpans.some(
+      (span) => span.start < end && span.end > start
+    );
     return {
-      active: keys.includes(activeKey),
+      active: keys.includes(activeKey) || highlighted,
       end,
+      highlighted,
       keys,
       start,
       text: text.slice(start, end)
@@ -552,8 +613,30 @@ function EvidenceText({
 
   return (
     <>
-      {pieces.map((piece) =>
-        piece.keys.length > 0 ? (
+      {pieces.map((piece) => {
+        if (piece.keys.length === 0 && !piece.highlighted) {
+          return (
+            <Fragment key={`${piece.start}:${piece.end}`}>
+              {piece.text}
+            </Fragment>
+          );
+        }
+        if (piece.keys.length === 0) {
+          return (
+            <mark
+              className="report-evidence-mark--active report-answer-highlight"
+              data-evidence-active="true"
+              key={`${piece.start}:${piece.end}`}
+            >
+              {piece.text}
+            </mark>
+          );
+        }
+        const activate = (): void =>
+          onActivate(
+            spans.find((span) => evidenceKey(span) === piece.keys[0])!
+          );
+        return (
           <mark
             aria-label={`查看证据 ${piece.keys
               .map(
@@ -562,33 +645,31 @@ function EvidenceText({
               )
               .join("、")}`}
             className={
-              piece.active ? "report-evidence-mark--active" : undefined
+              [
+                piece.active ? "report-evidence-mark--active" : "",
+                piece.highlighted ? "report-answer-highlight" : ""
+              ]
+                .filter(Boolean)
+                .join(" ") || undefined
             }
             data-evidence-active={piece.active ? "true" : undefined}
+            data-answer-highlight={piece.highlighted ? "true" : undefined}
             data-evidence-keys={piece.keys.join(" ")}
             key={`${piece.start}:${piece.end}`}
             role="button"
             tabIndex={0}
-            onClick={() =>
-              onActivate(
-                spans.find((span) => evidenceKey(span) === piece.keys[0])!
-              )
-            }
+            onClick={activate}
             onKeyDown={(event) => {
               if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault();
-                onActivate(
-                  spans.find((span) => evidenceKey(span) === piece.keys[0])!
-                );
+                activate();
               }
             }}
           >
             {piece.text}
           </mark>
-        ) : (
-          <Fragment key={`${piece.start}:${piece.end}`}>{piece.text}</Fragment>
-        )
-      )}
+        );
+      })}
     </>
   );
 }
@@ -609,6 +690,8 @@ export function QuestionReport({
     answerId: string;
     sequence: number;
   } | null>(null);
+  const [improvementHighlight, setImprovementHighlight] =
+    useState<ReportEvidence | null>(null);
   const activationSequence = useRef(0);
   const transcriptEvidence = [
     ...question.evidence,
@@ -620,8 +703,9 @@ export function QuestionReport({
   const hasPromptRecommendation = rawAnsweredPrompts.some(
     (prompt) => promptRecommendedAnswer(prompt) !== ""
   );
-  const missingPromptRecommendation = rawAnsweredPrompts.some(
-    (prompt) => promptRecommendedAnswer(prompt) === ""
+  const missingPromptDetails = rawAnsweredPrompts.some(
+    (prompt) =>
+      promptRecommendedAnswer(prompt) === "" || prompt.analysis === undefined
   );
   const legacyReferenceAnswer = !hasPromptRecommendation
     ? question.referenceAnswer?.trim() ?? ""
@@ -636,6 +720,16 @@ export function QuestionReport({
   function activateEvidence(evidence: ReportEvidence): void {
     const key = evidenceKey(evidence);
     setActiveKey(key);
+    setImprovementHighlight(null);
+    setEvidenceActivation({
+      answerId: evidence.answerId,
+      sequence: ++activationSequence.current
+    });
+  }
+
+  function activateImprovement(evidence: ReportEvidence): void {
+    setActiveKey("");
+    setImprovementHighlight(evidence);
     setEvidenceActivation({
       answerId: evidence.answerId,
       sequence: ++activationSequence.current
@@ -673,6 +767,11 @@ export function QuestionReport({
               ? speechEstimateText(prompt.answerText ?? answer.text)
               : null;
           const recommendation = promptRecommendedAnswer(prompt);
+          const analysis = prompt.analysis;
+          const highlightedEvidence =
+            improvementHighlight?.answerId === prompt.answerId
+              ? improvementHighlight
+              : null;
           return (
             <div className="report-transcript-item" key={prompt.id}>
               <div className="report-prompt-line">
@@ -706,6 +805,7 @@ export function QuestionReport({
                       answerId={prompt.answerId}
                       activeKey={activeKey}
                       evidence={transcriptEvidence}
+                      highlightEvidence={highlightedEvidence}
                       onActivate={activateEvidence}
                       text={prompt.answerText}
                     />
@@ -718,12 +818,75 @@ export function QuestionReport({
                   <p>{recommendation}</p>
                 </div>
               ) : null}
+              {analysis ? (
+                <details className="report-answer-analysis">
+                  <summary>回答分析</summary>
+                  <div className="report-answer-analysis__body">
+                    {analysis.strengths.length > 0 ? (
+                      <section>
+                        <h6>亮点</h6>
+                        <ul>
+                          {analysis.strengths.map((item, index) => (
+                            <li key={`${index}:${item}`}>{item}</li>
+                          ))}
+                        </ul>
+                      </section>
+                    ) : null}
+                    {analysis.improvements.length > 0 ? (
+                      <section>
+                        <h6>改进点</h6>
+                        <ul className="report-analysis-improvements">
+                          {analysis.improvements.map((item, index) => {
+                            const evidence =
+                              item.evidence?.answerId === prompt.answerId
+                                ? item.evidence
+                                : null;
+                            if (evidence === null) {
+                              return (
+                                <li key={`${index}:${item.text}`}>
+                                  <span>{item.text}</span>
+                                </li>
+                              );
+                            }
+                            const active =
+                              highlightedEvidence !== null &&
+                              evidenceKey(highlightedEvidence) ===
+                                evidenceKey(evidence);
+                            return (
+                              <li key={`${index}:${item.text}`}>
+                                <button
+                                  aria-pressed={active}
+                                  className="report-analysis-improvement"
+                                  type="button"
+                                  onClick={() => activateImprovement(evidence)}
+                                >
+                                  {item.text}
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </section>
+                    ) : null}
+                    {analysis.gaps.length > 0 ? (
+                      <section>
+                        <h6>待补内容</h6>
+                        <ul>
+                          {analysis.gaps.map((item, index) => (
+                            <li key={`${index}:${item}`}>{item}</li>
+                          ))}
+                        </ul>
+                      </section>
+                    ) : null}
+                  </div>
+                </details>
+              ) : null}
             </div>
           );
         })}
       </div>
 
-      {onGenerateRecommendations && missingPromptRecommendation ? (
+      {onGenerateRecommendations && missingPromptDetails ? (
         <div className="report-recommendation-action">
           {recommendationRequest?.status === "error" ? (
             <p className="report-recommendation-error" role="alert">
@@ -739,10 +902,10 @@ export function QuestionReport({
           >
             <Sparkles aria-hidden="true" size={15} />
             {recommendationRequest?.status === "loading"
-              ? "正在生成推荐回答…"
+              ? "正在生成逐条分析…"
               : recommendationRequest?.status === "error"
-                ? "重试生成推荐回答"
-                : "生成推荐回答"}
+                ? "重试生成逐条分析"
+                : "生成逐条分析"}
           </button>
         </div>
       ) : null}
@@ -789,45 +952,63 @@ export function QuestionReport({
         </dl>
       ) : null}
 
-      {question.strengths.length > 0 ? (
-        <section className="report-detail-block report-detail-block--strengths">
-          <h5>有效做法</h5>
-          <ul>
-            {question.strengths.map((item) => <li key={item}>{item}</li>)}
-          </ul>
-        </section>
-      ) : null}
-      {question.improvements.length > 0 ? (
-        <section className="report-detail-block report-detail-block--improvements">
-          <h5>改进点</h5>
-          <ul>
-            {question.improvements.map((item) => <li key={item}>{item}</li>)}
-          </ul>
-        </section>
-      ) : null}
-      {question.status === "skipped" || question.gaps.length > 0 ? (
-        <section className="report-gap">
-          <h5>待补内容</h5>
-          {question.gaps.length > 0 ? (
-            <ul>
-              {question.gaps.map((item) => <li key={item}>{item}</li>)}
-            </ul>
-          ) : (
-            <p>本题已跳过，暂无补充项。</p>
-          )}
-        </section>
+      {question.strengths.length > 0 ||
+      question.improvements.length > 0 ||
+      question.gaps.length > 0 ||
+      question.notes.length > 0 ||
+      question.status === "skipped" ? (
+        <details className="report-question-feedback">
+          <summary>整题建议</summary>
+          <div className="report-question-feedback__body">
+            {question.strengths.length > 0 ? (
+              <section className="report-question-feedback__block report-question-feedback__block--strengths">
+                <h6>整题亮点</h6>
+                <ul>
+                  {question.strengths.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+            {question.improvements.length > 0 ? (
+              <section className="report-question-feedback__block report-question-feedback__block--improvements">
+                <h6>整题改进点</h6>
+                <ul>
+                  {question.improvements.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+            {question.gaps.length > 0 ? (
+              <section className="report-question-feedback__block report-question-feedback__block--gaps">
+                <h6>整题待补内容</h6>
+                <ul>
+                  {question.gaps.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </section>
+            ) : question.status === "skipped" ? (
+              <section className="report-question-feedback__block report-question-feedback__block--gaps">
+                <h6>整题待补内容</h6>
+                <p>本题已跳过，暂无补充项。</p>
+              </section>
+            ) : null}
+            {question.notes.length > 0 ? (
+              <section className="report-question-feedback__block">
+                <h6>整题补充建议</h6>
+                <p>{question.notes.join(" ")}</p>
+              </section>
+            ) : null}
+          </div>
+        </details>
       ) : null}
       {legacyReferenceAnswer ? (
         <section className="report-reference">
           <h5>参考答法</h5>
           <p>{legacyReferenceAnswer}</p>
         </section>
-      ) : null}
-      {question.notes.length > 0 ? (
-        <div className="report-evidence-note">
-          <strong>题级建议</strong>
-          <p>{question.notes.join(" ")}</p>
-        </div>
       ) : null}
     </article>
   );
@@ -1171,12 +1352,14 @@ export function ReportPanel({
         topicId
       });
       const rawRecommendations = response?.recommendations;
+      const rawAnalyses = response?.analyses;
       if (
-        typeof rawRecommendations !== "object" ||
-        rawRecommendations === null ||
-        Array.isArray(rawRecommendations)
+        !isRecord(rawRecommendations) ||
+        Array.isArray(rawRecommendations) ||
+        !isRecord(rawAnalyses) ||
+        Array.isArray(rawAnalyses)
       ) {
-        throw new Error("推荐回答响应格式无效，请重试。");
+        throw new Error("逐条分析响应格式无效，请重试。");
       }
       const matchedRecommendations: Record<string, string> = {};
       for (const [answerId, value] of Object.entries(rawRecommendations)) {
@@ -1188,8 +1371,25 @@ export function ReportPanel({
           matchedRecommendations[answerId] = value.trim();
         }
       }
-      if (Object.keys(matchedRecommendations).length === 0) {
-        throw new Error("推荐回答与当前题目不匹配，请重试。");
+      const matchedAnalyses: Record<string, ReportAnswerAnalysis> = {};
+      for (const [answerId, value] of Object.entries(rawAnalyses)) {
+        if (answerIds.has(answerId) && isReportAnswerAnalysis(value)) {
+          matchedAnalyses[answerId] = value;
+        }
+      }
+      const incomplete = question?.prompts.some((prompt) => {
+        if (!prompt.answerId || !prompt.answerText) {
+          return false;
+        }
+        const recommendation =
+          promptRecommendedAnswer(prompt) ||
+          matchedRecommendations[prompt.answerId]?.trim() ||
+          "";
+        const analysis = prompt.analysis ?? matchedAnalyses[prompt.answerId];
+        return recommendation === "" || analysis === undefined;
+      });
+      if (incomplete !== false) {
+        throw new Error("逐条分析结果不完整，请重试。");
       }
 
       setState((current) => {
@@ -1200,10 +1400,11 @@ export function ReportPanel({
         ) {
           return current;
         }
-        const nextReport = withPromptRecommendations(
+        const nextReport = withPromptBackfill(
           current.value.report,
           topicId,
-          matchedRecommendations
+          matchedRecommendations,
+          matchedAnalyses
         );
         return nextReport === current.value.report
           ? current
@@ -1231,7 +1432,7 @@ export function ReportPanel({
           message:
             error instanceof Error && error.message !== ""
               ? error.message
-              : "推荐回答生成失败，请重试。"
+              : "逐条分析生成失败，请重试。"
         }
       }));
     } finally {
@@ -1305,6 +1506,14 @@ export function ReportPanel({
       : [...report.summary.dimensions]
           .filter((dimension) => dimension.averageScore < 4)
           .sort((left, right) => left.averageScore - right.averageScore);
+  const analysisGaps =
+    report === null
+      ? []
+      : uniqueTextItems(
+          report.questions.flatMap((question) =>
+            question.prompts.flatMap((prompt) => prompt.analysis?.gaps ?? [])
+          )
+        );
 
   function selectModule(index: number): void {
     const module = REPORT_MODULES[index];
@@ -1835,6 +2044,19 @@ export function ReportPanel({
                     <span>{report.learningPlan.length} 项练习</span>
                   ) : null}
                 </div>
+                {analysisGaps.length > 0 ? (
+                  <section
+                    className="report-analysis-gaps"
+                    aria-labelledby="report-analysis-gaps-title"
+                  >
+                    <h5 id="report-analysis-gaps-title">逐条待补内容</h5>
+                    <ul>
+                      {analysisGaps.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </section>
+                ) : null}
                 {report.learningPlan.length > 0 ? (
                   <ol className="report-plan-list">
                     {report.learningPlan.map((action) => (

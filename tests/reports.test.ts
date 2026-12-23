@@ -607,6 +607,18 @@ describe("round reports", () => {
     expect(report!.questions[1].prompts[0].recommendedAnswer).toBeUndefined();
     expect(model.reportCalls).toBe(1);
     expect(model.calls.find(call => call.purpose === "report")!.messages[0]!.content).toContain("each answered follow-up");
+
+    const { topicId, answerId } = report!.questions[0];
+    model.reportResolver = () => ({
+      recommendations: { [answerId]: "不应改写已保存的推荐回答" },
+      analyses: { [answerId]: { strengths: ["先查变更"], improvements: [], gaps: ["验证恢复指标"] } }
+    });
+    const response = await callJson(workspace, "POST",
+      "/api/rounds/" + round.id + "/report/recommendations", { topicId });
+    expect(response.status).toBe(200);
+    expect((await readReport(workspace, round.id)).report!.questions[0].prompts[0]).toMatchObject({
+      recommendedAnswer: text, analysis: { gaps: ["验证恢复指标"] }
+    });
   });
 
   it("stores only matching recommendations and fills old reports without rescoring", async () => {
@@ -623,15 +635,32 @@ describe("round reports", () => {
     model.reportResolver = () => ({ recommendations: { unrelated: "忽略" } });
     expect((await generate()).status).toBe(502);
     const text = "我会先排查最近变更，再核对关键指标是否恢复。";
-    model.reportResolver = () => ({ recommendations: { [answerId]: text, unrelated: "忽略" } });
+    model.reportResolver = () => ({ recommendations: { [answerId]: text } });
+    expect((await generate()).status).toBe(502);
+    const feedback = {
+      strengths: ["能先核对变更"], gaps: ["回滚边界"],
+      improvements: [
+        { text: "明确恢复指标", quote: "核对恢复指标" },
+        { text: "给出停止条件", quote: "未说过这句话" }
+      ]
+    };
+    model.reportResolver = () => ({
+      recommendations: { [answerId]: text, unrelated: "忽略" },
+      analyses: { [answerId]: feedback, unrelated: feedback }
+    });
     const [a, b] = await Promise.all([generate(), generate()]);
-    expect(a.data).toEqual({ recommendations: { [answerId]: text } });
+    const start = firstAnswerText.indexOf("核对恢复指标");
+    const analysis = { ...feedback, improvements: [
+      { text: "明确恢复指标", evidence: { answerId, start, end: start + 6, quote: "核对恢复指标" } },
+      { text: "给出停止条件", evidence: null }
+    ] };
+    expect(a.data).toEqual({ recommendations: { [answerId]: text }, analyses: { [answerId]: analysis } });
     expect(b.data).toEqual(a.data);
     expect((await generate()).data).toEqual(a.data);
-    expect(model.reportCalls).toBe(3);
+    expect(model.reportCalls).toBe(4);
     expect(model.calls.at(-1)!.messages[1]!.content).toContain(firstAnswerText);
     const saved = (await readReport(workspace, round.id)).report!;
-    expect(saved.questions[0].prompts[0]).toMatchObject({ answerText: firstAnswerText, recommendedAnswer: text });
+    expect(saved.questions[0].prompts[0]).toMatchObject({ answerText: firstAnswerText, recommendedAnswer: text, analysis });
     expect(saved.scores).toEqual(report!.scores);
   });
 
