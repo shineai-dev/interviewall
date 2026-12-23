@@ -12,6 +12,7 @@ import {
 } from "agent-passage";
 
 import type { ModelCompletionRequest } from "../../../packages/contracts/src/index.js";
+import { AGENT_REQUEST_TIMEOUT_MS } from "./model-deadlines.js";
 
 export type AgentKind = "codex" | "dsh" | "codebuddy";
 
@@ -644,7 +645,11 @@ export class PassageTransport {
     if (main && this.#mainRegistered.has(connection.sdkId)) {
       return;
     }
-    sdk.registerConnection(connection.config);
+    // Shared sessions can serve long reports. The gateway still enforces
+    // the shorter deadline for each interactive turn and discovery probe.
+    sdk.registerConnection(main
+      ? { ...connection.config, requestTimeoutMs: AGENT_REQUEST_TIMEOUT_MS }
+      : connection.config);
     if (main) {
       this.#mainRegistered.add(connection.sdkId);
     }

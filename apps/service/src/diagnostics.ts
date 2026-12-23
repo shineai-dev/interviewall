@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { CallDiagnostic } from "../../../packages/contracts/src/index.js";
 import { LOCAL_OWNER_ID } from "./db.js";
+import { ModelDeadlineError } from "./model-deadlines.js";
 
 const reasons: Record<string, string> = {
   BILLING: "余额不足或尚未开通计费，请检查对应项目的账单和预付余额。",
@@ -29,6 +30,12 @@ const codes: Record<number,string> = {
 
 // Never copy arbitrary provider messages, request bodies or stderr into logs.
 export function describeFailure(error: unknown) {
+  if (error instanceof ModelDeadlineError) {
+    return {
+      httpStatus: null, errorCode: "TIMEOUT",
+      message: `InterviewAll 等待模型响应超时，已达到本地 ${error.timeoutMs / 1000} 秒上限。可重试或切换模型。`
+    };
+  }
   let httpStatus: number | null = null;
   let code = "UPSTREAM";
   for (let depth = 0; depth < 5 && error instanceof Error; depth++) {

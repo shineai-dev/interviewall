@@ -1,4 +1,5 @@
 import { describeFailure, type CallLog } from "./diagnostics.js";
+import { ModelDeadlineError, REPORT_TIMEOUT_MS } from "./model-deadlines.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
@@ -978,6 +979,7 @@ export class ProviderGateway implements ModelGateway {
   readonly #settings: ProviderSettingsService;
   readonly #dataDir: string;
   readonly #timeoutMs: number;
+  readonly #reportTimeoutMs: number;
   readonly #newId: () => string;
   readonly #transport: PassageTransport;
   readonly #log?: CallLog;
@@ -988,6 +990,7 @@ export class ProviderGateway implements ModelGateway {
     this.#settings = options.settings;
     this.#dataDir = options.dataDir;
     this.#timeoutMs = options.timeoutMs ?? PROVIDER_TIMEOUT_MS;
+    this.#reportTimeoutMs = options.timeoutMs ?? REPORT_TIMEOUT_MS;
     this.#newId = options.newId ?? randomUUID;
     if (
       !Number.isInteger(this.#timeoutMs) ||
@@ -1020,12 +1023,13 @@ export class ProviderGateway implements ModelGateway {
 
     const controller = new AbortController();
     let timedOut = false;
+    const deadlineMs = input.purpose === "report" ? this.#reportTimeoutMs : this.#timeoutMs;
     const abortFromCaller = () => controller.abort(signal.reason);
     signal.addEventListener("abort", abortFromCaller, { once: true });
     const timeout = setTimeout(() => {
       timedOut = true;
-      controller.abort(new Error("MODEL_TIMEOUT"));
-    }, this.#timeoutMs);
+      controller.abort(new ModelDeadlineError(deadlineMs));
+    }, deadlineMs);
     timeout.unref();
 
     const diagnostic = this.#log?.start({
@@ -1071,10 +1075,12 @@ export class ProviderGateway implements ModelGateway {
       diagnostic?.finish();
       return result;
     } catch (error) {
-      diagnostic?.finish(timedOut ? new Error("MODEL_TIMEOUT") : signal.aborted ? new Error("MODEL_CANCELLED") : error ?? new Error());
       if (timedOut) {
-        throw new Error("MODEL_TIMEOUT", { cause: error });
+        const failure = new ModelDeadlineError(deadlineMs, { cause: error });
+        diagnostic?.finish(failure);
+        throw failure;
       }
+      diagnostic?.finish(signal.aborted ? new Error("MODEL_CANCELLED") : error ?? new Error());
       if (signal.aborted) {
         throw new Error("MODEL_CANCELLED", { cause: error });
       }

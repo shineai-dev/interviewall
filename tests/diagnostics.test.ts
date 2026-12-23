@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, test, vi } from "vitest";
 import { migrateDatabase } from "../apps/service/src/schema.js";
 import { CallLog, describeFailure } from "../apps/service/src/diagnostics.js";
+import { ModelDeadlineError, REPORT_TIMEOUT_MS } from "../apps/service/src/model-deadlines.js";
 import { transcribeCloud } from "../apps/service/src/cloud-speech.js";
 import { completeApi } from "../apps/service/src/passage-api.js";
 
@@ -41,6 +42,14 @@ test("a rejected model output corrects only the matching diagnostic, retaining u
     {status: "success", requestId: "generation:1"}
   ]);
   db.close();
+});
+
+test("distinguishes the local report deadline from an upstream timeout", () => {
+  const local = describeFailure(new ModelDeadlineError(REPORT_TIMEOUT_MS));
+  expect(local).toMatchObject({ errorCode: "TIMEOUT", httpStatus: null });
+  expect(local.message).toContain("本地 300 秒");
+  const upstream = describeFailure(Object.assign(new Error(), { status: 504 }));
+  expect(upstream.message).not.toContain("本地");
 });
 
 test("cancellation, partial usage and missing usage remain distinct", () => {

@@ -3,7 +3,7 @@ import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   AnswerRequest,
@@ -1394,6 +1394,38 @@ describe("model transport integration", () => {
       expect(prompts).toHaveLength(1);
       expect(prompts[0]).toMatchObject({ text: expect.stringContaining("ORCHID") });
     } finally {
+      await gateway.close();
+    }
+  });
+
+  it("allows five minutes for reports through CodeBuddy but keeps short question deadlines", async () => {
+    const dataDir = await createWorkspace();
+    const settings = await openProviderSettings({ dataDir, vault: new MemoryCredentialVault() });
+    await settings.saveConnection("slow-report", {
+      defaultModel: "fixture-agent", kind: "codebuddy", models: ["fixture-agent"], name: "CodeBuddy"
+    });
+    const gateway = new ProviderGateway({
+      commandResolver: async kind => agentCommand(kind), dataDir, settings
+    });
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    try {
+      for (const purpose of ["report", "question"] as const) {
+        timers.mockClear();
+        await gateway.complete({
+          conversationId: "deadline-" + purpose, purpose,
+          messages: [{role: "user", content: "synthetic"}],
+          requestId: purpose + ":1", route: {connectionId: "slow-report", model: "fixture-agent"}
+        }, new AbortController().signal);
+        const delays = timers.mock.calls.map(call => call[1]);
+        expect(delays).toContain(purpose === "report" ? 300_000 : 85_000);
+        if (purpose === "report") {
+          expect(delays).toContain(315_000);
+          expect(delays).not.toContain(90_000);
+          expect(delays).not.toContain(85_000);
+        }
+      }
+    } finally {
+      timers.mockRestore();
       await gateway.close();
     }
   });

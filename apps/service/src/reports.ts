@@ -47,7 +47,8 @@ import {
 } from "./rounds.js";
 import { readClock, type Clock } from "./timing.js";
 
-const REPORT_LEASE_MS = 120_000;
+import { REPORT_LEASE_MS } from "./model-deadlines.js";
+
 const INVALID_EVIDENCE_NOTE =
   "部分引文未通过本题原文校验，已改为题级建议。";
 

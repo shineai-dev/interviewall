@@ -1107,6 +1107,15 @@ describe("round reports", () => {
       "generating"
     );
     expect(generating.attempt).toBe(1);
+    const db = new DatabaseSync(join(dataDir, "interviewall.sqlite"), { readOnly: true });
+    try {
+      const row = db.prepare(
+        "SELECT lease_expires_at - updated_at AS lease FROM round_reports WHERE round_id = ?"
+      ).get(round.id);
+      expect(Number(row?.lease)).toBeGreaterThan(315_000);
+    } finally {
+      db.close();
+    }
     const concurrent = await Promise.all([
       callJson<ReportStateResponse>(
         firstServer,
