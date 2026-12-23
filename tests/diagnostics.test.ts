@@ -26,6 +26,23 @@ test.each([
   expect(issue.message).not.toContain("private");
 });
 
+test("a rejected model output corrects only the matching diagnostic, retaining usage", () => {
+  const db = new DatabaseSync(":memory:");
+  migrateDatabase(db, 1);
+  const log = new CallLog(db);
+  for (const requestId of ["generation:1", "generation:2"]) {
+    const call = log.start({ category: "model", purpose: "question", requestId });
+    call.usage(42, 13);
+    call.finish();
+  }
+  log.rejectOutput("generation:2", new Error("MODEL_TOPIC_MISMATCH"));
+  expect(log.list()).toMatchObject([
+    {status: "failed", errorCode: "TOPIC_MISMATCH", inputTokens: 42, outputTokens: 13},
+    {status: "success", requestId: "generation:1"}
+  ]);
+  db.close();
+});
+
 test("cancellation, partial usage and missing usage remain distinct", () => {
   const db = new DatabaseSync(":memory:");
   migrateDatabase(db, 1);

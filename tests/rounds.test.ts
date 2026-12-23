@@ -1055,17 +1055,18 @@ describe("interviews and recoverable rounds", () => {
     );
 
     expect(afterAnswer.status).toBe("needs_retry");
+    expect(afterAnswer.generation.lastError).toContain("重复");
     expect(afterAnswer.currentPrompt).toBeNull();
     expect(
       afterAnswer.prompts.filter((prompt) => prompt.kind === "question")
     ).toHaveLength(1);
   });
 
-  it("rejects a fourth follow-up", async () => {
+  it.each([1, 2])("advances after three follow-ups with %i planned topics without requesting a fourth", async (topicCount) => {
     const clock = { value: 1_000 };
     const model = new FormalCompletionModel({
       followUpsPerTopic: 4,
-      topicCount: 1
+      topicCount
     });
     const { port, round: started } = await startFormalCompletionRound(
       model,
@@ -1080,7 +1081,10 @@ describe("interviews and recoverable rounds", () => {
       );
     }
 
-    expect(round.status).toBe("needs_retry");
+    expect(round.status).toBe("awaiting_answer");
+    expect(round.currentPrompt?.kind).toBe("question");
+    expect(round.currentPrompt?.topicId).not.toBe(started.currentPrompt?.topicId);
+    expect(model.calls.filter(call => call.purpose === "question")).toHaveLength(5);
     expect(
       round.prompts.filter((prompt) => prompt.kind === "follow_up")
     ).toHaveLength(3);

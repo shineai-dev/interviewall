@@ -197,6 +197,11 @@ export function buildInterviewQuestionMessages(
   currentTopicId: string
 ): ModelMessage[] {
   const safePrompts: RoundPrompt[] = detail.prompts;
+  const topicPrompts = safePrompts.filter(prompt => prompt.topicId === currentTopicId);
+  const nextFollowUp = 1 + topicPrompts.filter(prompt => prompt.kind === "follow_up").length;
+  const instruction = topicPrompts.length === 0
+    ? '只生成该主题的第一道主问题，kind="question"，followUpNumber=0。'
+    : `只允许继续该主题的第 ${nextFollowUp} 次追问，或返回 action="complete"。不可另出主问题或自行切换主题。`;
   return [
     {
       content:
@@ -207,7 +212,9 @@ export function buildInterviewQuestionMessages(
         'If the current topic is finished use {"version":1,"action":"complete"}. ' +
         "Use kind question with followUpNumber 0 only for a topic's first prompt. " +
         "Use follow_up with increasing numbers 1 through 3 and keep topicId on the current topic. " +
-        "不要重复或轻微改写本轮已有问题；每个主题最多追问三次。",
+        "不要重复或轻微改写本轮已有问题；每个主题最多追问三次。" +
+        `以本次请求的进度为准，之前未被采纳的输出不算已提问。本次 topicId 必须为 ${JSON.stringify(currentTopicId)}。` +
+        instruction,
       role: "system"
     },
     {

@@ -11,6 +11,9 @@ const reasons: Record<string, string> = {
   NOT_FOUND: "接口或模型不存在，请核对地址并刷新模型列表。",
   CONFIGURATION: "连接配置无效，请检查客户端安装、接口和模型设置。",
   MALFORMED_RESPONSE: "服务返回格式异常，请重试或切换模型。",
+  TOPIC_MISMATCH: "模型已返回内容，但题目不属于当前主题。请重试生成。",
+  QUESTION_SEQUENCE: "模型已返回内容，但主问题或追问顺序与当前进度不符。请重试生成。",
+  REPEATED_QUESTION: "模型返回的题目与本轮已有问题重复。请重试生成。",
   REPORT_TOOL_INTERRUPTED: "Agent 在生成复盘时尝试执行命令，调用中断，未返回报告。请重试报告，无需开放命令执行权限。",
   INVALID_AUDIO: "录音格式无效，请重新录制。",
   NO_SPEECH: "未识别到语音，请检查麦克风并重新录制。",
@@ -99,6 +102,21 @@ export class CallLog {
         }
       }
     };
+  }
+
+  // A successful transport can still return an unusable interview response.
+  rejectOutput(requestId: string, error: Error) {
+    const issue = describeFailure(error);
+    try {
+      this.db.prepare(`UPDATE call_diagnostics SET metadata = json_set(metadata,
+        '$.status', 'failed', '$.errorCode', ?, '$.message', ?)
+        WHERE owner_id = ? AND json_extract(metadata, '$.category') = 'model'
+          AND json_extract(metadata, '$.requestId') = ?
+          AND json_extract(metadata, '$.status') = 'success'`)
+        .run(issue.errorCode, issue.message, LOCAL_OWNER_ID, requestId);
+    } catch {
+      console.warn("调用诊断更新失败。");
+    }
   }
 
   list(): CallDiagnostic[] {

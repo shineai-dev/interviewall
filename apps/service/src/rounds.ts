@@ -1,4 +1,4 @@
-import { generationFailure } from "./diagnostics.js";
+import { CallLog, generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 
 import type {
@@ -206,7 +206,7 @@ export class RoundServiceError extends Error {
 }
 
 class ModelOutputError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly code = "MALFORMED_RESPONSE") {
     super(message);
     this.name = "ModelOutputError";
   }
@@ -2842,6 +2842,16 @@ export class RoundStore {
 
       let raw: string;
       try {
+        // Check the persisted prompts at claim time so retries from older
+        // versions also advance without asking the agent to end the topic.
+        if (claim.job.stage === "question" && claim.job.topic_id !== null &&
+            this.readPrompts(this.database.connection, roundId).filter(prompt =>
+              prompt.topic_id === claim.job.topic_id && prompt.kind === "follow_up" &&
+              prompt.status === "answered"
+            ).length >= 3) {
+          if (this.commitQuestion(roundId, claim.token, { version: 1, action: "complete" })) continue;
+          return;
+        }
         raw = await this.callModel(claim.job, claim.round);
       } catch (error) {
         this.activeControllers.delete(roundId);
@@ -2881,8 +2891,13 @@ export class RoundStore {
             ? this.commitOpening(roundId, claim.token, raw)
             : claim.job.stage === "plan"
             ? this.commitPlan(roundId, claim.token, raw)
-            : this.commitQuestion(roundId, claim.token, raw);
+            : this.commitQuestion(roundId, claim.token, parseQuestion(raw));
       } catch (error) {
+        if (error instanceof ModelOutputError) {
+          new CallLog(this.database.connection).rejectOutput(
+            `${claim.job.request_id}:${claim.job.attempt}`, error
+          );
+        }
         if (this.isOpeningGeneration(claim.round)) {
           this.recordOpeningFailure(
             roundId,
@@ -3591,9 +3606,8 @@ export class RoundStore {
   private commitQuestion(
     roundId: string,
     token: string,
-    raw: string
+    output: InterviewQuestionModelOutput
   ): boolean {
-    const output = parseQuestion(raw);
     return this.database.transaction((database) => {
       const now = readClock(this.now);
       const round = this.requireRound(database, roundId);
@@ -3700,7 +3714,7 @@ export class RoundStore {
       }
 
       if (output.topicId !== job.topic_id) {
-        throw new ModelOutputError("Question referenced another topic");
+        throw new ModelOutputError("Question referenced another topic", "TOPIC_MISMATCH");
       }
       const topicPrompts = this.readPrompts(database, roundId).filter(
         (prompt) => prompt.topic_id === job.topic_id
@@ -3710,7 +3724,7 @@ export class RoundStore {
       );
       const expectedKind = nonSkipped.length === 0 ? "question" : "follow_up";
       if (output.kind !== expectedKind) {
-        throw new ModelOutputError("Question kind does not match topic state");
+        throw new ModelOutputError("Question kind does not match topic state", "QUESTION_SEQUENCE");
       }
       const normalizedOutput = normalizeQuestionText(output.text);
       const repeatedQuestion = this.readPrompts(database, roundId).some(
@@ -3720,7 +3734,7 @@ export class RoundStore {
       );
       if (repeatedQuestion) {
         throw new ModelOutputError(
-          "Question must not repeat an existing prompt"
+          "Question must not repeat an existing prompt", "REPEATED_QUESTION"
         );
       }
       const previousFollowUps = topicPrompts.filter(
@@ -3730,7 +3744,7 @@ export class RoundStore {
         output.kind === "follow_up" &&
         output.followUpNumber !== previousFollowUps + 1
       ) {
-        throw new ModelOutputError("Follow-up number is out of sequence");
+        throw new ModelOutputError("Follow-up number is out of sequence", "QUESTION_SEQUENCE");
       }
 
       const ordinalRow = database
