@@ -45,6 +45,7 @@ const PURPOSE_LABELS: Record<string, string> = {
   transcribe: "录音转写",
   synthesize: "题目朗读",
   report: "复盘报告",
+  polish: "回答打磨",
   resume: "简历优化"
 };
 const FULL_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {

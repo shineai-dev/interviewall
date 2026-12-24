@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 export type ExternalTaskResource =
   | "round"
   | "report"
+  | "polish"
   | "optimization"
   | "voice";
 
@@ -19,6 +20,12 @@ const RESOURCE_SPECS: Record<ExternalTaskResource, ResourceSpec> = {
     status: "in_flight",
     table: "round_generation_jobs",
     tokenColumn: "token"
+  },
+  polish: {
+    idColumn: "round_id",
+    status: "ready",
+    table: "round_reports",
+    tokenColumn: "request_id"
   },
   report: {
     idColumn: "round_id",

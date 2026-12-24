@@ -416,7 +416,7 @@ export class PassageTransport {
           requestId: input.requestId,
           signal,
           onEvent(event) {
-            if (input.purpose !== "report" || event.type !== "tool-status") return;
+            if ((input.purpose !== "report" && input.purpose !== "polish") || event.type !== "tool-status") return;
             if (event.status === "pending" || event.status === "in_progress") {
               if (event.kind === "execute") pendingCommands.add(event.toolCallId);
             } else {

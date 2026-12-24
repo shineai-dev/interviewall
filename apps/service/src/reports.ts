@@ -24,6 +24,8 @@ import {
   type ReportIntroduction,
   type ReportLearningAction,
   type ReportPrompt,
+  type PolishRequest,
+  type PolishResult,
   type ReportAnswerAnalysis,
   type ReportQuestion,
   type ReportState,
@@ -52,6 +54,9 @@ import {
 } from "./rounds.js";
 import { readClock, type Clock } from "./timing.js";
 
+import {
+  PolishError, applyPolish, checkRevision, parseCoachReply, parsePolishRequest, polishMessages
+} from "./answer-polish.js";
 import { REPORT_LEASE_MS } from "./model-deadlines.js";
 
 const INVALID_EVIDENCE_NOTE =
@@ -82,6 +87,7 @@ interface RoundContext {
 }
 
 export type ReportServiceErrorCode =
+  | "POLISH_FAILED"
   | "SCORING_FAILED"
   | "RECOMMENDATION_FAILED"
   | "REPORT_NOT_FOUND"
@@ -124,7 +130,7 @@ function hashRequest(value: unknown): string {
 function withRecommendations(prompts: ReportPrompt[], raw: unknown): ReportPrompt[] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return prompts;
   return prompts.map(prompt => {
-    if (!prompt.answerId || !prompt.answerText || (prompt.recommendationBasedOnAnalysis && prompt.recommendedAnswer)) return prompt;
+    if (!prompt.answerId || !prompt.answerText || prompt.polish?.adoptedVersion || (prompt.recommendationBasedOnAnalysis && prompt.recommendedAnswer)) return prompt;
     const text = (raw as Record<string, unknown>)[prompt.answerId];
     if (typeof text !== "string" || !text.trim() || text.length > 2000 ||
         text.trim() === prompt.answerText.trim()) return prompt;
@@ -959,6 +965,11 @@ function mapReportState(
 export class ReportStore {
   private readonly now: Clock;
   private readonly newId: () => string;
+  private readonly polishing = new Map<string, {
+    hash: string;
+    controller: AbortController;
+    task: Promise<PolishResult>;
+  }>();
   private readonly pendingTopicTasks = new Map<string, {
     roundId: string;
     controller: AbortController;
@@ -1073,6 +1084,85 @@ export class ReportStore {
     return this.readReport(roundId);
   }
 
+  async polish(roundId: string, value: Record<string, unknown>): Promise<PolishResult> {
+    try {
+      const input = parsePolishRequest(value);
+      const hash = hashRequest({ roundId, input });
+      // A native conversation can only have one active turn at a time.
+      const pending = this.polishing.get(roundId);
+      if (pending) {
+        if (pending.hash === hash) return await pending.task;
+        throw new PolishError(409, "本轮有回答正在打磨，请稍后再试。");
+      }
+      const controller = new AbortController();
+      const task = this.runPolish(roundId, input, hash, controller)
+        .finally(() => this.polishing.delete(roundId));
+      this.polishing.set(roundId, { hash, controller, task });
+      return await task;
+    } catch (error) {
+      if (error instanceof ReportServiceError) throw error;
+      if (error instanceof PolishError) {
+        throw new ReportServiceError(error.status, "POLISH_FAILED", error.message);
+      }
+      throw new ReportServiceError(502, "POLISH_FAILED", "打磨未完成，请重试或查看调用诊断。");
+    }
+  }
+
+  private async runPolish(roundId: string, input: PolishRequest, hash: string, controller: AbortController) {
+    const { signal } = controller;
+    const load = () => {
+      const row = this.readReportRow(this.database.connection, roundId);
+      if (this.closed || row?.status !== "ready" || !row.report_json) {
+        throw new ReportServiceError(409, "REPORT_NOT_READY", "请先生成本轮复盘。");
+      }
+      const report = JSON.parse(row.report_json) as InterviewReport;
+      const question = report.questions.find(q => q.prompts.some(p => p.answerId === input.answerId));
+      const prompt = question?.prompts.find(p => p.answerId === input.answerId);
+      if (!question || !prompt?.answerText) throw new PolishError(400, "请选择本轮已回答的问题。");
+      return { report, question, prompt, reportRequestId: row.request_id };
+    };
+    const { report, question, prompt, reportRequestId } = load();
+    if (prompt.polish?.lastRequestHash === hash) {
+      return { polish: prompt.polish, recommendedAnswer: prompt.recommendedAnswer };
+    }
+    checkRevision(prompt, input);
+    let coach: ReturnType<typeof parseCoachReply> | undefined;
+    if (input.action === "start" || input.action === "refine") {
+      const round = this.rounds.readRound(roundId);
+      const requestId = "polish_" + this.newId();
+      const watch = startExternalTaskWatch({
+        controller, database: this.database.connection, ownerId: this.ownerId,
+        resource: "polish", resourceId: roundId, token: reportRequestId
+      });
+      try {
+        const raw = await this.modelGateway.complete({
+          purpose: "polish", requestId, route: round.route,
+          conversationId: this.rounds.sessionId(roundId, round.conversationId),
+          messages: polishMessages(input, requestId, round, question, prompt, this.roundContext(roundId))
+        }, signal);
+        coach = parseCoachReply(raw, input.answerId);
+      } catch (error) {
+        if (signal.aborted) throw new PolishError(409, "轮次已删除或打磨已取消。");
+        throw error;
+      } finally {
+        watch.stop();
+      }
+    }
+    signal.throwIfAborted();
+    return this.database.transaction(db => {
+      const latest = load();
+      if (report.id !== latest.report.id) throw new PolishError(409, "复盘已更新，请刷新后重试。");
+      checkRevision(latest.prompt, input);
+      const now = readClock(this.now);
+      const result = applyPolish(latest.prompt, input, coach, now);
+      result.polish.lastRequestHash = hash;
+      latest.report.updatedAt = now;
+      db.prepare("UPDATE round_reports SET report_json = ?, updated_at = ? WHERE owner_id = ? AND round_id = ?")
+        .run(JSON.stringify(latest.report), now, this.ownerId, roundId);
+      return result;
+    });
+  }
+
   async scoreTopic(roundId: string, topicId: unknown): Promise<ReportState> {
     await this.topicTask(roundId, topicId, "scores");
     return this.readReport(roundId);
@@ -1112,7 +1202,7 @@ export class ReportStore {
       throw new ReportServiceError(400, "INVALID_REPORT_INPUT", "跳过或未回答的题目不计分");
     }
     if (scoring && answered.every(p => p.score != null)) return collectFeedback(question);
-    if (!scoring && answered.every(p => p.analysis && p.recommendedAnswer && p.recommendationBasedOnAnalysis)) {
+    if (!scoring && answered.every(p => p.analysis && p.recommendedAnswer && (p.recommendationBasedOnAnalysis || p.polish?.adoptedVersion))) {
       return collectFeedback(question);
     }
     const role = this.roundContext(roundId).role;
@@ -1182,7 +1272,7 @@ export class ReportStore {
       const { recommendations } = await runStage(RECOMMENDATION_RULES, analyzed.prompts);
       return collectFeedback(saveStage(target => {
         target.prompts = withRecommendations(target.prompts, recommendations);
-        if (target.prompts.some(p => p.answerId && p.answerText && (!p.recommendationBasedOnAnalysis || !p.recommendedAnswer))) {
+        if (target.prompts.some(p => p.answerId && p.answerText && (!p.recommendationBasedOnAnalysis && !p.polish?.adoptedVersion || !p.recommendedAnswer))) {
           throw new ReportModelOutputError("Incomplete recommendations");
         }
       }));
@@ -1494,6 +1584,7 @@ export class ReportStore {
   }
 
   async waitForIdle(): Promise<void> {
+    await Promise.allSettled([...this.polishing.values()].map(item => item.task));
     await Promise.allSettled([...this.pendingTopicTasks.values()].map(item => item.task));
     while (this.activeGenerations.size > 0) {
       await Promise.allSettled([...this.activeGenerations.values()]);
@@ -1501,6 +1592,7 @@ export class ReportStore {
   }
 
   cancelGeneration(roundIds: readonly string[]): void {
+    for (const id of roundIds) this.polishing.get(id)?.controller.abort();
     for (const item of this.pendingTopicTasks.values()) {
       if (roundIds.includes(item.roundId)) item.controller.abort();
     }
@@ -1769,6 +1861,7 @@ export class ReportStore {
 
   private async closeInternal(): Promise<void> {
     this.closed = true;
+    for (const item of this.polishing.values()) item.controller.abort();
     for (const item of this.pendingTopicTasks.values()) item.controller.abort();
     for (const controller of this.activeControllers.values()) {
       controller.abort();

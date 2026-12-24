@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   AnswerRequest,
@@ -53,6 +53,8 @@ interface ReportContext {
 class ScenarioModel implements ModelGateway {
   readonly calls: ModelCompletionRequest[] = [];
   readonly planContexts: Array<Record<string, any>> = [];
+  wrongPolishId = false;
+  holdPolish = false;
   reportCalls = 0;
   askFollowUp = false;
   failReportAttempts = 0;
@@ -155,6 +157,18 @@ class ScenarioModel implements ModelGateway {
       });
     }
 
+    if (input.purpose === "polish") {
+      if (this.holdPolish) {
+        await new Promise<void>((_, reject) => signal.addEventListener("abort", () =>
+          reject(new Error("cancelled")), {once:true}));
+      }
+      return JSON.stringify({
+        answerId: this.wrongPolishId ? "other" : context.answerId,
+        answer: context.baseVersion ? "我会先看最近变更，再确认错误率。" : "我会核查最近一次变更。",
+        reply: context.baseVersion ? "已补充验证方法。" : "先确认你的实际做法。",
+        questions: context.baseVersion ? [] : ["如何判断恢复？"]
+      });
+    }
     if (input.purpose !== "report") {
       throw new Error(`Unexpected model purpose: ${input.purpose}`);
     }
@@ -655,6 +669,104 @@ describe("round reports", () => {
     expect(a.data.report!.learningPlan).toEqual(report!.learningPlan);
     expect((await score()).status).toBe(200);
     expect(model.reportCalls).toBe(3);
+  });
+
+  it("polishes in the original session with immutable versions, adoption and persisted history", async () => {
+    const model = new ScenarioModel();
+    const dir = await createWorkspace();
+    const server = await startWorkspace(dir, model);
+    const resume = await createResume(server);
+    const interview = await createInterview(server, resume.id);
+    const { round, firstAnswerText } = await createCoreRound(server, interview.id);
+    const { report } = await waitForReport(server, round.id, "ready");
+    const { answerId, topicId, prompts } = report!.questions[0];
+    const path = "/api/rounds/" + round.id + "/report/polish";
+    const send = (action: string, revision: number, baseVersion: number, text = "", requestId = nextRequestId("polish")) =>
+      callJson<any>(server, "POST", path, { answerId, action, text, revision, baseVersion, requestId });
+    const [a, b] = await Promise.all([send("start",0,0,"","same"), send("start",0,0,"","same")]);
+    expect(a.status).toBe(200);
+    expect(b.data).toEqual(a.data);
+    expect(a.data.polish.questions).toEqual(["如何判断恢复？"]);
+    expect(a.data.polish.versions[0].version).toBe(1);
+    expect((await send("start",0,0,"","same")).data).toEqual(a.data);
+    expect((await send("refine",1,1,"  ")).status).toBe(400);
+    const refined = await send("refine",1,1,"以错误率为准");
+    expect(refined.status).toBe(200);
+    expect(refined.data.polish.versions[1]).toMatchObject({version:2,baseVersion:1,source:"ai"});
+    expect(refined.data.polish.messages.map((m: any) => m.role)).toEqual(["assistant","user","assistant"]);
+    expect(refined.data.polish.questions).toEqual([]);
+    expect(refined.data.polish.messages[0].questions).toEqual(["如何判断恢复？"]);
+    const edited = await send("edit",2,1,"手动修改后的回答");
+    expect(edited.data.polish.versions[2]).toMatchObject({baseVersion:1,source:"manual"});
+    expect((await send("edit",2,1,"过期编辑")).status).toBe(409);
+    expect((await send("adopt",3,99)).status).toBe(400);
+    expect((await send("adopt",3,3)).data.recommendedAnswer).toBe("手动修改后的回答");
+    const calls = model.calls.filter(c => String(c.purpose) === "polish");
+    expect(calls).toHaveLength(2);
+    expect(calls.map(c => c.conversationId)).toEqual([round.conversationId, round.conversationId]);
+    expect(calls[0]!.requestId).not.toBe(calls[1]!.requestId);
+    expect(JSON.parse(calls[1]!.messages[1]!.content)).toMatchObject({
+      task:"refine_answer", requestId:calls[1]!.requestId, roundId:round.id, topicId,
+      answerId,promptId:prompts[0].id,baseVersion:1,answerText:firstAnswerText
+    });
+    await server.close();
+    servers.delete(server);
+    const restarted = await startWorkspace(dir,model);
+    const saved = (await readReport(restarted,round.id)).report!;
+    expect(saved.questions[0].prompts[0]).toMatchObject({
+      answerText:firstAnswerText,recommendedAnswer:"手动修改后的回答",polish:{revision:4,adoptedVersion:3}
+    });
+    expect(saved.scores).toEqual(report!.scores);
+    expect(saved.summary).toEqual(report!.summary);
+  });
+
+  it("rejects foreign answer ids and misdirected polish output, preserving per-turn isolation", async () => {
+    const model = new ScenarioModel();
+    model.askFollowUp = true;
+    const server = await startWorkspace(await createWorkspace(),model);
+    const resume = await createResume(server);
+    const interview = await createInterview(server,resume.id);
+    let round = await startRound(server,interview.id);
+    for (const text of ["负责稳定性", "先看变更", "观察错误率"]) round = await answerCurrent(server,round,text);
+    await finishRound(server,round.id);
+    const { report } = await waitForReport(server,round.id,"ready");
+    const prompts = report!.questions[0].prompts;
+    const send = (answerId:string) => callJson<any>(server,"POST","/api/rounds/"+round.id+"/report/polish",{
+      action:"start",requestId:nextRequestId("polish"),answerId,revision:0,baseVersion:0
+    });
+    expect((await send("foreign")).status).toBe(400);
+    model.wrongPolishId = true;
+    expect((await send(prompts[0].answerId)).status).toBe(502);
+    model.wrongPolishId = false;
+    expect((await send(prompts[1].answerId)).status).toBe(200);
+    const saved = (await readReport(server,round.id)).report!;
+    expect(saved.questions[0].prompts[0].polish).toBeUndefined();
+    expect(saved.questions[0].prompts[1].polish.revision).toBe(1);
+  });
+
+  it("seeds V1 from a saved recommendation and protects an adopted answer from later analysis", async () => {
+    const model = new ScenarioModel();
+    const server = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(server);
+    const interview = await createInterview(server, resume.id);
+    const { round } = await createCoreRound(server, interview.id);
+    const { report } = await waitForReport(server, round.id, "ready");
+    const { answerId, topicId } = report!.questions[0];
+    const base = "/api/rounds/" + round.id + "/report/";
+    model.reportResolver = () => ({
+      analyses: { [answerId]: { strengths: ["定位明确"], improvements: [], gaps: [] } },
+      recommendations: { [answerId]: "已生成的推荐原稿" }
+    });
+    const analyze = () => callJson<any>(server, "POST", base + "recommendations", {topicId});
+    expect((await analyze()).status).toBe(200);
+    const send = (action:string,revision:number,baseVersion:number) => callJson<any>(server,"POST",base+"polish",{
+      action, revision, baseVersion, requestId:nextRequestId("polish"), answerId, text:"补充我的验证经验"
+    });
+    expect((await send("start",0,0)).data.polish.versions[0].text).toBe("已生成的推荐原稿");
+    const refined = await send("refine",1,1);
+    expect(refined.data.recommendedAnswer).toBe("已生成的推荐原稿");
+    expect((await send("adopt",2,2)).status).toBe(200);
+    expect((await analyze()).data.recommendations[answerId]).toBe(refined.data.polish.versions[1].text);
   });
 
   it("uses saved analysis after a failed rewrite without repeating analysis", async () => {
@@ -1279,6 +1391,26 @@ describe("round reports", () => {
     const recovered = await waitForReport(secondServer, round.id, "ready");
     expect(recovered.report?.roundId).toBe(round.id);
     expect(secondModel.reportCalls).toBe(1);
+  });
+
+  it("cancels an in-flight polish when another instance deletes the round", async () => {
+    const dir = await createWorkspace();
+    const model = new ScenarioModel();
+    model.holdPolish = true;
+    const first = await startWorkspace(dir,model);
+    const resume = await createResume(first);
+    const interview = await createInterview(first,resume.id);
+    const { round } = await createCoreRound(first,interview.id);
+    const { report } = await waitForReport(first,round.id,"ready");
+    const second = await startWorkspace(dir,new ScenarioModel());
+    const path = "/api/rounds/" + round.id;
+    const job = callJson(first,"POST",path + "/report/polish",{
+      requestId:"cancel-polish",answerId:report!.questions[0].answerId,action:"start",revision:0,baseVersion:0
+    });
+    await vi.waitFor(() => expect(model.calls.at(-1)?.purpose).toBe("polish"));
+    expect((await callJson(second,"DELETE",path,{requestId:"remove-polish-round"})).status).toBe(200);
+    const status = await Promise.race([job.then(r => r.status),new Promise(resolve => setTimeout(() => resolve(0),2500))]);
+    expect(status).toBe(409);
   });
 
   it("aborts a held report when a second service deletes its round", async () => {

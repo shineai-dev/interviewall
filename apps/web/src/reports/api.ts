@@ -1,5 +1,7 @@
 import type {
   GenerateReportRequest,
+  PolishRequest,
+  PolishResult,
   ReportPrompt,
   ReportState,
   RoundComparison,
@@ -101,6 +103,19 @@ export function backfillReportScores(
       body: JSON.stringify(input),
       method: "POST",
       signal
+    }
+  );
+}
+
+export function polishReportAnswer(
+  roundId: string,
+  input: PolishRequest
+): Promise<PolishResult> {
+  return requestJson<PolishResult>(
+    `/api/rounds/${encodeURIComponent(roundId)}/report/polish`,
+    {
+      body: JSON.stringify(input),
+      method: "POST"
     }
   );
 }

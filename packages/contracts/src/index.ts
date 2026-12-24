@@ -154,6 +154,7 @@ export type ModelPurpose =
   | "plan"
   | "question"
   | "report"
+  | "polish"
   | "resume";
 
 export interface ModelMessage {
@@ -645,7 +646,47 @@ export interface ReportAnswerAnalysis {
   gaps: string[];
 }
 
+export interface PolishVersion {
+  version: number;
+  text: string;
+  source: "initial" | "ai" | "manual";
+  baseVersion: number | null;
+  createdAt: number;
+}
+
+export interface PolishMessage {
+  questions?: string[];
+  role: "user" | "assistant";
+  text: string;
+  version: number;
+  createdAt: number;
+}
+
+export interface AnswerPolish {
+  lastRequestHash?: string;
+  revision: number;
+  versions: PolishVersion[];
+  messages: PolishMessage[];
+  adoptedVersion: number | null;
+  questions: string[];
+}
+
+export interface PolishRequest {
+  requestId: string;
+  action: "start" | "refine" | "edit" | "adopt";
+  answerId: string;
+  revision: number;
+  baseVersion: number;
+  text?: string;
+}
+
+export interface PolishResult {
+  polish: AnswerPolish;
+  recommendedAnswer?: string;
+}
+
 export interface ReportPrompt {
+  polish?: AnswerPolish;
   score?: number | null;
   dimensions?: ReportDimensionScore[];
   analysis?: ReportAnswerAnalysis;

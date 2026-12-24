@@ -3020,24 +3020,28 @@ export class RoundStore {
     });
   }
 
-  private async callModel(job: JobRow, round: RoundRow): Promise<string> {
-    if (job.token === null) {
-      throw new ModelOutputError("Generation job token is missing");
-    }
-    const messages = this.buildModelMessages(job, round);
+  sessionId(roundId: string, fallback: string): string {
     // Route changes have their own audit IDs. Keep a single SDK history even
     // when resuming a pre-migration round which has already changed routes.
     const originalRoute = this.database.connection.prepare(`
       SELECT previous_conversation_id FROM round_route_changes
       WHERE owner_id = ? AND round_id = ?
       ORDER BY rowid LIMIT 1
-    `).get(this.ownerId, round.id);
+    `).get(this.ownerId, roundId);
+    return originalRoute ? String(originalRoute.previous_conversation_id) : fallback;
+  }
+
+  private async callModel(job: JobRow, round: RoundRow): Promise<string> {
+    if (job.token === null) {
+      throw new ModelOutputError("Generation job token is missing");
+    }
+    const messages = this.buildModelMessages(job, round);
     const request: ModelCompletionRequest = {
       route: {
         connectionId: round.route_connection_id,
         model: round.route_model
       },
-      conversationId: originalRoute ? String(originalRoute.previous_conversation_id) : round.conversation_id,
+      conversationId: this.sessionId(round.id, round.conversation_id),
       // A rejected model response is already a completed turn to the SDK.
       requestId: `${job.request_id}:${job.attempt}`,
       purpose: this.isOpeningGeneration(round) ? "intro" : job.stage,

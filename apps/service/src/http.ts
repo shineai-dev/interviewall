@@ -40,6 +40,7 @@ import {
 } from "../../../packages/contracts/src/index.js";
 import type { LocalDatabase } from "./db.js";
 import { SpeechError, type SpeechConnections } from "./speech-connections.js";
+import { validateSpeechAudio } from "./speech-audio.js";
 import {
   InterviewServiceError,
   type InterviewStore
@@ -562,6 +563,25 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
         } else if (path === "order") {
           assertMethod(request, "PUT");
           payload = context.speech.order(readJsonObject(body));
+        } else if (path === "transcribe") {
+          assertMethod(request, "POST");
+          const validated = validateSpeechAudio(
+            body,
+            headerValue(request, "content-type")
+          );
+          if (!validated.ok) {
+            throw new ApiRequestError(
+              validated.status,
+              validated.code,
+              validated.message
+            );
+          }
+          const result = await context.speech.transcribe(
+            body,
+            validated.mime,
+            controller.signal
+          );
+          payload = { text: result.value };
         } else if (path === "synthesize" || path === "test") {
           assertMethod(request, "POST");
           const input = readJsonObject(body);
@@ -1084,7 +1104,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
     }
 
     const roundMatch = requestUrl.pathname.match(
-      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route|\/report|\/report\/scores|\/report\/recommendations|\/retest))?$/
+      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route|\/report|\/report\/polish|\/report\/scores|\/report\/recommendations|\/retest))?$/
     );
     if (roundMatch) {
       const roundId = decodePathSegment(roundMatch[1]!);
@@ -1159,6 +1179,12 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
           return true;
         }
         assertMethod(request, "POST");
+        if (controlAction === "/report/polish") {
+          const input = readJsonObject(body);
+          const result = await withServiceErrorsAsync(() => context.reports.polish(roundId, input));
+          sendJson(response, 200, result);
+          return true;
+        }
         if (controlAction === "/report/scores") {
           const { topicId } = readJsonObject(body);
           const state = await withServiceErrorsAsync(() => context.reports.scoreTopic(roundId, topicId));

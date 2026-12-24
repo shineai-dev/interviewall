@@ -131,9 +131,10 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
       ).pathname;
       const maxBodyBytes =
         request.method?.toUpperCase() === "POST" &&
-        /^\/api\/rounds\/[^/]+\/prompts\/[^/]+\/recordings$/.test(
-          requestPath
-        )
+        (requestPath === "/api/speech/transcribe" ||
+          /^\/api\/rounds\/[^/]+\/prompts\/[^/]+\/recordings$/.test(
+            requestPath
+          ))
           ? MAX_AUDIO_BYTES + 64 * 1024
           : undefined;
       const body = await readRequestBody(request, maxBodyBytes);

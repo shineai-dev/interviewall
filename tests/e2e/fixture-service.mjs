@@ -39,6 +39,18 @@ const modelGateway = {
     ) {
       throw new Error("Synthetic route failure");
     }
+    if (input.purpose === "polish") {
+      const initial = payload.task === "start_answer";
+      if (!payload.requestId || !payload.topicId || !payload.promptId || !payload.roundId || !payload.answerId) {
+        throw new Error("Missing polish identifiers");
+      }
+      return JSON.stringify({
+        answerId: payload.answerId,
+        answer: initial ? "我会先检查变更记录。" : "我会对照变更前后的错误率，再观察十分钟确认恢复。",
+        reply: initial ? "先确认你的恢复验证方法。" : "已根据你的补充更新验证步骤。",
+        questions: initial ? ["恢复指标观察多久？"] : []
+      });
+    }
     if (payload.task === "answer_scores") {
       return JSON.stringify({
         answerScores: payload.prompts.filter(p => p.answerId).map(p => ({

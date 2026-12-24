@@ -491,6 +491,76 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   ).toBeVisible();
 });
 
+test("polishes a single answer and adopts an edited version without rescoring", async ({ page, request }) => {
+  await configureRoute(request);
+  const resume = await request.post(baseURL + "/api/resumes", { data: {
+    markdown: "# 合成候选人\n\n- 容量治理", name: "打磨演示", requestId: "e2e-polishing"
+  }});
+  expect(resume.status()).toBe(201);
+  await page.goto(baseURL + "/#/resumes");
+  await page.getByRole("button", { name: "开始模拟" }).click();
+  await page.getByLabel("目标岗位").fill("打磨 SRE");
+  await page.getByRole("button", { name: "开始面试" }).click();
+  await page.getByLabel("回答").fill("负责稳定性和可观测性。");
+  await page.getByRole("button", { name: "提交回答" }).click();
+  await expect(page.getByTestId("interview-question")).toContainText("容量治理");
+  await completeFirstTopic(page);
+  await finishRound(page);
+  await page.getByRole("tab", { name: "逐题" }).click();
+  const turn = page.getByRole("article", { name: "容量治理" });
+  const reportUrl = baseURL + "/api/rounds/" + page.url().split("/rounds/")[1]!.split("/")[0] + "/report";
+  const before = (await (await request.get(reportUrl)).json()).report;
+  await page.getByRole("tab", { name: "回答打磨" }).click();
+  await page.getByRole("button", { name: "开始打磨" }).click();
+  await expect(page.getByText("恢复指标观察多久？").first()).toBeVisible();
+  const editor = page.getByLabel("打磨版本内容");
+  const reply = page.getByLabel("补充说明或修改要求");
+  await expect(editor).toHaveValue("我会先检查变更记录。");
+  await page.route("**/speech/transcribe", route => route.fulfill({
+    json: {text:"错误率连续观察十分钟"}
+  }));
+  await page.getByRole("button", {name:"开始语音输入"}).click();
+  const stop = page.getByRole("button", {name:"停止录音"});
+  await expect(stop).toBeEnabled();
+  await expect(stop.locator(".polish-voice__timer")).toHaveText(/00:0[1-9]/);
+  await stop.click();
+  await expect(reply).toHaveValue(/错误率连续观察十分钟/);
+  await reply.fill("对比错误率，连续观察十分钟");
+  await page.getByRole("button", {name:"追问 1"}).click();
+  await expect(editor).toHaveCount(0);
+  await page.getByRole("button", {name:"主问题",exact:true}).click();
+  await expect(reply).toHaveValue("对比错误率，连续观察十分钟");
+  await page.getByRole("button", {name:"发送补充/要求"}).click();
+  await expect(editor).toHaveValue(/再观察十分钟确认恢复/);
+  await expect(page.locator(".answer-polish .diff-panel")).toContainText("检查变更记录");
+  const panel = page.locator(".answer-polish");
+  await expect.poll(() => panel.locator(".answer-polish__editor-head").evaluate(el => el.clientHeight)).toBeLessThan(120);
+  await page.setViewportSize({width:390,height:844});
+  await expect.poll(() => panel.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await page.setViewportSize({width:1440,height:900});
+  await editor.fill("我会先对照变更前后的错误率，并观察十分钟。");
+  await expect(page.getByRole("button", {name:"采用版本"})).toBeDisabled();
+  await page.getByRole("button", {name:"保存修改"}).click();
+  await expect(page.getByRole("button", {name:"选择版本 V3"})).toBeVisible();
+  await page.getByRole("button", {name:"选择版本 V1"}).click();
+  await expect(editor).toHaveValue("我会先检查变更记录。");
+  await expect(page.getByLabel("对比基准版本")).toHaveValue("2");
+  await page.getByRole("button", {name:"选择版本 V2"}).click();
+  await expect(editor).toHaveValue("我会对照变更前后的错误率，再观察十分钟确认恢复。");
+  await page.getByRole("button", {name:"选择版本 V3"}).click();
+  const adoption = page.waitForResponse(r => r.url().endsWith("/report/polish") && r.request().postDataJSON().action === "adopt");
+  await page.getByRole("button", {name:"采用版本"}).click();
+  expect((await adoption).status()).toBe(200);
+  await page.reload();
+  await page.getByRole("tab", { name: "逐题" }).click();
+  await expect(turn).toContainText("我会先对照变更前后的错误率，并观察十分钟。");
+  await expect(turn).toContainText(FIRST_TOPIC_ANSWER);
+  const after = (await (await request.get(reportUrl)).json()).report;
+  expect(after.summary).toEqual(before.summary);
+  expect(after.questions[0].prompts[0].polish.adoptedVersion).toBe(3);
+  expect(after.questions[0].prompts[1].polish).toBeUndefined();
+});
+
 test("keeps a failed report on the ended round and retries it", async ({
   page,
   request

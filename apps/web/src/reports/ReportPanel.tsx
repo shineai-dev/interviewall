@@ -17,6 +17,7 @@ import {
 
 import type {
   InterviewReport,
+  PolishResult,
   ProviderSettings,
   ReportAnswerAnalysis,
   ReportDimensionScore,
@@ -34,6 +35,10 @@ import {
   type PendingMutation
 } from "../resumes/pending.js";
 import { OptimizationEditor } from "../resumes/OptimizationEditor.js";
+import {
+  AnswerPolishPanel,
+  type AnswerPolishWorkspace
+} from "./AnswerPolishPanel.js";
 import {
   backfillReportScores,
   generateReport,
@@ -235,6 +240,25 @@ function mergeReportState(
       const next = { ...prompt };
       let promptChanged = false;
       if (
+        previousPrompt.polish !== undefined &&
+        (next.polish === undefined ||
+          next.polish.revision < previousPrompt.polish.revision)
+      ) {
+        next.polish = previousPrompt.polish;
+        promptChanged = true;
+      }
+      const adoptedPolish = promptHasPolishAdoption(next);
+      const adoptedAnswer = adoptedPolish
+        ? promptRecommendedAnswer(next)
+        : "";
+      if (
+        adoptedAnswer !== "" &&
+        next.recommendedAnswer !== adoptedAnswer
+      ) {
+        next.recommendedAnswer = adoptedAnswer;
+        promptChanged = true;
+      }
+      if (
         next.analysis === undefined &&
         previousPrompt.analysis !== undefined
       ) {
@@ -242,6 +266,7 @@ function mergeReportState(
         promptChanged = true;
       }
       if (
+        !adoptedPolish &&
         next.recommendedAnswer === undefined &&
         previousPrompt.recommendedAnswer !== undefined
       ) {
@@ -385,8 +410,33 @@ function answerElementId(answerId: string): string {
 function promptRecommendedAnswer(
   prompt: ReportPrompt
 ): string {
+  const adoptedVersion = prompt.polish?.adoptedVersion;
+  if (typeof adoptedVersion === "number") {
+    const adopted = prompt.polish?.versions.find(
+      (version) => version.version === adoptedVersion
+    );
+    if (adopted?.text.trim()) {
+      return adopted.text.trim();
+    }
+  }
   const value = prompt.recommendedAnswer;
   return typeof value === "string" ? value.trim() : "";
+}
+
+function promptHasPolishAdoption(prompt: ReportPrompt): boolean {
+  return typeof prompt.polish?.adoptedVersion === "number";
+}
+
+function promptRecommendationReady(prompt: ReportPrompt): boolean {
+  return (
+    prompt.recommendationBasedOnAnalysis === true ||
+    promptHasPolishAdoption(prompt)
+  );
+}
+
+function questionReadyForPolish(question: ReportQuestion): boolean {
+  const prompts = questionPrompts(question);
+  return prompts.length > 0 && prompts.every(promptIsAnswered);
 }
 
 function isReportEvidence(value: unknown): value is ReportEvidence {
@@ -436,6 +486,19 @@ function recommendationRequestKey(roundId: string, topicId: string): string {
   return `${roundId}\n${topicId}`;
 }
 
+function polishModeKey(roundId: string, topicId: string): string {
+  return `${roundId}\n${topicId}`;
+}
+
+function polishWorkspaceKey(
+  roundId: string,
+  topicId: string,
+  promptId: string,
+  answerId: string
+): string {
+  return `${roundId}\n${topicId}\n${promptId}\n${answerId}`;
+}
+
 function withPromptBackfill(
   report: InterviewReport,
   topicId: string,
@@ -455,8 +518,10 @@ function withPromptBackfill(
       const recommendation = recommendations[prompt.answerId]?.trim() ?? "";
       const analysis = analyses[prompt.answerId];
       const needsRecommendation =
+        !promptHasPolishAdoption(prompt) &&
         recommendation !== "" &&
-        (promptRecommendedAnswer(prompt) !== recommendation || !prompt.recommendationBasedOnAnalysis);
+        (promptRecommendedAnswer(prompt) !== recommendation ||
+          !promptRecommendationReady(prompt));
       const needsAnalysis =
         analysis !== undefined && prompt.analysis === undefined;
       if (!needsRecommendation && !needsAnalysis) {
@@ -919,7 +984,7 @@ export function QuestionReport({
   );
   const missingPromptDetails = rawAnsweredPrompts.some(
     (prompt) =>
-      prompt.recommendationBasedOnAnalysis !== true ||
+      !promptRecommendationReady(prompt) ||
       promptRecommendedAnswer(prompt) === "" ||
       prompt.analysis === undefined
   );
@@ -1333,6 +1398,10 @@ export function ReportPanel({
     Record<string, RecommendationRequestState>
   >({});
   const recommendationInFlight = useRef(new Set<string>());
+  const [polishModes, setPolishModes] = useState<Record<string, boolean>>({});
+  const [polishWorkspaces, setPolishWorkspaces] = useState<
+    Record<string, AnswerPolishWorkspace>
+  >({});
   const [introActiveKey, setIntroActiveKey] = useState("");
   const [introActivation, setIntroActivation] = useState<{
     answerId: string;
@@ -1903,6 +1972,37 @@ export function ReportPanel({
       : activeView !== null && questionViewExists(activeQuestion, activeView)
         ? activeView
         : defaultQuestionView(activeQuestion);
+  const activePolishPrompt =
+    activeQuestion !== null && questionReadyForPolish(activeQuestion)
+      ? effectiveActiveView.kind === "prompt"
+        ? questionPrompts(activeQuestion).find(
+            (prompt) => prompt.id === effectiveActiveView.promptId
+          ) ?? mainPrompt(activeQuestion)
+        : mainPrompt(activeQuestion)
+      : null;
+  const activePolishModeKey = activeQuestion
+    ? polishModeKey(round.id, activeQuestion.topicId)
+    : "";
+  const activePolishAnswerId = activePolishPrompt?.answerId ?? "";
+  const activePolishWorkspaceKey =
+    activeQuestion !== null &&
+    activePolishPrompt !== null &&
+    activePolishAnswerId !== ""
+      ? polishWorkspaceKey(
+          round.id,
+          activeQuestion.topicId,
+          activePolishPrompt.id,
+          activePolishAnswerId
+        )
+      : "";
+  const activePolishDraft = activePolishWorkspaceKey
+    ? polishWorkspaces[activePolishWorkspaceKey]
+    : undefined;
+  const showPolishMode =
+    activeQuestion !== null &&
+    activePolishPrompt !== null &&
+    activePolishAnswerId !== "" &&
+    polishModes[activePolishModeKey] === true;
   const recommendationLoading = Object.values(recommendationRequests).some(
     (request) => request.status === "loading"
   );
@@ -1986,6 +2086,99 @@ export function ReportPanel({
     }
     event.preventDefault();
     selectQuestion(nextIndex);
+  }
+
+  function setQuestionPolishMode(
+    roundId: string,
+    topicId: string,
+    enabled: boolean
+  ): void {
+    const key = polishModeKey(roundId, topicId);
+    setPolishModes((current) =>
+      current[key] === enabled
+        ? current
+        : {
+            ...current,
+            [key]: enabled
+          }
+    );
+  }
+
+  function updateQuestionPolishWorkspace(
+    key: string,
+    draft: AnswerPolishWorkspace
+  ): void {
+    setPolishWorkspaces((current) => ({
+      ...current,
+      [key]: draft
+    }));
+  }
+
+  function applyPolishResult(
+    roundId: string,
+    topicId: string,
+    promptId: string,
+    answerId: string,
+    result: PolishResult
+  ): void {
+    setState((current) => {
+      if (
+        current.status !== "loaded" ||
+        current.value.roundId !== roundId ||
+        current.value.report === null
+      ) {
+        return current;
+      }
+      let matched = false;
+      const questions = current.value.report.questions.map((question) => {
+        if (question.topicId !== topicId) {
+          return question;
+        }
+        let questionChanged = false;
+        const prompts = question.prompts.map((prompt) => {
+          if (prompt.id !== promptId || prompt.answerId !== answerId) {
+            return prompt;
+          }
+          matched = true;
+          questionChanged = true;
+          const next = {
+            ...prompt,
+            polish: result.polish
+          };
+          if (typeof result.recommendedAnswer === "string") {
+            next.recommendedAnswer = result.recommendedAnswer;
+          } else if (typeof result.polish.adoptedVersion === "number") {
+            const adopted = result.polish.versions.find(
+              (version) =>
+                version.version === result.polish.adoptedVersion
+            );
+            if (adopted?.text) {
+              next.recommendedAnswer = adopted.text;
+            }
+          }
+          return next;
+        });
+        return questionChanged
+          ? {
+              ...question,
+              prompts
+            }
+          : question;
+      });
+      if (!matched) {
+        return current;
+      }
+      return {
+        status: "loaded",
+        value: {
+          ...current.value,
+          report: {
+            ...current.value.report,
+            questions
+          }
+        }
+      };
+    });
   }
 
   return (
@@ -2453,35 +2646,156 @@ export function ReportPanel({
                       id="report-question-panel"
                       role="tabpanel"
                     >
-                      <QuestionReport
-                        actionsDisabled={scoringTopicId !== null}
-                        activeView={effectiveActiveView}
-                        answers={round.answers}
-                        key={activeQuestion.topicId}
-                        onBackfillScores={() =>
-                          void fillReportScores(activeQuestion.topicId)
+                      {activePolishPrompt && activePolishAnswerId ? (
+                        <div className="report-answer-viewbar">
+                          <div
+                            aria-label="回答视图"
+                            className="report-answer-viewtabs"
+                            role="tablist"
+                          >
+                            <button
+                              aria-controls={`report-answer-workspace-${activeQuestion.topicId}`}
+                              aria-selected={!showPolishMode}
+                              className={
+                                showPolishMode
+                                  ? "report-answer-viewtab"
+                                  : "report-answer-viewtab report-answer-viewtab--active"
+                              }
+                              id={`report-answer-review-${activeQuestion.topicId}`}
+                              role="tab"
+                              type="button"
+                              onClick={() =>
+                                setQuestionPolishMode(
+                                  round.id,
+                                  activeQuestion.topicId,
+                                  false
+                                )
+                              }
+                            >
+                              回答复盘
+                            </button>
+                            <button
+                              aria-controls={`report-answer-workspace-${activeQuestion.topicId}`}
+                              aria-selected={showPolishMode}
+                              className={
+                                showPolishMode
+                                  ? "report-answer-viewtab report-answer-viewtab--active"
+                                  : "report-answer-viewtab"
+                              }
+                              id={`report-answer-polish-${activeQuestion.topicId}`}
+                              role="tab"
+                              type="button"
+                              onClick={() =>
+                                setQuestionPolishMode(
+                                  round.id,
+                                  activeQuestion.topicId,
+                                  true
+                                )
+                              }
+                            >
+                              回答打磨
+                            </button>
+                          </div>
+                          {!showPolishMode ? (
+                            <button
+                              aria-label="继续打磨"
+                              className="report-continue-polish"
+                              type="button"
+                              onClick={() =>
+                                setQuestionPolishMode(
+                                  round.id,
+                                  activeQuestion.topicId,
+                                  true
+                                )
+                              }
+                            >
+                              <Sparkles aria-hidden="true" size={14} />
+                              继续打磨
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      <div
+                        aria-labelledby={
+                          activePolishPrompt && activePolishAnswerId
+                            ? showPolishMode
+                              ? `report-answer-polish-${activeQuestion.topicId}`
+                              : `report-answer-review-${activeQuestion.topicId}`
+                            : undefined
                         }
-                        onSelectView={setActiveView}
-                        recommendationRequest={
-                          recommendationRequests[
-                            recommendationRequestKey(
-                              round.id,
-                              activeQuestion.topicId
-                            )
-                          ]
+                        className="report-answer-workspace"
+                        id={`report-answer-workspace-${activeQuestion.topicId}`}
+                        role={
+                          activePolishPrompt && activePolishAnswerId
+                            ? "tabpanel"
+                            : undefined
                         }
-                        question={activeQuestion}
-                        scoreError={scoreErrors[activeQuestion.topicId]}
-                        scoring={scoringTopicId === activeQuestion.topicId}
-                        scoringDisabled={
-                          scoringTopicId !== null || recommendationLoading
-                        }
-                        onGenerateRecommendations={() =>
-                          void generateQuestionRecommendations(
-                            activeQuestion.topicId
-                          )
-                        }
-                      />
+                      >
+                        {showPolishMode &&
+                        activePolishPrompt &&
+                        activePolishAnswerId ? (
+                          <AnswerPolishPanel
+                            answerId={activePolishAnswerId}
+                            disabled={
+                              scoringTopicId === activeQuestion.topicId
+                            }
+                            draft={activePolishDraft}
+                            key={activePolishWorkspaceKey}
+                            polish={activePolishPrompt.polish}
+                            prompt={activePolishPrompt}
+                            questionTitle={activeQuestion.title}
+                            roundId={round.id}
+                            topicId={activeQuestion.topicId}
+                            onDraftChange={(draft) =>
+                              updateQuestionPolishWorkspace(
+                                activePolishWorkspaceKey,
+                                draft
+                              )
+                            }
+                            onPolishResult={(result) =>
+                              applyPolishResult(
+                                round.id,
+                                activeQuestion.topicId,
+                                activePolishPrompt.id,
+                                activePolishAnswerId,
+                                result
+                              )
+                            }
+                          />
+                        ) : (
+                          <QuestionReport
+                            actionsDisabled={scoringTopicId !== null}
+                            activeView={effectiveActiveView}
+                            answers={round.answers}
+                            key={activeQuestion.topicId}
+                            onBackfillScores={() =>
+                              void fillReportScores(activeQuestion.topicId)
+                            }
+                            onSelectView={setActiveView}
+                            recommendationRequest={
+                              recommendationRequests[
+                                recommendationRequestKey(
+                                  round.id,
+                                  activeQuestion.topicId
+                                )
+                              ]
+                            }
+                            question={activeQuestion}
+                            scoreError={scoreErrors[activeQuestion.topicId]}
+                            scoring={
+                              scoringTopicId === activeQuestion.topicId
+                            }
+                            scoringDisabled={
+                              scoringTopicId !== null || recommendationLoading
+                            }
+                            onGenerateRecommendations={() =>
+                              void generateQuestionRecommendations(
+                                activeQuestion.topicId
+                              )
+                            }
+                          />
+                        )}
+                      </div>
                     </div>
                   </>
                 ) : (

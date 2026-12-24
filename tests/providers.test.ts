@@ -1308,6 +1308,18 @@ describe("model transport integration", () => {
       expect(JSON.stringify(turns[1])).toContain("NEW_EVIDENCE");
       expect(JSON.stringify(turns[1])).not.toContain("ORIGINAL_ANSWER");
       expect(JSON.stringify(turns[1])).not.toContain("LOCKED_RESUME");
+      await second.complete({
+        conversationId: "ongoing-round", requestId: "polish-unique",
+        route: {connectionId: "ongoing", model: "fixture-codex"},
+        purpose: "polish",
+        messages: [{role: "user", content: JSON.stringify({
+          task: "refine_answer", answerId: "specific_turn", answerText: "ORIGINAL_ANSWER"
+        })}]
+      }, new AbortController().signal);
+      const polishTurn = (await readProtocolLog(logPath)).filter(row => row.method === "turn/start").at(-1);
+      expect(polishTurn?.params?.threadId).toBe(turns[1]?.params?.threadId);
+      expect(JSON.stringify(polishTurn)).toContain("specific_turn");
+      expect(JSON.stringify(polishTurn)).toContain("ORIGINAL_ANSWER");
       await second.deleteSession("ongoing-round");
       await expect(send(second, ["STALE_JOB"])).rejects.toThrow("MODEL_SESSION_DELETED");
     } finally {
@@ -1398,7 +1410,7 @@ describe("model transport integration", () => {
     }
   });
 
-  it("allows five minutes for reports through CodeBuddy but keeps short question deadlines", async () => {
+  it.each(["report", "polish", "question"] as const)("uses the correct CodeBuddy deadline for %s", async purpose => {
     const dataDir = await createWorkspace();
     const settings = await openProviderSettings({ dataDir, vault: new MemoryCredentialVault() });
     await settings.saveConnection("slow-report", {
@@ -1409,20 +1421,18 @@ describe("model transport integration", () => {
     });
     const timers = vi.spyOn(globalThis, "setTimeout");
     try {
-      for (const purpose of ["report", "question"] as const) {
-        timers.mockClear();
-        await gateway.complete({
-          conversationId: "deadline-" + purpose, purpose,
-          messages: [{role: "user", content: "synthetic"}],
-          requestId: purpose + ":1", route: {connectionId: "slow-report", model: "fixture-agent"}
-        }, new AbortController().signal);
-        const delays = timers.mock.calls.map(call => call[1]);
-        expect(delays).toContain(purpose === "report" ? 300_000 : 85_000);
-        if (purpose === "report") {
-          expect(delays).toContain(315_000);
-          expect(delays).not.toContain(90_000);
-          expect(delays).not.toContain(85_000);
-        }
+      timers.mockClear();
+      await gateway.complete({
+        conversationId: "deadline-" + purpose, purpose,
+        messages: [{role: "user", content: "synthetic"}],
+        requestId: purpose + ":1", route: {connectionId: "slow-report", model: "fixture-agent"}
+      }, new AbortController().signal);
+      const delays = timers.mock.calls.map(call => call[1]);
+      expect(delays).toContain(purpose === "question" ? 85_000 : 300_000);
+      if (purpose !== "question") {
+        expect(delays).toContain(315_000);
+        expect(delays).not.toContain(90_000);
+        expect(delays).not.toContain(85_000);
       }
     } finally {
       timers.mockRestore();

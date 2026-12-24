@@ -1,19 +1,120 @@
 import { CallLog } from "../apps/service/src/diagnostics.js";
 import { DatabaseSync } from "node:sqlite";
+import { request as httpRequest } from "node:http";
 import { expect, test, vi } from "vitest";
 import { MemoryCredentialVault } from "../apps/service/src/providers.js";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { ServerSpeechVault } from "../apps/service/src/speech-vault.js";
 import { SpeechConnections } from "../apps/service/src/speech-connections.js";
+import {
+  MAX_SPEECH_AUDIO_BYTES,
+  validateSpeechAudio
+} from "../apps/service/src/speech-audio.js";
 import { CloudSpeechError } from "../apps/service/src/cloud-speech.js";
 import { migrateDatabase } from "../apps/service/src/schema.js";
 import { runInTransaction } from "../apps/service/src/db.js";
+import { startServer } from "../apps/service/src/server.js";
+import {
+  PolishVoiceButton,
+  polishVoiceAudioError,
+  requestPolishTranscript
+} from "../apps/web/src/reports/PolishVoiceButton.js";
 import type {
   SaveVoiceSettingsRequest
 } from "../packages/contracts/src/index.js";
+
+interface SpeechHttpResponse {
+  status: number;
+  body: Buffer;
+}
+
+function syntheticWav(durationMs = 400): Buffer {
+  const sampleRate = 16_000;
+  const sampleCount = Math.round((sampleRate * durationMs) / 1_000);
+  const dataSize = sampleCount * 2;
+  const buffer = Buffer.alloc(44 + dataSize);
+  buffer.write("RIFF", 0, "ascii");
+  buffer.writeUInt32LE(36 + dataSize, 4);
+  buffer.write("WAVE", 8, "ascii");
+  buffer.write("fmt ", 12, "ascii");
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(sampleRate, 24);
+  buffer.writeUInt32LE(sampleRate * 2, 28);
+  buffer.writeUInt16LE(2, 32);
+  buffer.writeUInt16LE(16, 34);
+  buffer.write("data", 36, "ascii");
+  buffer.writeUInt32LE(dataSize, 40);
+  for (let index = 0; index < sampleCount; index += 1) {
+    const sample = Math.round(
+      Math.sin((2 * Math.PI * 440 * index) / sampleRate) * 2_000
+    );
+    buffer.writeInt16LE(sample, 44 + index * 2);
+  }
+  return buffer;
+}
+
+function speechHttpRequest(
+  port: number,
+  input: {
+    method?: string;
+    path: string;
+    body?: Buffer | string;
+    headers?: Record<string, string>;
+  }
+): Promise<SpeechHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        method: input.method ?? "GET",
+        path: input.path,
+        headers: input.headers
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () => {
+          resolve({
+            status: response.statusCode ?? 0,
+            body: Buffer.concat(chunks)
+          });
+        });
+      }
+    );
+    request.once("error", reject);
+    request.end(input.body);
+  });
+}
+
+async function speechJson(
+  port: number,
+  input: {
+    method?: string;
+    path: string;
+    body?: unknown;
+  }
+): Promise<{ status: number; data: any }> {
+  const response = await speechHttpRequest(port, {
+    ...input,
+    body: input.body === undefined ? undefined : JSON.stringify(input.body),
+    headers:
+      input.body === undefined
+        ? undefined
+        : { "Content-Type": "application/json" }
+  });
+  return {
+    status: response.status,
+    data: JSON.parse(response.body.toString("utf8"))
+  };
+}
 
 test("cloud speech persists independent order, hides keys and respects explicit fallback", async () => {
   const connection = new DatabaseSync(":memory:");
@@ -550,5 +651,263 @@ test("server credential survives restart and detects a wrong host key", async ()
     expect(await vault.read(reference)).toBeUndefined();
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("direct speech transcription follows fallback rules without creating voice drafts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "interviewall-direct-speech-"));
+  const server = await startServer({
+    credentialVault: new MemoryCredentialVault(),
+    dataDir: directory,
+    port: 0
+  });
+  const port = server.address.port;
+  let upstream: ReturnType<typeof vi.spyOn> | undefined;
+  try {
+    const initial = await speechJson(port, {
+      path: "/api/speech/settings"
+    });
+    const local = initial.data.asr.connections.find(
+      (item: { kind: string }) => item.kind === "local"
+    );
+    expect(
+      (
+        await speechJson(port, {
+          body: {
+            category: "asr",
+            enabled: false,
+            id: local.id,
+            kind: "local",
+            name: local.name
+          },
+          method: "POST",
+          path: "/api/speech/connections"
+        })
+      ).status
+    ).toBe(200);
+    for (const name of ["主转写", "备用转写"]) {
+      expect(
+        (
+          await speechJson(port, {
+            body: {
+              category: "asr",
+              credentials: { apiKey: "synthetic" },
+              enabled: true,
+              kind: "groq",
+              name
+            },
+            method: "POST",
+            path: "/api/speech/connections"
+          })
+        ).status
+      ).toBe(200);
+    }
+    const configured = await speechJson(port, {
+      path: "/api/speech/settings"
+    });
+    expect(
+      (
+        await speechJson(port, {
+          body: {
+            category: "asr",
+            fallback: true,
+            ids: configured.data.asr.connections.map(
+              (item: { id: string }) => item.id
+            )
+          },
+          method: "PUT",
+          path: "/api/speech/order"
+        })
+      ).status
+    ).toBe(200);
+
+    upstream = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ text: "合成转写，可直接编辑。" }));
+
+    const audio = syntheticWav(2_100);
+    expect(audio.length).toBeGreaterThan(64 * 1024);
+    const response = await speechHttpRequest(port, {
+      body: audio,
+      headers: { "Content-Type": "audio/wav" },
+      method: "POST",
+      path: "/api/speech/transcribe"
+    });
+    expect(response.status, response.body.toString("utf8")).toBe(200);
+    expect(JSON.parse(response.body.toString("utf8"))).toMatchObject({
+      text: "合成转写，可直接编辑。"
+    });
+    expect(upstream).toHaveBeenCalledTimes(2);
+
+    const unsupported = await speechHttpRequest(port, {
+      body: Buffer.from("synthetic"),
+      headers: { "Content-Type": "text/plain" },
+      method: "POST",
+      path: "/api/speech/transcribe"
+    });
+    expect(unsupported.status).toBe(415);
+    expect(JSON.parse(unsupported.body.toString("utf8")).error.message).toBe(
+      "不支持的录音格式，请重新录制。"
+    );
+
+    const corrupt = await speechHttpRequest(port, {
+      body: Buffer.from("not a wav fixture"),
+      headers: { "Content-Type": "audio/wav" },
+      method: "POST",
+      path: "/api/speech/transcribe"
+    });
+    expect(corrupt.status).toBe(415);
+    expect(JSON.parse(corrupt.body.toString("utf8")).error.message).toBe(
+      "录音内容与声明的格式不匹配，请重新录制。"
+    );
+
+    const empty = await speechHttpRequest(port, {
+      body: Buffer.alloc(0),
+      headers: { "Content-Type": "audio/wav" },
+      method: "POST",
+      path: "/api/speech/transcribe"
+    });
+    expect(empty.status).toBe(413);
+    expect(JSON.parse(empty.body.toString("utf8")).error.message).toBe(
+      "录音内容为空，请重新录制。"
+    );
+    expect(upstream).toHaveBeenCalledTimes(2);
+  } finally {
+    upstream?.mockRestore();
+    await server.close();
+  }
+
+  try {
+    const database = new DatabaseSync(join(directory, "interviewall.sqlite"));
+    try {
+      expect(
+        database.prepare("SELECT COUNT(*) AS count FROM voice_drafts").get()
+      ).toEqual({ count: 0 });
+    } finally {
+      database.close();
+    }
+    const audioFiles = await readdir(join(directory, "voice-audio")).catch(
+      () => []
+    );
+    expect(audioFiles).toEqual([]);
+  } finally {
+    await rm(directory, { force: true, recursive: true });
+  }
+});
+
+test("speech audio validation enforces the original limits with Chinese errors", () => {
+  expect(validateSpeechAudio(Buffer.alloc(0), "audio/wav")).toEqual({
+    code: "INVALID_VOICE_INPUT",
+    message: "录音内容为空，请重新录制。",
+    ok: false,
+    status: 413
+  });
+  expect(
+    validateSpeechAudio(
+      Buffer.alloc(MAX_SPEECH_AUDIO_BYTES + 1),
+      "audio/wav"
+    )
+  ).toEqual({
+    code: "INVALID_VOICE_INPUT",
+    message: "录音文件超过 25 MB，请缩短后重试。",
+    ok: false,
+    status: 413
+  });
+  expect(validateSpeechAudio(Buffer.from("text"), "text/plain")).toEqual({
+    code: "VOICE_FORMAT_UNSUPPORTED",
+    message: "不支持的录音格式，请重新录制。",
+    ok: false,
+    status: 415
+  });
+  expect(validateSpeechAudio(Buffer.from("bad wav"), "audio/wav")).toEqual({
+    code: "VOICE_FORMAT_UNSUPPORTED",
+    message: "录音内容与声明的格式不匹配，请重新录制。",
+    ok: false,
+    status: 415
+  });
+  expect(validateSpeechAudio(syntheticWav(), "audio/wav;codecs=pcm")).toEqual({
+    mime: "audio/wav",
+    ok: true
+  });
+});
+
+test("PolishVoiceButton exposes an accessible recording control and honors disabled", () => {
+  const markup = renderToStaticMarkup(
+    createElement(PolishVoiceButton, {
+      disabled: false,
+      onTranscript: () => undefined
+    })
+  );
+  expect(markup).toContain('aria-label="开始语音输入"');
+  expect(markup).toContain("语音输入");
+  expect(markup).not.toMatch(/<button[^>]*disabled=""/);
+
+  const disabledMarkup = renderToStaticMarkup(
+    createElement(PolishVoiceButton, {
+      disabled: true,
+      onTranscript: () => undefined
+    })
+  );
+  expect(disabledMarkup).toMatch(
+    /<button[^>]*disabled=""[^>]*aria-label="开始语音输入"|<button[^>]*aria-label="开始语音输入"[^>]*disabled=""/
+  );
+});
+
+test("PolishVoiceButton rejects empty, oversized and unsupported audio before upload", () => {
+  expect(
+    polishVoiceAudioError(new Blob([], { type: "audio/wav" }))
+  ).toContain("未捕获到有效音频");
+  expect(
+    polishVoiceAudioError(
+      new Blob([new Uint8Array(25 * 1024 * 1024 + 1)], {
+        type: "audio/webm"
+      })
+    )
+  ).toContain("25 MB");
+  expect(
+    polishVoiceAudioError(new Blob(["synthetic"], { type: "text/plain" }))
+  ).toContain("格式不受支持");
+  expect(
+    polishVoiceAudioError(
+      new Blob(["synthetic"], { type: "audio/webm;codecs=opus" })
+    )
+  ).toBeNull();
+});
+
+test("PolishVoiceButton uploads the in-memory recording and returns editable text", async () => {
+  const audio = new Blob(["synthetic audio"], {
+    type: "audio/webm;codecs=opus"
+  });
+  const controller = new AbortController();
+  const upstream = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+    Response.json({ text: "合成转写文字。" })
+  );
+  try {
+    await expect(
+      requestPolishTranscript(audio, controller.signal)
+    ).resolves.toBe("合成转写文字。");
+    expect(upstream).toHaveBeenCalledWith("/api/speech/transcribe", {
+      body: audio,
+      headers: { "Content-Type": "audio/webm" },
+      method: "POST",
+      signal: controller.signal
+    });
+  } finally {
+    upstream.mockRestore();
+  }
+
+  const failed = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+    Response.json(
+      { error: { code: "SPEECH_ERROR", message: "请先启用语音连接。" } },
+      { status: 409 }
+    )
+  );
+  try {
+    await expect(
+      requestPolishTranscript(audio, controller.signal)
+    ).rejects.toThrow("请先启用语音连接。");
+  } finally {
+    failed.mockRestore();
   }
 });
