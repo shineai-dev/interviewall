@@ -132,8 +132,7 @@
 
 .answer-polish button:focus-visible,
 .answer-polish textarea:focus-visible,
-.answer-polish select:focus-visible,
-.answer-polish summary:focus-visible {
+.answer-polish select:focus-visible {
   outline: 2px solid #6f9aff;
   outline-offset: 2px;
 }
@@ -218,21 +217,18 @@
   background: #fafcff;
 }
 
-.answer-polish__original summary {
-  padding: 9px 11px;
+.answer-polish__original h5 {
+  margin: 0;
+  padding: 9px 11px 4px;
   color: #4f6180;
   font-size: 12px;
   font-weight: 600;
   line-height: 1.5;
-  cursor: pointer;
-  list-style-position: inside;
 }
 
 .answer-polish__original p {
-  max-height: 190px;
   margin: 0;
-  overflow: auto;
-  padding: 0 11px 11px 25px;
+  padding: 0 11px 11px;
   color: #526078;
   font-size: 12.5px;
   line-height: 1.7;

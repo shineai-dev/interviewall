@@ -511,6 +511,9 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   const reportUrl = baseURL + "/api/rounds/" + page.url().split("/rounds/")[1]!.split("/")[0] + "/report";
   const before = (await (await request.get(reportUrl)).json()).report;
   await page.getByRole("tab", { name: "回答打磨" }).click();
+  const original = page.getByRole("region", { name: "原始回答" }).locator("p");
+  await expect(original).toBeVisible();
+  await expect(original).toHaveText(FIRST_TOPIC_ANSWER);
   await page.getByRole("button", { name: "开始打磨" }).click();
   await expect(page.getByText("恢复指标观察多久？").first()).toBeVisible();
   const editor = page.getByLabel("打磨版本内容");
@@ -527,6 +530,8 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await expect(reply).toHaveValue(/错误率连续观察十分钟/);
   await reply.fill("对比错误率，连续观察十分钟");
   await page.getByRole("button", {name:"追问 1"}).click();
+  await expect(original).toBeVisible();
+  await expect(original).toHaveText("我用恢复指标连续观察十分钟，并用回滚验证边界。");
   await expect(editor).toHaveCount(0);
   await page.getByRole("button", {name:"主问题",exact:true}).click();
   await expect(reply).toHaveValue("对比错误率，连续观察十分钟");

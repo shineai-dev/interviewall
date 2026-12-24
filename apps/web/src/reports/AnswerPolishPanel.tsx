@@ -416,10 +416,10 @@ export function AnswerPolishPanel({
       </header>
 
       {prompt.answerText ? (
-        <details className="answer-polish__original">
-          <summary>查看原始回答</summary>
+        <section className="answer-polish__original" aria-label="原始回答">
+          <h5>原始回答</h5>
           <p>{prompt.answerText}</p>
-        </details>
+        </section>
       ) : null}
 
       {failedRequest ? (
