@@ -180,7 +180,16 @@ const modelGateway = {
           topicId: topic.id
         };
       });
+      const opening = payload.answers.find(answer => answer.topicId === null);
       return JSON.stringify({
+        introduction: opening ? {
+          strengths: ["开场明确了个人职责"],
+          improvements: ["突出个人贡献"],
+          gaps: ["补充量化结果"],
+          answerScores: [{answerId: opening.id, dimensions: [
+            { id:"intro_structure", score:4, reason:"结构清晰", quote:opening.text }
+          ]}]
+        } : undefined,
         learningPlan: [
           {
             id: "practice_evidence",

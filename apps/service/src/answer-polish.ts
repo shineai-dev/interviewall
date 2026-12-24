@@ -59,6 +59,11 @@ export function polishMessages(input: PolishRequest, requestId: string, round: R
       question: prompt.text, answerText: prompt.answerText,
       analysis: prompt.analysis, dimensions: prompt.dimensions,
       topicFeedback: { strengths: question.strengths, improvements: question.improvements, gaps: question.gaps },
+      ...(prompt.kind === "intro" ? {
+        focus: "结合岗位、简历和本轮实际问答打磨自我介绍，突出个人贡献和可追问的项目亮点，遵循开场时长要求，不能编造经历或指标。",
+        interviewTurns: round.prompts.filter(p => p.kind !== "intro" && p.answer)
+          .map(p => ({ question: p.text, answer: p.answer!.text }))
+      } : {}),
       relatedTurns: question.prompts.filter(p => p.answerId && p.id !== prompt.id)
         .map(({ id, text, answerText }) => ({ promptId: id, text, answerText })),
       baseAnswer: history?.versions.find(v => v.version === input.baseVersion)?.text ?? prompt.recommendedAnswer,

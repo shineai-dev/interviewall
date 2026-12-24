@@ -623,6 +623,15 @@ export const REPORT_RUBRIC_SCALE = [
   { description: "完整、深入且有可验证结果", score: 5 }
 ] as const;
 
+export const INTRO_DIMENSIONS = [
+  { id: "intro_structure", label: "表达结构" },
+  { id: "intro_fit", label: "岗位匹配度" },
+  { id: "intro_projects", label: "项目亮点" },
+  { id: "intro_results", label: "成果量化" },
+  { id: "intro_timing", label: "时间控制" },
+  { id: "intro_guidance", label: "面试引导" }
+] as const;
+
 export type ReportDimensionId = (typeof REPORT_DIMENSIONS)[number]["id"];
 
 export interface ReportEvidence {
@@ -633,7 +642,7 @@ export interface ReportEvidence {
 }
 
 export interface ReportDimensionScore {
-  id: ReportDimensionId;
+  id: ReportDimensionId | (typeof INTRO_DIMENSIONS)[number]["id"];
   label: string;
   score: number;
   reason: string;
@@ -757,6 +766,7 @@ export interface ReportLearningAction {
 }
 
 export interface ReportIntroduction {
+  question?: ReportQuestion;
   answerId: string | null;
   answerText: string | null;
   strengths: string[];

@@ -138,7 +138,21 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(
     reviewModules.getByRole("tab", { name: "总览" })
   ).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByText("查看自我介绍与反馈")).toHaveCount(0);
   await reviewModules.getByRole("tab", { name: "逐题" }).click();
+  const introTab = page.getByRole("tab", {name:"自我介绍", exact:true});
+  await expect(introTab).toHaveAttribute("aria-selected","true");
+  await expect(introTab).toContainText("80");
+  const opening = page.getByRole("article",{name:"自我介绍"});
+  await expect(opening).toContainText("请用一分钟介绍最相关的项目");
+  await expect(opening).toContainText("八年合成交易系统");
+  await expect(opening).toContainText("开场明确了个人职责");
+  await expect(opening).toContainText("表达结构");
+  await page.getByRole("tab", {name:"回答打磨"}).click();
+  await expect(page.getByRole("region",{name:"原始回答"})).toContainText("八年合成交易系统");
+  await page.getByRole("button",{name:"开始打磨"}).click();
+  await expect(page.getByLabel("打磨版本内容")).toHaveValue("我会先检查变更记录。");
+  await page.getByRole("tab", {name:"容量治理"}).click();
   await expect(
     page.getByRole("article", { name: "容量治理" })
   ).toContainText(FIRST_TOPIC_ANSWER);
@@ -507,6 +521,7 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await completeFirstTopic(page);
   await finishRound(page);
   await page.getByRole("tab", { name: "逐题" }).click();
+  await page.getByRole("tab", {name:"容量治理"}).click();
   const turn = page.getByRole("article", { name: "容量治理" });
   const reportUrl = baseURL + "/api/rounds/" + page.url().split("/rounds/")[1]!.split("/")[0] + "/report";
   const before = (await (await request.get(reportUrl)).json()).report;
@@ -558,6 +573,7 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   expect((await adoption).status()).toBe(200);
   await page.reload();
   await page.getByRole("tab", { name: "逐题" }).click();
+  await page.getByRole("tab", {name:"容量治理"}).click();
   await expect(turn).toContainText("我会先对照变更前后的错误率，并观察十分钟。");
   await expect(turn).toContainText(FIRST_TOPIC_ANSWER);
   const after = (await (await request.get(reportUrl)).json()).report;

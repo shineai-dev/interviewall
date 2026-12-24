@@ -585,12 +585,17 @@ afterEach(async () => {
 });
 
 describe("round reports", () => {
-  it("locates a verbatim quote locally for an introduction-only round without scoring it", async () => {
+  it("scores an introduction-only round separately and verifies its evidence", async () => {
     const model = new ScenarioModel();
     model.reportResolver = (context) => ({
       ...(defaultReport(context) as object),
       introduction: {
         strengths: ["职责明确"], improvements: ["补充指标"],
+        answerScores: [{answerId:context.answers[0]!.id, dimensions:[
+          {id:"intro_fit", score:4, reason:"职责匹配", quote:"容量治理"},
+          {id:"intro_structure", score:5, reason:"无效证据", quote:"不存在的文字"},
+          {id:"communication", score:1, reason:"正式题维度", quote:"容量治理"}
+        ]}],
         evidence: [{ answerId: context.answers[0]!.id, quote: "容量治理" }]
       }
     });
@@ -602,9 +607,45 @@ describe("round reports", () => {
     await finishRound(workspace, round.id);
     const { report } = await waitForReport(workspace, round.id, "ready");
     expect(report!.summary.averageScore).toBeNull();
+    expect(report!.introduction.question?.score).toBe(4);
+    expect(report!.introduction.question?.dimensions).toHaveLength(1);
+    expect(report!.summary.coverage.scoredQuestions).toBe(0);
     expect(report!.introduction.evidence).toEqual([
       expect.objectContaining({ quote: "容量治理", start: 4, end: 8 })
     ]);
+  });
+
+  it("scores, recommends and polishes the opening separately on an existing report", async () => {
+    const model = new ScenarioModel();
+    const server = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(server);
+    const interview = await createInterview(server, resume.id);
+    const { round } = await createCoreRound(server, interview.id);
+    const { report } = await waitForReport(server, round.id, "ready");
+    const { answerId, answerText } = report!.introduction;
+    const base = "/api/rounds/" + round.id + "/report/";
+    const post = (action: string, body: object = {topicId:"__intro__"}) =>
+      callJson<any>(server, "POST", base + action, body);
+    expect(report!.introduction.question?.prompts[0]).toMatchObject({answerId, answerText, kind:"intro"});
+    model.reportResolver = () => ({answerScores:[{answerId, dimensions:[
+      {id:"intro_structure", score:4, reason:"重点明确", quote:answerText}
+    ]}]});
+    const scored = await post("scores");
+    expect(scored.status).toBe(200);
+    expect(scored.data.report.introduction.question.score).toBe(4);
+    expect(scored.data.report.summary).toEqual(report!.summary);
+    model.reportResolver = () => ({
+      analyses:{[answerId!]:{strengths:["职责明确"], improvements:[], gaps:["量化成果"]}},
+      recommendations:{[answerId!]:"大家好，我主要负责交易系统的稳定性。"}
+    });
+    expect((await post("recommendations")).status).toBe(200);
+    const start = await post("polish", {answerId, action:"start", requestId:"intro-start", revision:0, baseVersion:0});
+    expect(start.status).toBe(200);
+    expect(start.data.polish.versions[0].text).toContain("大家好");
+    const saved = (await readReport(server, round.id)).report!;
+    expect(saved.introduction.question?.prompts[0].polish?.revision).toBe(1);
+    expect(saved.questions).toEqual(report!.questions);
+    expect(saved.summary).toEqual(report!.summary);
   });
 
   it("aggregates dimensions, answers and topics with equal weight at each level", async () => {

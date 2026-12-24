@@ -110,8 +110,25 @@ function viewKey(view: QuestionView): string {
   return view.kind === "summary" ? "summary" : `prompt:${view.promptId}`;
 }
 
+function reviewTopics(report: InterviewReport | null | undefined): ReportQuestion[] {
+  if (!report) return [];
+  const opening = report.introduction?.question;
+  return opening ? [opening, ...report.questions] : report.questions;
+}
+
+// Only navigation and per-answer edits include the opening. Charts and retests
+// always consume the original formal question list.
+function withReviewTopics(report: InterviewReport, topics: ReportQuestion[]): InterviewReport {
+  if (!report.introduction?.question) return { ...report, questions: topics };
+  return {
+    ...report,
+    introduction: { ...report.introduction, question: topics[0] },
+    questions: topics.slice(1)
+  };
+}
+
 function questionPrompts(question: ReportQuestion): ReportPrompt[] {
-  return question.prompts.filter((prompt) => prompt.kind !== "intro");
+  return question.prompts;
 }
 
 function mainPrompt(question: ReportQuestion): ReportPrompt | null {
@@ -220,10 +237,10 @@ function mergeReportState(
     return incoming;
   }
   const currentQuestions = new Map(
-    current.report.questions.map((question) => [question.topicId, question])
+    reviewTopics(current.report).map((question) => [question.topicId, question])
   );
   let changed = false;
-  const questions = incoming.report.questions.map((question) => {
+  const questions = reviewTopics(incoming.report).map((question) => {
     const previousQuestion = currentQuestions.get(question.topicId);
     if (!previousQuestion) {
       return question;
@@ -298,10 +315,7 @@ function mergeReportState(
   return changed
     ? {
         ...incoming,
-        report: {
-          ...incoming.report,
-          questions
-        }
+        report: withReviewTopics(incoming.report, questions)
       }
     : incoming;
 }
@@ -506,7 +520,7 @@ function withPromptBackfill(
   analyses: Readonly<Record<string, ReportAnswerAnalysis>>
 ): InterviewReport {
   let changed = false;
-  const questions = report.questions.map((question) => {
+  const questions = reviewTopics(report).map((question) => {
     if (question.topicId !== topicId) {
       return question;
     }
@@ -545,7 +559,7 @@ function withPromptBackfill(
       prompts
     };
   });
-  return changed ? { ...report, questions } : report;
+  return changed ? withReviewTopics(report, questions) : report;
 }
 
 function focusActiveEvidence(answerId: string): void {
@@ -1195,7 +1209,7 @@ export function QuestionReport({
             <div className="report-transcript-item">
               <div className="report-prompt-line">
                 <span>
-                  {selectedPrompt.kind === "follow_up" ? "追问" : "主问题"}
+                  {selectedPrompt.kind === "intro" ? "开场要求" : selectedPrompt.kind === "follow_up" ? "追问" : "主问题"}
                 </span>
                 <div>
                   <p>{selectedPrompt.text}</p>
@@ -1402,17 +1416,12 @@ export function ReportPanel({
   const [polishWorkspaces, setPolishWorkspaces] = useState<
     Record<string, AnswerPolishWorkspace>
   >({});
-  const [introActiveKey, setIntroActiveKey] = useState("");
-  const [introActivation, setIntroActivation] = useState<{
-    answerId: string;
-    sequence: number;
-  } | null>(null);
-  const introActivationSequence = useRef(0);
+
   const [pendingRetest, setPendingRetest] = useState<
     PendingMutation<RetestMutationPayload> | null
   >(initialPendingRetest);
   const [optimizationOpen, setOptimizationOpen] = useState(false);
-  const [introExpanded, setIntroExpanded] = useState(false);
+
   const [activeModule, setActiveModule] = useState<ReportModule>(() =>
     openActions ? "actions" : focusTopicId === undefined ? "overview" : "questions"
   );
@@ -1567,12 +1576,6 @@ export function ReportPanel({
   }, [round.id]);
 
   useEffect(() => {
-    if (introActivation) {
-      focusActiveEvidence(introActivation.answerId);
-    }
-  }, [introActivation]);
-
-  useEffect(() => {
     if (loadedReport === null) {
       return;
     }
@@ -1582,7 +1585,7 @@ export function ReportPanel({
       focusTopicId !== "" &&
       handledFocus.current !== focusKey
     ) {
-      const focusedQuestion = loadedReport.questions.find(
+      const focusedQuestion = reviewTopics(loadedReport).find(
         (question) => question.topicId === focusTopicId
       );
       if (focusedQuestion) {
@@ -1594,16 +1597,16 @@ export function ReportPanel({
         return;
       }
     }
-    const fallbackTopicId = loadedReport.questions[0]?.topicId ?? "";
+    const fallbackTopicId = reviewTopics(loadedReport)[0]?.topicId ?? "";
     setActiveTopicId((current) =>
-      loadedReport.questions.some((question) => question.topicId === current)
+      reviewTopics(loadedReport).some((question) => question.topicId === current)
         ? current
         : fallbackTopicId
     );
   }, [focusTopicId, loadedReport, round.id]);
 
   useEffect(() => {
-    const question = loadedReport?.questions.find(
+    const question = reviewTopics(loadedReport).find(
       (item) => item.topicId === activeTopicId
     );
     if (!question) {
@@ -1804,7 +1807,7 @@ export function ReportPanel({
     ) {
       return;
     }
-    const question = loadedReport?.questions.find(
+    const question = reviewTopics(loadedReport).find(
       (item) => item.topicId === topicId
     );
     const answerIds = new Set(
@@ -1949,22 +1952,11 @@ export function ReportPanel({
     return connection ? `${connection.name} · ${value.model}` : value.model;
   }
 
-  function activateIntroEvidence(evidence: ReportEvidence): void {
-    const key = evidenceKey(evidence);
-    setIntroActiveKey(key);
-    setIntroActivation({
-      answerId: evidence.answerId,
-      sequence: ++introActivationSequence.current
-    });
-  }
-
-  const introAnswer = round.answers.find(answer => answer.id === report?.introduction.answerId);
-  const introEstimate = introAnswer?.inputMode === "text" ? speechEstimateText(introAnswer.text) : null;
   const activeQuestion =
-    report?.questions.find(
+    reviewTopics(report).find(
       (question) => question.topicId === activeTopicId
     ) ??
-    report?.questions[0] ??
+    reviewTopics(report)[0] ??
     null;
   const effectiveActiveView =
     activeQuestion === null
@@ -2053,7 +2045,7 @@ export function ReportPanel({
   }
 
   function selectQuestion(index: number): void {
-    const question = report?.questions[index];
+    const question = reviewTopics(report)[index];
     if (!question) {
       return;
     }
@@ -2067,19 +2059,19 @@ export function ReportPanel({
     event: ReactKeyboardEvent<HTMLButtonElement>,
     index: number
   ): void {
-    if (!report || report.questions.length === 0) {
+    if (!report || reviewTopics(report).length === 0) {
       return;
     }
     let nextIndex: number | null = null;
     if (event.key === "ArrowLeft") {
       nextIndex =
-        (index - 1 + report.questions.length) % report.questions.length;
+        (index - 1 + reviewTopics(report).length) % reviewTopics(report).length;
     } else if (event.key === "ArrowRight") {
-      nextIndex = (index + 1) % report.questions.length;
+      nextIndex = (index + 1) % reviewTopics(report).length;
     } else if (event.key === "Home") {
       nextIndex = 0;
     } else if (event.key === "End") {
-      nextIndex = report.questions.length - 1;
+      nextIndex = reviewTopics(report).length - 1;
     }
     if (nextIndex === null) {
       return;
@@ -2130,7 +2122,7 @@ export function ReportPanel({
         return current;
       }
       let matched = false;
-      const questions = current.value.report.questions.map((question) => {
+      const questions = reviewTopics(current.value.report).map((question) => {
         if (question.topicId !== topicId) {
           return question;
         }
@@ -2172,10 +2164,7 @@ export function ReportPanel({
         status: "loaded",
         value: {
           ...current.value,
-          report: {
-            ...current.value.report,
-            questions
-          }
+          report: withReviewTopics(current.value.report, questions)
         }
       };
     });
@@ -2395,72 +2384,18 @@ export function ReportPanel({
                     </div>
                   </section>
 
-                  {report.introduction.answerText ? (
-                    <details
-                      className="report-intro"
-                      open={introExpanded}
-                      onToggle={(event) =>
-                        setIntroExpanded(event.currentTarget.open)
-                      }
-                    >
-                      <summary>查看自我介绍与反馈</summary>
-                      {introExpanded ? (
-                        <div className="report-intro__body">
-                          {introAnswer ? (
-                            <p className="report-prompt-time">
-                              作答用时 {formatElapsed(introAnswer.elapsedMs)}
-                              {introEstimate && " · " + introEstimate}
-                            </p>
-                          ) : null}
-                          <p
-                            className="report-answer-text"
-                            id={
-                              report.introduction.answerId
-                                ? answerElementId(report.introduction.answerId)
-                                : undefined
-                            }
-                            tabIndex={
-                              report.introduction.answerId ? -1 : undefined
-                            }
-                          >
-                            {report.introduction.answerId ? (
-                              <EvidenceText
-                                answerId={report.introduction.answerId}
-                                activeKey={introActiveKey}
-                                evidence={report.introduction.evidence}
-                                onActivate={activateIntroEvidence}
-                                text={report.introduction.answerText}
-                              />
-                            ) : (
-                              report.introduction.answerText
-                            )}
-                          </p>
-                          {report.introduction.answerId ? (
-                            <EvidenceLinks
-                              activeKey={introActiveKey}
-                              evidence={report.introduction.evidence}
-                              label="自我介绍证据"
-                              onActivate={activateIntroEvidence}
-                            />
-                          ) : null}
-                          {report.introduction.strengths.length > 0 ? (
-                            <ul>
-                              {report.introduction.strengths.map((item) => (
-                                <li key={item}>{item}</li>
-                              ))}
-                            </ul>
-                          ) : null}
-                          {report.introduction.improvements.length > 0 ? (
-                            <ul>
-                              {report.introduction.improvements.map((item) => (
-                                <li key={item}>{item}</li>
-                              ))}
-                            </ul>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </details>
+                  {report.introduction?.question ? (
+                    <div className="report-opening-score">
+                      <span>自我介绍</span>
+                      <strong>{formatScore(report.introduction.question.score)}</strong>
+                      {report.introduction.question.score !== null && <span>/ 100</span>}
+                      <button type="button" onClick={() => {
+                        setActiveModule("questions");
+                        selectQuestion(0);
+                      }}>查看详情</button>
+                    </div>
                   ) : null}
+
                 </div>
 
                 <aside className="report-overview__side">
@@ -2549,7 +2484,7 @@ export function ReportPanel({
                       role="tablist"
                       aria-label="复盘题目"
                     >
-                      {report.questions.map((question, index) => {
+                      {reviewTopics(report).map((question, index) => {
                         const isActive =
                           question.topicId === activeQuestion.topicId;
                         const viewOptions = questionViewOptions(question);
@@ -2591,7 +2526,7 @@ export function ReportPanel({
                                 aria-hidden="true"
                                 className="report-question-tab__index"
                               >
-                                {String(index + 1).padStart(2, "0")}
+                                {question === report.introduction?.question ? "序" : String(index + (report.introduction?.question ? 0 : 1)).padStart(2, "0")}
                               </span>
                               <span className="report-question-tab__title">
                                 {question.title}
@@ -2603,7 +2538,7 @@ export function ReportPanel({
                                 {formatNavigationScore(question.score)}
                               </span>
                             </button>
-                            {isActive ? (
+                            {isActive && question !== report.introduction?.question ? (
                               <div
                                 aria-label={`${question.title}子视图`}
                                 className="report-question-subnav"
