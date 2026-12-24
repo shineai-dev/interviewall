@@ -39,6 +39,20 @@ const modelGateway = {
     ) {
       throw new Error("Synthetic route failure");
     }
+    if (payload.task === "answer_scores") {
+      return JSON.stringify({
+        answerScores: payload.prompts.filter(p => p.answerId).map(p => ({
+          answerId: p.answerId,
+          dimensions: p.kind === "question" ? [
+            { id: "technical_accuracy", reason: "结合最近变更定位", score: 4, quote: "最近一次变更" },
+            { id: "communication", reason: "定位步骤明确", score: 3, quote: "一次变更，再核对" }
+          ] : [
+            { id: "technical_accuracy", reason: "说明回滚边界", score: 5, quote: "回滚验证边界" },
+            { id: "communication", reason: "交代了观测窗口", score: 4, quote: "恢复指标" }
+          ]
+        }))
+      });
+    }
     if (input.conversationId.startsWith("recommendation_")) {
       const answers = payload.prompts.filter(p => p.answerId);
       return JSON.stringify({

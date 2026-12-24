@@ -6,6 +6,7 @@ import type {
   RoundComparison
 } from "../../../../packages/contracts/src/index.js";
 import { readComparison } from "./api.js";
+import { score100 } from "./score.js";
 import {
   ComparisonInputTimings,
   ComparisonModelDetails
@@ -44,7 +45,7 @@ function ScoreValue({ score }: { score: number | null }) {
   return score === null ? (
     <EmptyValue label="暂无分数" />
   ) : (
-    <span>{score.toFixed(1)}</span>
+    <span>{score100(score)}</span>
   );
 }
 
@@ -106,7 +107,7 @@ function TrendGraph({
       ? left + chartWidth / 2
       : left + (index / (rounds.length - 1)) * chartWidth;
   const y = (score: number): number =>
-    top + ((5 - score) / 4) * chartHeight;
+    top + ((100 - score100(score)) / 80) * chartHeight;
   const points = rounds.flatMap((round, index) =>
     round.averageScore === null
       ? []
@@ -131,7 +132,7 @@ function TrendGraph({
   return (
     <figure className="comparison-trend">
       <figcaption>
-        正式轮均分趋势（1–5 分）。未评分轮次留空，不绘制为零。
+        正式轮均分趋势（百分制）。未评分轮次留空，不绘制为零。
       </figcaption>
       <svg
         aria-hidden="true"
@@ -153,7 +154,7 @@ function TrendGraph({
               y={y(score) + 4}
               textAnchor="end"
             >
-              {score}
+              {score100(score)}
             </text>
           </g>
         ))}
@@ -182,7 +183,7 @@ function TrendGraph({
               y={point.y - 11}
               textAnchor="middle"
             >
-              {point.round.averageScore!.toFixed(1)}
+              {score100(point.round.averageScore!)}
             </text>
           </g>
         ))}

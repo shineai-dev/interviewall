@@ -646,6 +646,8 @@ export interface ReportAnswerAnalysis {
 }
 
 export interface ReportPrompt {
+  score?: number | null;
+  dimensions?: ReportDimensionScore[];
   analysis?: ReportAnswerAnalysis;
   recommendedAnswer?: string;
   recommendationBasedOnAnalysis?: boolean;
@@ -873,6 +875,16 @@ export interface StartRetestRequest {
   requestId: string;
 }
 
+export interface AnswerScoreInput {
+  answerId: string;
+  dimensions: Array<{
+    id: ReportDimensionId;
+    score: number;
+    reason: string;
+    quote: string;
+  }>;
+}
+
 export interface InterviewReportModelOutput {
   version: 1;
   introduction?: {
@@ -887,8 +899,9 @@ export interface InterviewReportModelOutput {
   };
   questions: Array<{
     topicId: string;
-    score: number | null;
-    dimensions: Array<{
+    answerScores?: AnswerScoreInput[];
+    score?: number | null;
+    dimensions?: Array<{
       id: string;
       score: number;
       reason: string;

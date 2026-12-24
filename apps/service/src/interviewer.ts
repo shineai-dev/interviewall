@@ -119,6 +119,7 @@ export function buildInterviewPlanMessages(
 }
 
 export interface InterviewReportContext {
+  requestId?: string;
   role: string;
   company: string | null;
   jd: string | null;
@@ -150,6 +151,17 @@ export const ANSWER_ANALYSIS_RULES =
   'Return JSON only: {"analyses":{"<answerId>":' +
   '{"strengths":[string],"improvements":[{"text":string,"quote":string|null}],"gaps":[string]}}}.';
 
+export const ANSWER_SCORE_SCHEMA =
+  '"answerScores":[{"answerId":string,"dimensions":[{"id":string,"score":number,"reason":string,"quote":string}]}]';
+
+export const ANSWER_SCORE_RULES =
+  "Score each answered main prompt and each follow-up independently using the exact answerId. " +
+  "Do not grade skipped prompts, missing answers or introductions. Return [] for topics with no scored answers. " +
+  "Use 2–4 applicable dimensions per answer, each with a 1–5 score (decimals allowed), a short Chinese reason and a short verbatim quote " +
+  "that occurs exactly once in that same answer. No cross-answer quotes. Never calculate offsets, averages or totals. " +
+  "Use only these dimension ids: " + REPORT_DIMENSIONS.map(d => d.id + " (" + d.label + ")").join(", ") +
+  ". Rubric: " + REPORT_RUBRIC_SCALE.map(level => level.score + " 分：" + level.description).join("；") + ". ";
+
 export function buildInterviewReportMessages(
   context: InterviewReportContext
 ): ModelMessage[] {
@@ -161,29 +173,18 @@ export function buildInterviewReportMessages(
         "Return only JSON with this shape: " +
         '{"version":1,"introduction":{"strengths":[string],"improvements":[string],' +
         '"evidence":[{"answerId":string,"quote":string}]},' +
-        '"questions":[{"topicId":string,"score":number|null,' +
-        '"dimensions":[{"id":string,"score":number,"reason":string,' +
-        '"evidence":[{"answerId":string,"quote":string}]}],' +
-        '"evidence":[{"answerId":string,"quote":string}],' +
+        '"questions":[{"topicId":string,' + ANSWER_SCORE_SCHEMA + ',' +
         '"strengths":[string],"improvements":[string],"referenceAnswer":string|null,' +
         '"gaps":[string]}],"learningPlan":[{"id":string,"priority":number,' +
         '"title":string,"lookAt":string,"practice":string,"verify":string,' +
         '"wording":string}]}. ' +
         "Return between 1 and 3 learningPlan actions with unique priorities 1 through 3, " +
         "ordered from 1 to 3, and keep the output concise. " +
-        "Return exactly one question entry for every planned topic. Use scores from 1 to 5 only for answered main questions; " +
-        "skipped, unanswered, and unasked topics must use null. Every skipped topic must include a concrete referenceAnswer and gaps. " +
-        "For all evidence, including introduction feedback, use only the matching answerId and a verbatim continuous quote " +
-        "that occurs exactly once in that answer. Preserve punctuation and whitespace. If repeated, include more surrounding words. " +
-        "The application locates the quote automatically. Never calculate or return character positions. " +
-        "Support each score with evidence. Do not score the introduction. If only the introduction was answered, " +
-        "give introduction feedback, return null scores and empty dimensions for all topics, and still provide a learning plan. " +
-        "Use this described 1–5 rubric for the overall question score and every dimension score: " +
-        REPORT_RUBRIC_SCALE.map(
-          (level) => `${level.score} 分：${level.description}`
-        ).join("；") +
-        ". " +
-        `Use only these dimension ids: ${REPORT_DIMENSIONS.map((item) => item.id).join(", ")}.`,
+        "Match prompts to answers using prompt.answerId = answer.id. Return exactly one question entry for every planned topic. Every skipped topic must include a concrete referenceAnswer and gaps. " +
+        "For each topic give overall strengths and improvements, not a second set of scores. " +
+        "For introduction feedback, use only a verbatim quote that occurs exactly once in the matching answer. " +
+        "Even when only the introduction was answered, include a learning plan. " +
+        ANSWER_SCORE_RULES,
       role: "system"
     },
     {
@@ -192,7 +193,12 @@ export function buildInterviewReportMessages(
         company: context.company,
         jd: context.jd,
         plan: context.round.plan,
-        prompts: context.questions,
+        requestId: context.requestId,
+        // Keep answer text only in answers. Join by id instead of repeating long voice transcripts.
+        prompts: context.questions.map(({ topicId, title, status, prompts }) => ({
+          topicId, title, status,
+          prompts: prompts.map(({ id, kind, text, answerId, status }) => ({ id, kind, text, answerId, status }))
+        })),
         reportTopicStates: context.reportTopicStates,
         resume: context.round.resumeVersion.markdown,
         resumeVersion: context.round.resumeVersion.versionNumber,

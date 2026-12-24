@@ -1084,7 +1084,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
     }
 
     const roundMatch = requestUrl.pathname.match(
-      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route|\/report|\/report\/recommendations|\/retest))?$/
+      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route|\/report|\/report\/scores|\/report\/recommendations|\/retest))?$/
     );
     if (roundMatch) {
       const roundId = decodePathSegment(roundMatch[1]!);
@@ -1159,6 +1159,12 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
           return true;
         }
         assertMethod(request, "POST");
+        if (controlAction === "/report/scores") {
+          const { topicId } = readJsonObject(body);
+          const state = await withServiceErrorsAsync(() => context.reports.scoreTopic(roundId, topicId));
+          sendJson(response, 200, state);
+          return true;
+        }
         if (controlAction === "/report/recommendations") {
           const { topicId } = readJsonObject(body);
           const feedback = await withServiceErrorsAsync(() =>

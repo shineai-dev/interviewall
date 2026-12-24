@@ -122,7 +122,8 @@ describe("interviewer system guidance", () => {
     const instructions = report[0]!.content;
     expect(instructions).toContain("Do not use tools");
     expect(instructions).toContain("occurs exactly once");
-    expect(instructions.match(/"answerId":string,"quote":string/g)).toHaveLength(3);
+    expect(instructions).toContain("answerScores");
+    expect(instructions).toContain("each follow-up");
     expect(instructions).not.toMatch(/"start"|"end"|UTF-16/);
   });
 });

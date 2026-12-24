@@ -114,11 +114,17 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await finishRound(page);
 
   await expect(page.getByText("报告已就绪")).toBeVisible();
-  await expect(page.getByText("已答主问题均分")).toBeVisible();
+  await expect(page.getByText("已答大题均分")).toBeVisible();
   await expect(
-    page.locator(".report-stats").getByText("4.0", { exact: true })
+    page.locator(".report-stats").getByText("80", { exact: true })
   ).toBeVisible();
   await expect(page.getByText("覆盖率 1 / 6")).toBeVisible();
+  const chart = page.locator(".report-score-chart__canvas");
+  const chartY = await chart.locator("circle").first().getAttribute("cy");
+  const top = Number(await chart.locator(".report-score-chart__grid").first().getAttribute("y1"));
+  const bottom = Number(await chart.locator(".report-score-chart__grid").last().getAttribute("y1"));
+  expect(Number(chartY)).toBeGreaterThan(Math.min(top, bottom));
+  expect(Number(chartY)).toBeLessThan(Math.max(top, bottom));
   await expect(
     page.locator(".report-dimensions").getByText("技术准确性")
   ).toBeVisible();
@@ -138,6 +144,14 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   ).toContainText(FIRST_TOPIC_ANSWER);
   await expect(page.locator(".report-question")).toHaveCount(1);
   const evidenceArticle = page.getByRole("article", { name: "容量治理" });
+  await page.getByRole("button", { name: "整题总结" }).click();
+  await evidenceArticle.getByRole("button", { name: "查看证据 最近一次变更" }).first().click();
+  await expect(evidenceArticle.locator('[data-evidence-active="true"]').first()).toBeInViewport();
+  await page.getByRole("button", { name: "补评分" }).click();
+  await expect(page.getByRole("button", { name: "补评分" })).toHaveCount(0);
+  await expect(evidenceArticle).toContainText("70");
+  await expect(page.locator(".report-question-subtab__score")).toHaveText(["70", "90", "80"]);
+  await expect(evidenceArticle).not.toContainText("连续观察十分钟");
   const firstAnswer = evidenceArticle.locator(".report-answer-text").first();
   expect(
     await firstAnswer.evaluate((element) =>
@@ -156,7 +170,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     evidenceArticle.locator('[data-evidence-active="true"]').first()
   ).toBeInViewport();
   const evidenceLinks = page.locator(".report-evidence-link");
-  await expect(evidenceLinks).toHaveCount(6);
+  await expect(evidenceLinks).toHaveCount(2);
   await evidenceLinks.nth(1).click();
   await expect(
     page
@@ -213,9 +227,13 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
     .click();
   await expect(optimizationEditor).toHaveCount(0);
   await reviewModules.getByRole("tab", { name: "逐题" }).click();
-  await expect(
-    page.getByRole("article", { name: "容量治理" }).getByText("参考答法")
-  ).toBeVisible();
+  await page.getByRole("button", { name: "整题总结" }).click();
+  await expect(evidenceArticle).toContainText("80");
+  await expect(evidenceArticle.locator(".report-answer-text")).toHaveCount(0);
+  await expect(evidenceArticle.locator(".report-evidence-link")).toHaveCount(4);
+  await evidenceArticle.getByRole("button", { name: "查看证据 回滚验证边界" }).click();
+  await expect(evidenceArticle.locator('[data-evidence-active="true"]').first()).toHaveText("回滚验证边界");
+  await page.getByRole("button", { name: /主问题/ }).click();
 
   await page.route("**/report/recommendations", route => route.fulfill({
     status: 502, json: { error: { code: "RECOMMENDATION_FAILED", message: "模型未返回完整的推荐回答，请重试" } }
@@ -225,14 +243,17 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(evidenceArticle).toContainText("我会先核对最近变更，再用错误率验证恢复情况。");
   await expect(evidenceArticle).toContainText(FIRST_TOPIC_ANSWER);
   const analyses = evidenceArticle.getByText("回答分析", { exact: true });
-  await expect(analyses).toHaveCount(2);
-  await expect(evidenceArticle.getByText("明确了观察时长")).toBeVisible();
+  await expect(analyses).toHaveCount(1);
+  await expect(evidenceArticle.getByText("明确了观察时长")).toHaveCount(0);
   await expect(evidenceArticle.getByText("主动排查变更")).toBeVisible();
-  for (const item of await evidenceArticle.locator(".report-transcript-item").all()) {
-    await expect(item.locator(":scope > div > span:first-child")).toHaveText([
-      /原题|追问/, "原始回答", "回答分析", "推荐回答"
-    ]);
-  }
+  await expect(evidenceArticle.locator(
+    ".report-prompt-line > span, .report-answer-line > span, .report-answer-analysis > span, .report-recommendation-line > span"
+  )).toHaveText([/原题|主问题/, "原始回答", "回答分析", "推荐回答"]);
+  await expect(evidenceArticle.locator(".report-answer-text")).toHaveCount(1);
+  await page.getByRole("button", { name: /追问 1/ }).click();
+  await expect(evidenceArticle).toContainText("90");
+  await expect(evidenceArticle).not.toContainText(FIRST_TOPIC_ANSWER);
+  await expect(evidenceArticle.getByText("明确了观察时长")).toBeVisible();
   await evidenceArticle.getByText("说明为何选十分钟").click();
   await expect(evidenceArticle.locator('[data-evidence-active="true"]').first()).toHaveText("连续观察十分钟");
   await firstEvidenceLink.click();
@@ -504,7 +525,7 @@ test("keeps a failed report on the ended round and retries it", async ({
   await expect(page.getByText("已提交的回答仍然保留")).toBeVisible();
   await page.getByRole("button", { name: "重试报告" }).click();
   await expect(page.getByText("报告已就绪")).toBeVisible();
-  await expect(page.getByText("已答主问题均分")).toBeVisible();
+  await expect(page.getByText("已答大题均分")).toBeVisible();
 });
 
 test("recovers automatically after one transient report poll failure", async ({

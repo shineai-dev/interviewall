@@ -19,6 +19,7 @@ import type {
   InterviewReport,
   ProviderSettings,
   ReportAnswerAnalysis,
+  ReportDimensionScore,
   ReportEvidence,
   ReportPrompt,
   ReportQuestion,
@@ -34,11 +35,13 @@ import {
 } from "../resumes/pending.js";
 import { OptimizationEditor } from "../resumes/OptimizationEditor.js";
 import {
+  backfillReportScores,
   generateReport,
   generateReportRecommendations,
   readReport,
   startRetest
 } from "./api.js";
+import { score100 } from "./score.js";
 import { speechEstimateText } from "./speechEstimate.js";
 import "./reports.css";
 
@@ -63,6 +66,10 @@ type RecommendationRequestState =
   | { status: "loading" }
   | { status: "error"; message: string };
 
+type QuestionView =
+  | { kind: "prompt"; promptId: string }
+  | { kind: "summary" };
+
 const REPORT_MODULES: ReadonlyArray<{
   id: ReportModule;
   label: string;
@@ -83,7 +90,195 @@ const QUESTION_STATUS: Record<ReportQuestion["status"], string> = {
 };
 
 function formatScore(score: number | null): string {
-  return score === null ? "暂无分数" : score.toFixed(1);
+  return score === null ? "暂无分数" : String(score100(score));
+}
+
+function formatNavigationScore(score: number | null): string {
+  return score === null ? "—" : String(score100(score));
+}
+
+function percentWidth(score: number): number {
+  return Math.min(100, Math.max(0, score100(score)));
+}
+
+function viewKey(view: QuestionView): string {
+  return view.kind === "summary" ? "summary" : `prompt:${view.promptId}`;
+}
+
+function questionPrompts(question: ReportQuestion): ReportPrompt[] {
+  return question.prompts.filter((prompt) => prompt.kind !== "intro");
+}
+
+function mainPrompt(question: ReportQuestion): ReportPrompt | null {
+  const prompts = questionPrompts(question);
+  return (
+    prompts.find((prompt) => prompt.kind === "question") ??
+    prompts.find((prompt) => prompt.kind !== "follow_up") ??
+    prompts[0] ??
+    null
+  );
+}
+
+function defaultQuestionView(question: ReportQuestion): QuestionView {
+  if (question.status === "skipped") {
+    return { kind: "summary" };
+  }
+  const prompt = mainPrompt(question);
+  return prompt
+    ? { kind: "prompt", promptId: prompt.id }
+    : { kind: "summary" };
+}
+
+function questionViewExists(
+  question: ReportQuestion,
+  view: QuestionView
+): boolean {
+  return (
+    view.kind === "summary" ||
+    questionPrompts(question).some((prompt) => prompt.id === view.promptId)
+  );
+}
+
+function questionViewOptions(
+  question: ReportQuestion
+): Array<{
+  key: string;
+  label: string;
+  score: number | null;
+  view: QuestionView;
+}> {
+  const prompts = questionPrompts(question);
+  const main = mainPrompt(question);
+  const followUps = prompts.filter((prompt) => prompt.kind === "follow_up");
+  const options: Array<{
+    key: string;
+    label: string;
+    score: number | null;
+    view: QuestionView;
+  }> = [];
+  if (main) {
+    options.push({
+      key: viewKey({ kind: "prompt", promptId: main.id }),
+      label: "主问题",
+      score: main.score ?? null,
+      view: { kind: "prompt", promptId: main.id }
+    });
+  }
+  followUps.forEach((prompt, index) => {
+    if (prompt.id === main?.id) {
+      return;
+    }
+    options.push({
+      key: viewKey({ kind: "prompt", promptId: prompt.id }),
+      label: `追问 ${index + 1}`,
+      score: prompt.score ?? null,
+      view: { kind: "prompt", promptId: prompt.id }
+    });
+  });
+  options.push({
+    key: "summary",
+    label: "整题总结",
+    score: question.score,
+    view: { kind: "summary" }
+  });
+  return options;
+}
+
+function promptIsAnswered(prompt: ReportPrompt): boolean {
+  return Boolean(prompt.answerId && prompt.answerText);
+}
+
+function promptNeedsScore(prompt: ReportPrompt): boolean {
+  if (!promptIsAnswered(prompt)) {
+    return false;
+  }
+  return !(typeof prompt.score === "number" && Number.isFinite(prompt.score));
+}
+
+function questionNeedsScore(question: ReportQuestion): boolean {
+  return (
+    question.status === "answered" &&
+    questionPrompts(question).some(promptIsAnswered) &&
+    questionPrompts(question).some(promptNeedsScore)
+  );
+}
+
+function mergeReportState(
+  incoming: ReportState,
+  current: ReportState
+): ReportState {
+  if (
+    incoming.roundId !== current.roundId ||
+    incoming.report === null ||
+    current.report === null
+  ) {
+    return incoming;
+  }
+  const currentQuestions = new Map(
+    current.report.questions.map((question) => [question.topicId, question])
+  );
+  let changed = false;
+  const questions = incoming.report.questions.map((question) => {
+    const previousQuestion = currentQuestions.get(question.topicId);
+    if (!previousQuestion) {
+      return question;
+    }
+    const previousPrompts = new Map(
+      previousQuestion.prompts.map((prompt) => [prompt.id, prompt])
+    );
+    let questionChanged = false;
+    const prompts = question.prompts.map((prompt) => {
+      const previousPrompt = previousPrompts.get(prompt.id);
+      if (!previousPrompt) {
+        return prompt;
+      }
+      const next = { ...prompt };
+      let promptChanged = false;
+      if (
+        next.analysis === undefined &&
+        previousPrompt.analysis !== undefined
+      ) {
+        next.analysis = previousPrompt.analysis;
+        promptChanged = true;
+      }
+      if (
+        next.recommendedAnswer === undefined &&
+        previousPrompt.recommendedAnswer !== undefined
+      ) {
+        next.recommendedAnswer = previousPrompt.recommendedAnswer;
+        promptChanged = true;
+      }
+      if (
+        next.recommendationBasedOnAnalysis === undefined &&
+        previousPrompt.recommendationBasedOnAnalysis !== undefined
+      ) {
+        next.recommendationBasedOnAnalysis =
+          previousPrompt.recommendationBasedOnAnalysis;
+        promptChanged = true;
+      }
+      if (promptChanged) {
+        questionChanged = true;
+      }
+      return promptChanged ? next : prompt;
+    });
+    if (!questionChanged) {
+      return question;
+    }
+    changed = true;
+    return {
+      ...question,
+      prompts
+    };
+  });
+  return changed
+    ? {
+        ...incoming,
+        report: {
+          ...incoming.report,
+          questions
+        }
+      }
+    : incoming;
 }
 
 function formatElapsed(milliseconds: number): string {
@@ -349,12 +544,14 @@ function ReportScoreChart({
       ? left + chartWidth / 2
       : left + (index / (questions.length - 1)) * chartWidth;
   const yFor = (score: number): number =>
-    top + ((5 - Math.min(5, Math.max(1, score))) / 4) * chartHeight;
+    top +
+    ((100 - Math.min(100, Math.max(0, score))) / 100) *
+      chartHeight;
   const plotted = questions.map((question, index) => ({
     index,
     question,
     x: xFor(index),
-    y: question.score === null ? null : yFor(question.score)
+    y: question.score === null ? null : yFor(score100(question.score))
   }));
   const scored = plotted.filter(
     (point): point is typeof point & { y: number } => point.y !== null
@@ -380,7 +577,7 @@ function ReportScoreChart({
       ? `逐题评分：${scored
           .map(
             (point) =>
-              `第 ${point.index + 1} 题 ${point.question.title} ${point.question.score!.toFixed(1)} 分`
+              `第 ${point.index + 1} 题 ${point.question.title} ${score100(point.question.score!)} / 100`
           )
           .join("，")}`
       : "逐题评分：暂无可绘制的分数";
@@ -389,7 +586,7 @@ function ReportScoreChart({
     <figure className="report-score-chart">
       <figcaption>
         <span>逐题评分走势</span>
-        <small>1–5 分，未评分题目留空</small>
+        <small>百分制（0–100），未评分题目留空</small>
       </figcaption>
       {scored.length > 0 ? (
         <svg
@@ -410,7 +607,7 @@ function ReportScoreChart({
               <stop offset="1" stopColor="#3775ff" stopOpacity="0.015" />
             </linearGradient>
           </defs>
-          {[5, 4, 3, 2, 1].map((value) => {
+          {[100, 80, 60, 40, 20, 0].map((value) => {
             const y = yFor(value);
             return (
               <g key={value}>
@@ -454,7 +651,7 @@ function ReportScoreChart({
               <g key={point.question.topicId}>
                 <title>
                   第 {point.index + 1} 题 · {point.question.title} ·{" "}
-                  {point.question.score!.toFixed(1)} 分
+                  {score100(point.question.score!)} / 100
                 </title>
                 {isLast ? (
                   <circle
@@ -675,15 +872,29 @@ function EvidenceText({
 }
 
 export function QuestionReport({
+  actionsDisabled = false,
+  activeView,
   answers = [],
+  onBackfillScores,
   onGenerateRecommendations,
+  onSelectView,
   question,
-  recommendationRequest
+  recommendationRequest,
+  scoreError,
+  scoring = false,
+  scoringDisabled = false
 }: {
+  actionsDisabled?: boolean;
+  activeView?: QuestionView;
   answers?: readonly RoundDetail["answers"][number][];
+  onBackfillScores?: () => void;
   onGenerateRecommendations?: () => void;
+  onSelectView?: (view: QuestionView) => void;
   question: ReportQuestion;
   recommendationRequest?: RecommendationRequestState;
+  scoreError?: string;
+  scoring?: boolean;
+  scoringDisabled?: boolean;
 }) {
   const [activeKey, setActiveKey] = useState("");
   const [evidenceActivation, setEvidenceActivation] = useState<{
@@ -693,23 +904,38 @@ export function QuestionReport({
   const [improvementHighlight, setImprovementHighlight] =
     useState<ReportEvidence | null>(null);
   const activationSequence = useRef(0);
-  const transcriptEvidence = [
-    ...question.evidence,
-    ...question.dimensions.flatMap((dimension) => dimension.evidence)
-  ];
-  const rawAnsweredPrompts = question.prompts.filter(
-    (prompt) => Boolean(prompt.answerText && prompt.answerId)
-  );
+  const prompts = questionPrompts(question);
+  const resolvedView =
+    activeView !== undefined && questionViewExists(question, activeView)
+      ? activeView
+      : defaultQuestionView(question);
+  const selectedPrompt =
+    resolvedView.kind === "prompt"
+      ? prompts.find((prompt) => prompt.id === resolvedView.promptId) ?? null
+      : null;
+  const rawAnsweredPrompts = prompts.filter(promptIsAnswered);
   const hasPromptRecommendation = rawAnsweredPrompts.some(
     (prompt) => promptRecommendedAnswer(prompt) !== ""
   );
   const missingPromptDetails = rawAnsweredPrompts.some(
     (prompt) =>
-      !prompt.recommendationBasedOnAnalysis || promptRecommendedAnswer(prompt) === "" || !prompt.analysis
+      prompt.recommendationBasedOnAnalysis !== true ||
+      promptRecommendedAnswer(prompt) === "" ||
+      prompt.analysis === undefined
   );
   const legacyReferenceAnswer = !hasPromptRecommendation
     ? question.referenceAnswer?.trim() ?? ""
     : "";
+  const needsScore = questionNeedsScore(question);
+  const summaryMode = resolvedView.kind === "summary";
+  const headerScore = summaryMode
+    ? question.score
+    : selectedPrompt?.score ?? null;
+  const selectedDimensions = selectedPrompt?.dimensions ?? [];
+  // Legacy reports may only have evidence on the topic's scoring dimensions.
+  const transcriptEvidence = (selectedDimensions.length ? selectedDimensions : question.dimensions)
+    .flatMap(dimension => dimension.evidence)
+    .filter(evidence => evidence.answerId === selectedPrompt?.answerId);
 
   useEffect(() => {
     if (evidenceActivation) {
@@ -718,13 +944,31 @@ export function QuestionReport({
   }, [evidenceActivation]);
 
   function activateEvidence(evidence: ReportEvidence): void {
-    const key = evidenceKey(evidence);
-    setActiveKey(key);
+    setActiveKey(evidenceKey(evidence));
     setImprovementHighlight(null);
     setEvidenceActivation({
       answerId: evidence.answerId,
       sequence: ++activationSequence.current
     });
+  }
+
+  function activateDimensionEvidence(evidence: ReportEvidence): void {
+    if (summaryMode && onSelectView) {
+      const targetPrompt = prompts.find(
+        (prompt) => prompt.answerId === evidence.answerId
+      );
+      if (targetPrompt) {
+        setActiveKey(evidenceKey(evidence));
+        setImprovementHighlight(null);
+        setEvidenceActivation({
+          answerId: evidence.answerId,
+          sequence: ++activationSequence.current
+        });
+        onSelectView({ kind: "prompt", promptId: targetPrompt.id });
+        return;
+      }
+    }
+    activateEvidence(evidence);
   }
 
   function activateImprovement(evidence: ReportEvidence): void {
@@ -736,6 +980,47 @@ export function QuestionReport({
     });
   }
 
+  function renderDimensions(
+    dimensions: readonly ReportDimensionScore[]
+  ) {
+    if (dimensions.length === 0) {
+      return null;
+    }
+    return (
+      <dl className="report-question-dimensions">
+        {dimensions.map((dimension) => (
+          <div
+            className={
+              dimension.score < 4
+                ? "report-question-dimension report-question-dimension--warn"
+                : "report-question-dimension"
+            }
+            key={dimension.id}
+          >
+            <dt>{dimension.label}</dt>
+            <dd>
+              <strong>{score100(dimension.score)}</strong>
+              <small>/ 100</small>
+            </dd>
+            <span
+              aria-hidden="true"
+              className="report-question-dimension__track"
+            >
+              <i style={{ width: `${percentWidth(dimension.score)}%` }} />
+            </span>
+            <p>{dimension.reason}</p>
+            <EvidenceLinks
+              activeKey={activeKey}
+              evidence={dimension.evidence}
+              label={`${dimension.label}证据`}
+              onActivate={activateDimensionEvidence}
+            />
+          </div>
+        ))}
+      </dl>
+    );
+  }
+
   return (
     <article
       className="report-question"
@@ -745,146 +1030,248 @@ export function QuestionReport({
     >
       <header className="report-question-heading">
         <div className="report-question-heading__main">
-          <span className={`report-question-status report-question-status--${question.status}`}>
+          <span
+            className={`report-question-status report-question-status--${question.status}`}
+          >
             {QUESTION_STATUS[question.status]}
           </span>
           <h4>{question.title}</h4>
           <p>{question.objective}</p>
         </div>
         <div className="report-question-score">
-          <span>主问题得分</span>
-          <strong>{formatScore(question.score)}</strong>
+          <span>{summaryMode ? "整题得分" : "本次回答得分"}</span>
+          <strong>{formatScore(headerScore)}</strong>
+          {headerScore === null ? null : <small>/ 100</small>}
+          {needsScore && onBackfillScores ? (
+            <button
+              className="report-score-backfill"
+              disabled={scoring || scoringDisabled}
+              type="button"
+              onClick={onBackfillScores}
+            >
+              {scoring ? "正在补评分…" : "补评分"}
+            </button>
+          ) : null}
         </div>
       </header>
 
-      <div className="report-transcript">
-        {question.prompts.map((prompt) => {
-          const answer =
-            answers.find((item) => item.id === prompt.answerId) ??
-            answers.find((item) => item.promptId === prompt.id);
-          const estimateText =
-            answer?.inputMode === "text"
-              ? speechEstimateText(prompt.answerText ?? answer.text)
-              : null;
-          const recommendation = promptRecommendedAnswer(prompt);
-          const analysis = prompt.analysis;
-          const highlightedEvidence =
-            improvementHighlight?.answerId === prompt.answerId
-              ? improvementHighlight
-              : null;
-          return (
-            <div className="report-transcript-item" key={prompt.id}>
+      {scoreError ? (
+        <p className="report-score-error" role="alert">
+          {scoreError}
+        </p>
+      ) : null}
+
+      {summaryMode ? (
+        <div className="report-question-summary">
+          {renderDimensions(question.dimensions)}
+          <section className="report-question-feedback report-question-feedback--summary">
+            <h5>整题建议</h5>
+            <div className="report-question-feedback__body">
+              {question.strengths.length > 0 ? (
+                <section className="report-question-feedback__block report-question-feedback__block--strengths">
+                  <h6>整题亮点</h6>
+                  <ul>
+                    {question.strengths.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+              {question.improvements.length > 0 ? (
+                <section className="report-question-feedback__block report-question-feedback__block--improvements">
+                  <h6>整题改进点</h6>
+                  <ul>
+                    {question.improvements.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+              {question.gaps.length > 0 ? (
+                <section className="report-question-feedback__block report-question-feedback__block--gaps">
+                  <h6>整题待补内容</h6>
+                  <ul>
+                    {question.gaps.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </section>
+              ) : question.status === "skipped" ? (
+                <section className="report-question-feedback__block report-question-feedback__block--gaps">
+                  <h6>整题待补内容</h6>
+                  <p>本题已跳过，暂无补充项。</p>
+                </section>
+              ) : null}
+              {question.notes.length > 0 ? (
+                <section className="report-question-feedback__block">
+                  <h6>整题补充建议</h6>
+                  <p>{question.notes.join(" ")}</p>
+                </section>
+              ) : null}
+              {question.strengths.length === 0 &&
+              question.improvements.length === 0 &&
+              question.gaps.length === 0 &&
+              question.notes.length === 0 &&
+              question.status !== "skipped" ? (
+                <p className="report-side-empty">本题暂无整题建议。</p>
+              ) : null}
+            </div>
+          </section>
+          {legacyReferenceAnswer ? (
+            <section className="report-reference">
+              <h5>参考答法</h5>
+              <p>{legacyReferenceAnswer}</p>
+            </section>
+          ) : null}
+        </div>
+      ) : selectedPrompt ? (
+        <div className="report-selected-answer">
+          <div className="report-transcript">
+            <div className="report-transcript-item">
               <div className="report-prompt-line">
-                <span>{prompt.kind === "follow_up" ? "追问" : "原题"}</span>
+                <span>
+                  {selectedPrompt.kind === "follow_up" ? "追问" : "主问题"}
+                </span>
                 <div>
-                  <p>{prompt.text}</p>
-                  {prompt.elapsedMs !== null ? (
+                  <p>{selectedPrompt.text}</p>
+                  {selectedPrompt.elapsedMs !== null ? (
                     <time
                       className="report-prompt-time"
-                      dateTime={`PT${Math.floor(prompt.elapsedMs / 1_000)}S`}
+                      dateTime={`PT${Math.floor(
+                        selectedPrompt.elapsedMs / 1_000
+                      )}S`}
                     >
-                      作答用时 {formatElapsed(prompt.elapsedMs)}
+                      作答用时 {formatElapsed(selectedPrompt.elapsedMs)}
                     </time>
                   ) : null}
-                  {estimateText ? (
-                    <span className="report-prompt-time">
-                      {estimateText}
-                    </span>
-                  ) : null}
+                  {(() => {
+                    const answer =
+                      answers.find(
+                        (item) => item.id === selectedPrompt.answerId
+                      ) ??
+                      answers.find(
+                        (item) => item.promptId === selectedPrompt.id
+                      );
+                    if (answer?.inputMode !== "text") {
+                      return null;
+                    }
+                    const estimateText = speechEstimateText(
+                      selectedPrompt.answerText ?? answer.text
+                    );
+                    return estimateText ? (
+                      <span className="report-prompt-time">{estimateText}</span>
+                    ) : null;
+                  })()}
                 </div>
               </div>
-              {prompt.answerText && prompt.answerId ? (
+              {selectedPrompt.answerText && selectedPrompt.answerId ? (
                 <div className="report-answer-line">
                   <span>原始回答</span>
                   <p
                     className="report-answer-text"
-                    id={answerElementId(prompt.answerId)}
+                    id={answerElementId(selectedPrompt.answerId)}
                     tabIndex={-1}
                   >
                     <EvidenceText
-                      answerId={prompt.answerId}
+                      answerId={selectedPrompt.answerId}
                       activeKey={activeKey}
                       evidence={transcriptEvidence}
-                      highlightEvidence={highlightedEvidence}
+                      highlightEvidence={
+                        improvementHighlight?.answerId ===
+                        selectedPrompt.answerId
+                          ? improvementHighlight
+                          : null
+                      }
                       onActivate={activateEvidence}
-                      text={prompt.answerText}
+                      text={selectedPrompt.answerText}
                     />
                   </p>
                 </div>
-              ) : null}
-              {analysis ? (
-                <div className="report-answer-analysis">
-                  <span>回答分析</span>
-                  <div className="report-answer-analysis__body">
-                    {analysis.strengths.length > 0 ? (
-                      <section>
-                        <h6>亮点</h6>
-                        <ul>
-                          {analysis.strengths.map((item, index) => (
-                            <li key={`${index}:${item}`}>{item}</li>
-                          ))}
-                        </ul>
-                      </section>
-                    ) : null}
-                    {analysis.improvements.length > 0 ? (
-                      <section>
-                        <h6>改进点</h6>
-                        <ul className="report-analysis-improvements">
-                          {analysis.improvements.map((item, index) => {
-                            const evidence =
-                              item.evidence?.answerId === prompt.answerId
-                                ? item.evidence
-                                : null;
-                            if (evidence === null) {
-                              return (
-                                <li key={`${index}:${item.text}`}>
-                                  <span>{item.text}</span>
-                                </li>
-                              );
-                            }
-                            const active =
-                              highlightedEvidence !== null &&
-                              evidenceKey(highlightedEvidence) ===
-                                evidenceKey(evidence);
+              ) : (
+                <p className="report-side-empty">本次未作答。</p>
+              )}
+            </div>
+          </div>
+
+          {renderDimensions(selectedDimensions)}
+
+          {selectedPrompt.analysis ? (
+            <div className="report-answer-analysis">
+              <span>回答分析</span>
+              <div className="report-answer-analysis__body">
+                {selectedPrompt.analysis.strengths.length > 0 ? (
+                  <section>
+                    <h6>亮点</h6>
+                    <ul>
+                      {selectedPrompt.analysis.strengths.map((item, index) => (
+                        <li key={`${index}:${item}`}>{item}</li>
+                      ))}
+                    </ul>
+                  </section>
+                ) : null}
+                {selectedPrompt.analysis.improvements.length > 0 ? (
+                  <section>
+                    <h6>改进点</h6>
+                    <ul className="report-analysis-improvements">
+                      {selectedPrompt.analysis.improvements.map(
+                        (item, index) => {
+                          const evidence =
+                            item.evidence?.answerId ===
+                            selectedPrompt.answerId
+                              ? item.evidence
+                              : null;
+                          if (evidence === null) {
                             return (
                               <li key={`${index}:${item.text}`}>
-                                <button
-                                  aria-pressed={active}
-                                  className="report-analysis-improvement"
-                                  type="button"
-                                  onClick={() => activateImprovement(evidence)}
-                                >
-                                  {item.text}
-                                </button>
+                                <span>{item.text}</span>
                               </li>
                             );
-                          })}
-                        </ul>
-                      </section>
-                    ) : null}
-                    {analysis.gaps.length > 0 ? (
-                      <section>
-                        <h6>待补内容</h6>
-                        <ul>
-                          {analysis.gaps.map((item, index) => (
-                            <li key={`${index}:${item}`}>{item}</li>
-                          ))}
-                        </ul>
-                      </section>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
-              {prompt.answerText && prompt.answerId && recommendation ? (
-                <div className="report-recommendation-line">
-                  <span>推荐回答</span>
-                  <p>{recommendation}</p>
-                </div>
-              ) : null}
+                          }
+                          const active =
+                            improvementHighlight !== null &&
+                            evidenceKey(improvementHighlight) ===
+                              evidenceKey(evidence);
+                          return (
+                            <li key={`${index}:${item.text}`}>
+                              <button
+                                aria-pressed={active}
+                                className="report-analysis-improvement"
+                                type="button"
+                                onClick={() => activateImprovement(evidence)}
+                              >
+                                {item.text}
+                              </button>
+                            </li>
+                          );
+                        }
+                      )}
+                    </ul>
+                  </section>
+                ) : null}
+                {selectedPrompt.analysis.gaps.length > 0 ? (
+                  <section>
+                    <h6>待补内容</h6>
+                    <ul>
+                      {selectedPrompt.analysis.gaps.map((item, index) => (
+                        <li key={`${index}:${item}`}>{item}</li>
+                      ))}
+                    </ul>
+                  </section>
+                ) : null}
+              </div>
             </div>
-          );
-        })}
-      </div>
+          ) : null}
+
+          {promptRecommendedAnswer(selectedPrompt) ? (
+            <div className="report-recommendation-line">
+              <span>推荐回答</span>
+              <p>{promptRecommendedAnswer(selectedPrompt)}</p>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <p className="report-empty-module">本题暂无可展示的作答。</p>
+      )}
 
       {onGenerateRecommendations && missingPromptDetails ? (
         <div className="report-recommendation-action">
@@ -896,7 +1283,9 @@ export function QuestionReport({
           <button
             aria-busy={recommendationRequest?.status === "loading"}
             className="report-recommendation-button"
-            disabled={recommendationRequest?.status === "loading"}
+            disabled={
+              actionsDisabled || recommendationRequest?.status === "loading"
+            }
             type="button"
             onClick={onGenerateRecommendations}
           >
@@ -905,112 +1294,11 @@ export function QuestionReport({
               ? "正在生成分析与推荐回答…"
               : recommendationRequest?.status === "error"
                 ? "重试生成逐条分析"
-                : rawAnsweredPrompts.every(prompt => prompt.analysis)
+                : rawAnsweredPrompts.every((prompt) => prompt.analysis)
                   ? "根据分析更新推荐回答"
                   : "生成逐条分析"}
           </button>
         </div>
-      ) : null}
-
-      <EvidenceLinks
-        activeKey={activeKey}
-        evidence={question.evidence}
-        label={`${question.title}主问题证据`}
-        onActivate={activateEvidence}
-      />
-
-      {question.dimensions.length > 0 ? (
-        <dl className="report-question-dimensions">
-          {question.dimensions.map((dimension) => (
-            <div
-              className={
-                dimension.score < 4
-                  ? "report-question-dimension report-question-dimension--warn"
-                  : "report-question-dimension"
-              }
-              key={dimension.id}
-            >
-              <dt>{dimension.label}</dt>
-              <dd>{dimension.score.toFixed(1)}</dd>
-              <span
-                aria-hidden="true"
-                className="report-question-dimension__track"
-              >
-                <i
-                  style={{
-                    width: `${Math.min(5, Math.max(0, dimension.score)) * 20}%`
-                  }}
-                />
-              </span>
-              <p>{dimension.reason}</p>
-              <EvidenceLinks
-                activeKey={activeKey}
-                evidence={dimension.evidence}
-                label={`${dimension.label}证据`}
-                onActivate={activateEvidence}
-              />
-            </div>
-          ))}
-        </dl>
-      ) : null}
-
-      {question.strengths.length > 0 ||
-      question.improvements.length > 0 ||
-      question.gaps.length > 0 ||
-      question.notes.length > 0 ||
-      question.status === "skipped" ? (
-        <details className="report-question-feedback">
-          <summary>整题建议</summary>
-          <div className="report-question-feedback__body">
-            {question.strengths.length > 0 ? (
-              <section className="report-question-feedback__block report-question-feedback__block--strengths">
-                <h6>整题亮点</h6>
-                <ul>
-                  {question.strengths.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ul>
-              </section>
-            ) : null}
-            {question.improvements.length > 0 ? (
-              <section className="report-question-feedback__block report-question-feedback__block--improvements">
-                <h6>整题改进点</h6>
-                <ul>
-                  {question.improvements.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ul>
-              </section>
-            ) : null}
-            {question.gaps.length > 0 ? (
-              <section className="report-question-feedback__block report-question-feedback__block--gaps">
-                <h6>整题待补内容</h6>
-                <ul>
-                  {question.gaps.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ul>
-              </section>
-            ) : question.status === "skipped" ? (
-              <section className="report-question-feedback__block report-question-feedback__block--gaps">
-                <h6>整题待补内容</h6>
-                <p>本题已跳过，暂无补充项。</p>
-              </section>
-            ) : null}
-            {question.notes.length > 0 ? (
-              <section className="report-question-feedback__block">
-                <h6>整题补充建议</h6>
-                <p>{question.notes.join(" ")}</p>
-              </section>
-            ) : null}
-          </div>
-        </details>
-      ) : null}
-      {legacyReferenceAnswer ? (
-        <section className="report-reference">
-          <h5>参考答法</h5>
-          <p>{legacyReferenceAnswer}</p>
-        </section>
       ) : null}
     </article>
   );
@@ -1060,12 +1348,35 @@ export function ReportPanel({
     openActions ? "actions" : focusTopicId === undefined ? "overview" : "questions"
   );
   const [activeTopicId, setActiveTopicId] = useState(focusTopicId ?? "");
+  const [activeView, setActiveView] = useState<QuestionView | null>(null);
+  const [scoringTopicId, setScoringTopicId] = useState<string | null>(null);
+  const [scoreErrors, setScoreErrors] = useState<Record<string, string>>({});
+  const scoringRequest = useRef<{
+    controller: AbortController;
+    roundId: string;
+    topicId: string;
+  } | null>(null);
+  const handledFocus = useRef("");
   const [pendingQuestionFocus, setPendingQuestionFocus] = useState(
     focusTopicId ?? ""
   );
   const moduleTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const questionTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const panelRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    handledFocus.current = "";
+    setActiveView(null);
+    setScoringTopicId(null);
+    setScoreErrors({});
+    return () => {
+      const request = scoringRequest.current;
+      if (request?.roundId === round.id) {
+        scoringRequest.current = null;
+        request.controller.abort();
+      }
+    };
+  }, [round.id]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1196,17 +1507,23 @@ export function ReportPanel({
     if (loadedReport === null) {
       return;
     }
-    const focusedQuestion =
-      focusTopicId === undefined
-        ? undefined
-        : loadedReport.questions.find(
-            (question) => question.topicId === focusTopicId
-          );
-    if (focusedQuestion) {
-      setActiveModule("questions");
-      setActiveTopicId(focusedQuestion.topicId);
-      setPendingQuestionFocus(focusedQuestion.topicId);
-      return;
+    const focusKey = `${round.id}\n${focusTopicId ?? ""}`;
+    if (
+      focusTopicId !== undefined &&
+      focusTopicId !== "" &&
+      handledFocus.current !== focusKey
+    ) {
+      const focusedQuestion = loadedReport.questions.find(
+        (question) => question.topicId === focusTopicId
+      );
+      if (focusedQuestion) {
+        handledFocus.current = focusKey;
+        setActiveModule("questions");
+        setActiveTopicId(focusedQuestion.topicId);
+        setActiveView(defaultQuestionView(focusedQuestion));
+        setPendingQuestionFocus(focusedQuestion.topicId);
+        return;
+      }
     }
     const fallbackTopicId = loadedReport.questions[0]?.topicId ?? "";
     setActiveTopicId((current) =>
@@ -1214,7 +1531,21 @@ export function ReportPanel({
         ? current
         : fallbackTopicId
     );
-  }, [focusTopicId, loadedReport]);
+  }, [focusTopicId, loadedReport, round.id]);
+
+  useEffect(() => {
+    const question = loadedReport?.questions.find(
+      (item) => item.topicId === activeTopicId
+    );
+    if (!question) {
+      return;
+    }
+    setActiveView((current) =>
+      current !== null && questionViewExists(question, current)
+        ? current
+        : defaultQuestionView(question)
+    );
+  }, [activeTopicId, loadedReport]);
 
   useEffect(() => {
     if (
@@ -1322,12 +1653,86 @@ export function ReportPanel({
     setActionError("");
   }
 
+  async function fillReportScores(topicId: string): Promise<void> {
+    if (
+      scoringRequest.current !== null ||
+      recommendationInFlight.current.size > 0
+    ) {
+      return;
+    }
+    const roundId = round.id;
+    const controller = new AbortController();
+    const request = { controller, roundId, topicId };
+    scoringRequest.current = request;
+    setScoringTopicId(topicId);
+    setScoreErrors((current) => {
+      if (!(topicId in current)) {
+        return current;
+      }
+      const next = { ...current };
+      delete next[topicId];
+      return next;
+    });
+    try {
+      const value = await backfillReportScores(
+        roundId,
+        { topicId },
+        controller.signal
+      );
+      if (scoringRequest.current !== request) {
+        return;
+      }
+      setState((current) => {
+        if (
+          current.status !== "loaded" ||
+          current.value.roundId !== roundId
+        ) {
+          return current;
+        }
+        return {
+          status: "loaded",
+          value: mergeReportState(value, current.value)
+        };
+      });
+      setScoreErrors((current) => {
+        if (!(topicId in current)) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[topicId];
+        return next;
+      });
+    } catch (error) {
+      if (scoringRequest.current !== request) {
+        return;
+      }
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      setScoreErrors((current) => ({
+        ...current,
+        [topicId]:
+          error instanceof Error && error.message !== ""
+            ? error.message
+            : "补评分失败，请重试。"
+      }));
+    } finally {
+      if (scoringRequest.current === request) {
+        scoringRequest.current = null;
+        setScoringTopicId(null);
+      }
+    }
+  }
+
   async function generateQuestionRecommendations(
     topicId: string
   ): Promise<void> {
     const roundId = round.id;
     const requestKey = recommendationRequestKey(roundId, topicId);
-    if (recommendationInFlight.current.has(requestKey)) {
+    if (
+      recommendationInFlight.current.has(requestKey) ||
+      scoringRequest.current !== null
+    ) {
       return;
     }
     const question = loadedReport?.questions.find(
@@ -1492,15 +1897,15 @@ export function ReportPanel({
     ) ??
     report?.questions[0] ??
     null;
-  const activeModuleIndex = REPORT_MODULES.findIndex(
-    (item) => item.id === activeModule
-  );
-  const activeQuestionIndex =
+  const effectiveActiveView =
     activeQuestion === null
-      ? -1
-      : (report?.questions.findIndex(
-          (question) => question.topicId === activeQuestion.topicId
-        ) ?? -1);
+      ? ({ kind: "summary" } satisfies QuestionView)
+      : activeView !== null && questionViewExists(activeQuestion, activeView)
+        ? activeView
+        : defaultQuestionView(activeQuestion);
+  const recommendationLoading = Object.values(recommendationRequests).some(
+    (request) => request.status === "loading"
+  );
   const weakDimensions =
     report === null
       ? []
@@ -1553,6 +1958,7 @@ export function ReportPanel({
       return;
     }
     setActiveTopicId(question.topicId);
+    setActiveView(defaultQuestionView(question));
     setPendingQuestionFocus("");
     questionTabRefs.current[index]?.focus();
   }
@@ -1724,13 +2130,13 @@ export function ReportPanel({
 
                     <dl className="report-stats">
                       <div className="report-stat report-stat--score">
-                        <dt>已答主问题均分</dt>
+                        <dt>已答大题均分</dt>
                         <dd>
                           <strong>
                             {formatScore(report.summary.averageScore)}
                           </strong>
                           {report.summary.averageScore === null ? null : (
-                            <span>/ 5</span>
+                            <span>/ 100</span>
                           )}
                         </dd>
                       </div>
@@ -1889,17 +2295,16 @@ export function ReportPanel({
                             key={dimension.id}
                           >
                             <dt>{dimension.label}</dt>
-                            <dd>{dimension.averageScore.toFixed(1)}</dd>
+                            <dd>{score100(dimension.averageScore)}</dd>
                             <span
                               aria-hidden="true"
                               className="report-dimension__track"
                             >
                               <i
                                 style={{
-                                  width: `${Math.min(
-                                    5,
-                                    Math.max(0, dimension.averageScore)
-                                  ) * 20}%`
+                                  width: `${percentWidth(
+                                    dimension.averageScore
+                                  )}%`
                                 }}
                               />
                             </span>
@@ -1951,54 +2356,96 @@ export function ReportPanel({
                       role="tablist"
                       aria-label="复盘题目"
                     >
-                      {report.questions.map((question, index) => (
-                        <button
-                          aria-controls="report-question-panel"
-                          aria-selected={
-                            question.topicId === activeQuestion.topicId
-                          }
-                          className={
-                            question.topicId === activeQuestion.topicId
-                              ? "report-question-tab report-question-tab--active"
-                              : "report-question-tab"
-                          }
-                          id={`report-question-tab-${question.topicId}`}
-                          key={question.topicId}
-                          ref={(element) => {
-                            questionTabRefs.current[index] = element;
-                          }}
-                          role="tab"
-                          tabIndex={
-                            question.topicId === activeQuestion.topicId ? 0 : -1
-                          }
-                          type="button"
-                          onClick={() => {
-                            setActiveTopicId(question.topicId);
-                            setPendingQuestionFocus("");
-                          }}
-                          onKeyDown={(event) =>
-                            handleQuestionTabKeyDown(event, index)
-                          }
-                        >
-                          <span
-                            aria-hidden="true"
-                            className="report-question-tab__index"
+                      {report.questions.map((question, index) => {
+                        const isActive =
+                          question.topicId === activeQuestion.topicId;
+                        const viewOptions = questionViewOptions(question);
+                        return (
+                          <div
+                            className={
+                              isActive
+                                ? "report-question-nav report-question-nav--active"
+                                : "report-question-nav"
+                            }
+                            key={question.topicId}
                           >
-                            {String(index + 1).padStart(2, "0")}
-                          </span>
-                          <span className="report-question-tab__title">
-                            {question.title}
-                          </span>
-                          <span
-                            aria-hidden="true"
-                            className="report-question-tab__score"
-                          >
-                            {question.score === null
-                              ? "未评"
-                              : question.score.toFixed(1)}
-                          </span>
-                        </button>
-                      ))}
+                            <button
+                              aria-controls="report-question-panel"
+                              aria-label={question.title}
+                              aria-selected={isActive}
+                              className={
+                                isActive
+                                  ? "report-question-tab report-question-tab--active"
+                                  : "report-question-tab"
+                              }
+                              id={`report-question-tab-${question.topicId}`}
+                              ref={(element) => {
+                                questionTabRefs.current[index] = element;
+                              }}
+                              role="tab"
+                              tabIndex={isActive ? 0 : -1}
+                              type="button"
+                              onClick={() => {
+                                setActiveTopicId(question.topicId);
+                                setActiveView(defaultQuestionView(question));
+                                setPendingQuestionFocus("");
+                              }}
+                              onKeyDown={(event) =>
+                                handleQuestionTabKeyDown(event, index)
+                              }
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="report-question-tab__index"
+                              >
+                                {String(index + 1).padStart(2, "0")}
+                              </span>
+                              <span className="report-question-tab__title">
+                                {question.title}
+                              </span>
+                              <span
+                                aria-hidden="true"
+                                className="report-question-tab__score"
+                              >
+                                {formatNavigationScore(question.score)}
+                              </span>
+                            </button>
+                            {isActive ? (
+                              <div
+                                aria-label={`${question.title}子视图`}
+                                className="report-question-subnav"
+                                role="group"
+                              >
+                                {viewOptions.map((option) => {
+                                  const selected =
+                                    viewKey(effectiveActiveView) === option.key;
+                                  return (
+                                    <button
+                                      aria-pressed={selected}
+                                      className={
+                                        selected
+                                          ? "report-question-subtab report-question-subtab--active"
+                                          : "report-question-subtab"
+                                      }
+                                      key={option.key}
+                                      type="button"
+                                      onClick={() => setActiveView(option.view)}
+                                    >
+                                      <span>{option.label}</span>
+                                      <span
+                                        aria-hidden="true"
+                                        className="report-question-subtab__score"
+                                      >
+                                        {formatNavigationScore(option.score)}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })}
                     </div>
                     <div
                       aria-labelledby={`report-question-tab-${activeQuestion.topicId}`}
@@ -2007,8 +2454,14 @@ export function ReportPanel({
                       role="tabpanel"
                     >
                       <QuestionReport
+                        actionsDisabled={scoringTopicId !== null}
+                        activeView={effectiveActiveView}
                         answers={round.answers}
                         key={activeQuestion.topicId}
+                        onBackfillScores={() =>
+                          void fillReportScores(activeQuestion.topicId)
+                        }
+                        onSelectView={setActiveView}
                         recommendationRequest={
                           recommendationRequests[
                             recommendationRequestKey(
@@ -2018,6 +2471,11 @@ export function ReportPanel({
                           ]
                         }
                         question={activeQuestion}
+                        scoreError={scoreErrors[activeQuestion.topicId]}
+                        scoring={scoringTopicId === activeQuestion.topicId}
+                        scoringDisabled={
+                          scoringTopicId !== null || recommendationLoading
+                        }
                         onGenerateRecommendations={() =>
                           void generateQuestionRecommendations(
                             activeQuestion.topicId

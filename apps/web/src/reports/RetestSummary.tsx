@@ -7,6 +7,7 @@ import {
   ComparisonInputTimings,
   ComparisonModelDetails
 } from "./ComparisonDetails.js";
+import { score100 } from "./score.js";
 
 const REPORT_STATUS_LABELS: Record<ReportStatus, string> = {
   failed: "报告失败",
@@ -34,7 +35,7 @@ function ScoreValue({ score }: { score: number | null }) {
   return score === null ? (
     <EmptyValue label="暂无分数" />
   ) : (
-    <span>{score.toFixed(1)}</span>
+    <span>{score100(score)}</span>
   );
 }
 

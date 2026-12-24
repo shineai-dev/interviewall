@@ -54,6 +54,7 @@ class ScenarioModel implements ModelGateway {
   readonly calls: ModelCompletionRequest[] = [];
   readonly planContexts: Array<Record<string, any>> = [];
   reportCalls = 0;
+  askFollowUp = false;
   failReportAttempts = 0;
   reportStarted!: Promise<void>;
   reportAborted!: Promise<void>;
@@ -134,6 +135,10 @@ class ScenarioModel implements ModelGateway {
       const topicPrompts = prompts.filter(
         (prompt) => prompt.topicId === context.currentTopicId
       );
+      if (this.askFollowUp && context.currentTopicId === "topic_1" && topicPrompts.length === 1) {
+        return JSON.stringify({ action: "ask", followUpNumber: 1, kind: "follow_up",
+          text: "如何验证恢复结果？", topicId: context.currentTopicId, version: 1 });
+      }
       if (topicPrompts.length > 0) {
         return JSON.stringify({ action: "complete", version: 1 });
       }
@@ -586,6 +591,70 @@ describe("round reports", () => {
     expect(report!.introduction.evidence).toEqual([
       expect.objectContaining({ quote: "容量治理", start: 4, end: 8 })
     ]);
+  });
+
+  it("aggregates dimensions, answers and topics with equal weight at each level", async () => {
+    const model = new ScenarioModel();
+    model.askFollowUp = true;
+    model.reportResolver = context => {
+      const draft = defaultReport(context) as { questions: Record<string, unknown>[] };
+      for (const [i, q] of draft.questions.entries()) {
+        q.answerScores = context.answers.filter(a => a.topicId === q.topicId).map((a, j) => ({
+          answerId: a.id, dimensions: [
+            { id: "technical_accuracy", score: i ? 5 : j ? 3 : 2, reason: "技术", quote: a.text },
+            { id: "communication", score: i ? 5 : j ? 5 : 2, reason: "表达", quote: a.text }
+          ]
+        }));
+      }
+      return draft;
+    };
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    let round = await startRound(workspace, interview.id);
+    for (const answer of ["从事运维", "先看变更记录", "检查恢复指标", "确认故障影响"]) {
+      round = await answerCurrent(workspace, round, answer);
+    }
+    await finishRound(workspace, round.id);
+    const { report } = await waitForReport(workspace, round.id, "ready");
+    const call = model.calls.find(c => c.purpose === "report")!;
+    expect(JSON.parse(call.messages[1]!.content).requestId).toBe(call.requestId);
+    expect(call.messages[1]!.content.match(/先看变更记录/g)).toHaveLength(1);
+    const [first, second] = report!.questions;
+    expect(first.prompts.map((p: { score: number }) => p.score)).toEqual([2, 4]);
+    expect(first.prompts[1].dimensions[0].evidence[0].quote).toBe("检查恢复指标");
+    expect(first.dimensions[0].score).toBe(2.5);
+    expect(first.score).toBe(3);
+    expect(second.score).toBe(5);
+    expect(report!.summary.averageScore).toBe(4);
+    expect(report!.summary.coverage.scoredQuestions).toBe(2);
+    expect(report!.scores.map((q: { score: number }) => q.score)).toEqual([3, 5]);
+  });
+
+  it("backfills legacy scores only on request and rejects mismatched evidence", async () => {
+    const model = new ScenarioModel();
+    const workspace = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(workspace);
+    const interview = await createInterview(workspace, resume.id);
+    const { round, firstAnswerText } = await createCoreRound(workspace, interview.id);
+    const { report } = await waitForReport(workspace, round.id, "ready");
+    const { topicId, answerId } = report!.questions[0];
+    const score = () => callJson<ReportStateResponse>(workspace, "POST",
+      "/api/rounds/" + round.id + "/report/scores", { topicId });
+    const respond = (quote: string) => ({ answerScores: [{ answerId, dimensions: [
+      { id: "communication", score: 4.5, reason: "表达清楚", quote }
+    ] }] });
+    model.reportResolver = () => respond("八年合成交易系统");
+    expect((await score()).status).toBe(502);
+    expect((await readReport(workspace, round.id)).report!.summary).toEqual(report!.summary);
+    model.reportResolver = () => respond(firstAnswerText);
+    const [a,b] = await Promise.all([score(), score()]);
+    expect(a.status).toBe(200);
+    expect(b.data.report!.questions[0].prompts[0].score).toBe(4.5);
+    expect(a.data.report!.summary.averageScore).toBe(4.5);
+    expect(a.data.report!.learningPlan).toEqual(report!.learningPlan);
+    expect((await score()).status).toBe(200);
+    expect(model.reportCalls).toBe(3);
   });
 
   it("uses saved analysis after a failed rewrite without repeating analysis", async () => {

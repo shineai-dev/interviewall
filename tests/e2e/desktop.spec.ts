@@ -649,6 +649,25 @@ test("shares Web and Electron interview, voice, resume, retest, and trend state"
   await expect(comparison.locator(".comparison-child")).toHaveCount(1);
 
   await interviewCard.getByRole("button", { name: "收起多轮对比" }).click();
+  await web.getByRole("tab", { name: "工作台" }).click();
+  const insight = web.getByRole("complementary", {
+    name: "评分与能力分析"
+  });
+  await expect(insight).toBeVisible();
+  await expect(insight.locator(".ia-big-score strong")).toHaveText("80");
+  await expect(insight.locator(".ia-big-score")).toContainText("/ 100");
+  await expect(insight.locator(".ia-big-score")).toContainText("持平");
+  await expect(
+    insight.locator(".ia-trend text").filter({ hasText: /^\d+$/ })
+  ).toHaveText(["100", "80", "60", "40", "20"]);
+  await expect(insight.locator(".ia-bars .ia-bar strong")).toHaveText([
+    "80",
+    "80"
+  ]);
+  await expect(insight.locator(".ia-tip")).toContainText(
+    "暂无低于 80 分的维度"
+  );
+  await web.getByRole("tab", { name: "面试" }).click();
   await interviewCard.getByRole("button", { name: "开新一轮" }).click();
   await expect(web.getByText("保存版本 v4")).toBeVisible();
   await web.getByRole("button", { name: "开始新一轮" }).click();

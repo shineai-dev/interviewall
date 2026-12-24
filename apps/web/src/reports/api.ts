@@ -17,6 +17,10 @@ export interface ReportRecommendationsResponse {
   analyses: Record<string, NonNullable<ReportPrompt["analysis"]>>;
 }
 
+export interface BackfillReportScoresRequest {
+  topicId: string;
+}
+
 async function requestJson<T>(
   path: string,
   init?: RequestInit
@@ -82,6 +86,21 @@ export function generateReportRecommendations(
     {
       body: JSON.stringify(input),
       method: "POST"
+    }
+  );
+}
+
+export function backfillReportScores(
+  roundId: string,
+  input: BackfillReportScoresRequest,
+  signal?: AbortSignal
+): Promise<ReportState> {
+  return requestJson<ReportState>(
+    `/api/rounds/${encodeURIComponent(roundId)}/report/scores`,
+    {
+      body: JSON.stringify(input),
+      method: "POST",
+      signal
     }
   );
 }

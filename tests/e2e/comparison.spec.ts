@@ -305,6 +305,24 @@ test("compares formal rounds with nested retests and evidence links", async ({
     comparison.getByTestId("formal-score-point")
   ).toHaveCount(2);
   await expect(
+    comparison.locator(".comparison-trend figcaption")
+  ).toContainText("百分制");
+  const trendChart = comparison.locator(".comparison-chart");
+  await expect(
+    trendChart.locator(".comparison-chart-value")
+  ).toHaveText(["80", "80"]);
+  await expect(
+    trendChart
+      .locator(".comparison-chart-axis")
+      .filter({ hasText: /^\d+$/ })
+  ).toHaveText(["20", "40", "60", "80", "100"]);
+  await expect(
+    comparison
+      .locator(".comparison-table tbody tr")
+      .filter({ hasText: "已答均分" })
+      .locator("td")
+  ).toHaveText(["80", "80"]);
+  await expect(
     comparison.getByRole("columnheader", { name: "第 1 轮" })
   ).toBeVisible();
   await expect(
@@ -344,6 +362,19 @@ test("compares formal rounds with nested retests and evidence links", async ({
   await expect(
     childOneSummary.getByRole("link", { name: "重练来源" })
   ).toBeVisible();
+  await expect(
+    childOneSummary
+      .locator(".comparison-child-stats")
+      .getByText("60", { exact: true })
+  ).toBeVisible();
+  const childTwoSummary = comparison
+    .locator(".comparison-child")
+    .filter({ hasText: "2 版简历" });
+  const childTwoTopic = childTwoSummary
+    .locator(".comparison-child-table tbody tr")
+    .first();
+  await expect(childTwoTopic.locator("td").nth(0)).toContainText("80");
+  await expect(childTwoTopic.locator("td").nth(1)).toContainText("60");
   await expect(
     comparison.getByRole("link", { name: "查看父轮证据" }).first()
   ).toBeVisible();

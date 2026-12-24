@@ -27,6 +27,7 @@ import type {
 } from "../../../../packages/contracts/src/index.js";
 import { listInterviews, listRounds } from "../interviews/api.js";
 import { readComparison } from "../reports/api.js";
+import { score100 } from "../reports/score.js";
 import "./Dashboard.css";
 
 interface DashboardProps {
@@ -213,7 +214,9 @@ function scoreLabel(record: DashboardRecord): string {
   }
   if (status === "ready") {
     const score = record.summary?.averageScore;
-    return score === null || score === undefined ? "已就绪" : score.toFixed(1);
+    return score === null || score === undefined
+      ? "已就绪"
+      : String(score100(score));
   }
   return REPORT_STATUS_LABELS[status];
 }
@@ -382,13 +385,16 @@ function TrendChart({ points }: { points: readonly TrendPoint[] }) {
   const bottom = 29;
   const plotWidth = width - left - right;
   const plotHeight = height - top - bottom;
+  const y = (score: number): number =>
+    top +
+    ((100 - clamp(score100(score), 20, 100)) / 80) * plotHeight;
   const coordinates = points.map((point, index) => ({
     ...point,
     x:
       points.length === 1
         ? left + plotWidth / 2
         : left + (index / (points.length - 1)) * plotWidth,
-    y: top + ((5 - clamp(point.score, 1, 5)) / 4) * plotHeight
+    y: y(point.score)
   }));
   let linePath = "";
   if (coordinates.length > 0) {
@@ -411,7 +417,7 @@ function TrendChart({ points }: { points: readonly TrendPoint[] }) {
         } ${top + plotHeight} Z`
       : "";
   const accessibleLabel = `最近 ${points.length} 轮评分 ${points
-    .map((point) => point.score.toFixed(1))
+    .map((point) => score100(point.score))
     .join("、")}`;
 
   return (
@@ -428,14 +434,14 @@ function TrendChart({ points }: { points: readonly TrendPoint[] }) {
         </linearGradient>
       </defs>
       {[5, 4, 3, 2, 1].map((value) => {
-        const y = top + ((5 - value) / 4) * plotHeight;
+        const tickY = y(value);
         return (
           <g key={value}>
-            <text x="2" y={y + 4}>
-              {value}
+            <text x="2" y={tickY + 4}>
+              {score100(value)}
             </text>
             <path
-              d={`M${left - 4} ${y}H${width - right}`}
+              d={`M${left - 4} ${tickY}H${width - right}`}
               stroke="#e2e7ef"
               strokeDasharray="3 3"
             />
@@ -479,7 +485,7 @@ function TrendChart({ points }: { points: readonly TrendPoint[] }) {
               strokeWidth="2"
               fill={isLatest ? "#316aff" : "#ffffff"}
             >
-              <title>{`${point.fullDate} · ${point.score.toFixed(1)} 分`}</title>
+              <title>{`${point.fullDate} · ${score100(point.score)} 分`}</title>
             </circle>
             <circle
               cx={point.x}
@@ -488,7 +494,7 @@ function TrendChart({ points }: { points: readonly TrendPoint[] }) {
               fill="transparent"
               pointerEvents="all"
             >
-              <title>{`${point.fullDate} · ${point.score.toFixed(1)} 分`}</title>
+              <title>{`${point.fullDate} · ${score100(point.score)} 分`}</title>
             </circle>
           </g>
         );
@@ -676,18 +682,19 @@ export function Dashboard({
   const previousScored = scoredRecords[scoredRecords.length - 2] ?? null;
   const latestAnalyticsRecord = latestScored?.record ?? null;
   const latestScore = latestScored?.score ?? null;
+  const previousScore = previousScored?.score ?? null;
   const delta =
-    latestScored && previousScored
-      ? latestScored.score - previousScored.score
+    latestScore !== null && previousScore !== null
+      ? score100(latestScore) - score100(previousScore)
       : null;
   const deltaText =
     delta === null
       ? null
-      : Math.abs(delta) < 0.05
+      : delta === 0
         ? "持平"
         : delta > 0
-          ? `+${delta.toFixed(1)}`
-          : delta.toFixed(1);
+          ? `+${delta}`
+          : String(delta);
   const chartPoints: TrendPoint[] = scoredRecords
     .slice(-period)
     .map(({ record, score }) => {
@@ -1175,15 +1182,15 @@ export function Dashboard({
                 <>
                   <div className="ia-big-score">
                     <strong>
-                      {latestScore === null ? "—" : latestScore.toFixed(1)}
+                      {latestScore === null ? "—" : score100(latestScore)}
                     </strong>
-                    <span>/ 5</span>
+                    <span>/ 100</span>
                     {deltaText ? (
                       <b
                         className={
-                          delta !== null && delta < -0.05
+                          delta !== null && delta < 0
                             ? "is-down"
-                            : delta !== null && delta > 0.05
+                            : delta !== null && delta > 0
                               ? "is-up"
                               : "is-flat"
                         }
@@ -1218,7 +1225,7 @@ export function Dashboard({
                   <div className="ia-bars">
                     {dimensions.map((dimension) => {
                       const width = clamp(
-                        (dimension.averageScore / 5) * 100,
+                        score100(dimension.averageScore),
                         0,
                         100
                       );
@@ -1230,15 +1237,15 @@ export function Dashboard({
                               : "ia-bar"
                           }
                           key={dimension.id}
-                          title={`${dimension.label} ${dimension.averageScore.toFixed(
-                            1
+                          title={`${dimension.label} ${score100(
+                            dimension.averageScore
                           )}`}
                         >
                           <span>{dimension.label}</span>
                           <span className="ia-track" aria-hidden="true">
                             <i style={{ width: `${width}%` }} />
                           </span>
-                          <strong>{dimension.averageScore.toFixed(1)}</strong>
+                          <strong>{score100(dimension.averageScore)}</strong>
                         </div>
                       );
                     })}
@@ -1249,7 +1256,7 @@ export function Dashboard({
                       ? weakDimensions
                           .map((dimension) => dimension.label)
                           .join("、")
-                      : "暂无低于 4.0 的维度"}
+                      : `暂无低于 ${score100(4)} 分的维度`}
                   </div>
                 </>
               ) : (
