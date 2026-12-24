@@ -1204,148 +1204,154 @@ export function QuestionReport({
           ) : null}
         </div>
       ) : selectedPrompt ? (
-        <div className="report-selected-answer">
-          <div className="report-transcript">
-            <div className="report-transcript-item">
-              <div className="report-prompt-line">
-                <span>
-                  {selectedPrompt.kind === "intro" ? "开场要求" : selectedPrompt.kind === "follow_up" ? "追问" : "主问题"}
-                </span>
-                <div>
-                  <p>{selectedPrompt.text}</p>
-                  {selectedPrompt.elapsedMs !== null ? (
-                    <time
-                      className="report-prompt-time"
-                      dateTime={`PT${Math.floor(
-                        selectedPrompt.elapsedMs / 1_000
-                      )}S`}
-                    >
-                      作答用时 {formatElapsed(selectedPrompt.elapsedMs)}
-                    </time>
-                  ) : null}
-                  {(() => {
-                    const answer =
-                      answers.find(
-                        (item) => item.id === selectedPrompt.answerId
-                      ) ??
-                      answers.find(
-                        (item) => item.promptId === selectedPrompt.id
-                      );
-                    if (answer?.inputMode !== "text") {
-                      return null;
-                    }
-                    const estimateText = speechEstimateText(
-                      selectedPrompt.answerText ?? answer.text
-                    );
-                    return estimateText ? (
-                      <span className="report-prompt-time">{estimateText}</span>
-                    ) : null;
-                  })()}
-                </div>
-              </div>
-              {selectedPrompt.answerText && selectedPrompt.answerId ? (
-                <div className="report-answer-line">
-                  <span>原始回答</span>
-                  <p
-                    className="report-answer-text"
-                    id={answerElementId(selectedPrompt.answerId)}
-                    tabIndex={-1}
-                  >
-                    <EvidenceText
-                      answerId={selectedPrompt.answerId}
-                      activeKey={activeKey}
-                      evidence={transcriptEvidence}
-                      highlightEvidence={
-                        improvementHighlight?.answerId ===
-                        selectedPrompt.answerId
-                          ? improvementHighlight
-                          : null
+        <div className="report-answer-layout">
+          <div className="report-selected-answer">
+            <div className="report-transcript">
+              <div className="report-transcript-item">
+                <div className="report-prompt-line">
+                  <span>
+                    {selectedPrompt.kind === "intro" ? "开场要求" : selectedPrompt.kind === "follow_up" ? "追问" : "主问题"}
+                  </span>
+                  <div>
+                    <p>{selectedPrompt.text}</p>
+                    {selectedPrompt.elapsedMs !== null ? (
+                      <time
+                        className="report-prompt-time"
+                        dateTime={`PT${Math.floor(
+                          selectedPrompt.elapsedMs / 1_000
+                        )}S`}
+                      >
+                        作答用时 {formatElapsed(selectedPrompt.elapsedMs)}
+                      </time>
+                    ) : null}
+                    {(() => {
+                      const answer =
+                        answers.find(
+                          (item) => item.id === selectedPrompt.answerId
+                        ) ??
+                        answers.find(
+                          (item) => item.promptId === selectedPrompt.id
+                        );
+                      if (answer?.inputMode !== "text") {
+                        return null;
                       }
-                      onActivate={activateEvidence}
-                      text={selectedPrompt.answerText}
-                    />
-                  </p>
+                      const estimateText = speechEstimateText(
+                        selectedPrompt.answerText ?? answer.text
+                      );
+                      return estimateText ? (
+                        <span className="report-prompt-time">{estimateText}</span>
+                      ) : null;
+                    })()}
+                  </div>
                 </div>
-              ) : (
-                <p className="report-side-empty">本次未作答。</p>
-              )}
+                {selectedPrompt.answerText && selectedPrompt.answerId ? (
+                  <div className="report-answer-line">
+                    <span>原始回答</span>
+                    <p
+                      className="report-answer-text"
+                      id={answerElementId(selectedPrompt.answerId)}
+                      tabIndex={-1}
+                    >
+                      <EvidenceText
+                        answerId={selectedPrompt.answerId}
+                        activeKey={activeKey}
+                        evidence={transcriptEvidence}
+                        highlightEvidence={
+                          improvementHighlight?.answerId ===
+                          selectedPrompt.answerId
+                            ? improvementHighlight
+                            : null
+                        }
+                        onActivate={activateEvidence}
+                        text={selectedPrompt.answerText}
+                      />
+                    </p>
+                  </div>
+                ) : (
+                  <p className="report-side-empty">本次未作答。</p>
+                )}
+              </div>
             </div>
-          </div>
 
-          {renderDimensions(selectedDimensions)}
-
-          {selectedPrompt.analysis ? (
-            <div className="report-answer-analysis">
-              <span>回答分析</span>
-              <div className="report-answer-analysis__body">
-                {selectedPrompt.analysis.strengths.length > 0 ? (
-                  <section>
-                    <h6>亮点</h6>
-                    <ul>
-                      {selectedPrompt.analysis.strengths.map((item, index) => (
-                        <li key={`${index}:${item}`}>{item}</li>
-                      ))}
-                    </ul>
-                  </section>
-                ) : null}
-                {selectedPrompt.analysis.improvements.length > 0 ? (
-                  <section>
-                    <h6>改进点</h6>
-                    <ul className="report-analysis-improvements">
-                      {selectedPrompt.analysis.improvements.map(
-                        (item, index) => {
-                          const evidence =
-                            item.evidence?.answerId ===
-                            selectedPrompt.answerId
-                              ? item.evidence
-                              : null;
-                          if (evidence === null) {
+            {selectedPrompt.analysis ? (
+              <div className="report-answer-analysis">
+                <span>回答分析</span>
+                <div className="report-answer-analysis__body">
+                  {selectedPrompt.analysis.strengths.length > 0 ? (
+                    <section>
+                      <h6>亮点</h6>
+                      <ul>
+                        {selectedPrompt.analysis.strengths.map((item, index) => (
+                          <li key={`${index}:${item}`}>{item}</li>
+                        ))}
+                      </ul>
+                    </section>
+                  ) : null}
+                  {selectedPrompt.analysis.improvements.length > 0 ? (
+                    <section>
+                      <h6>改进点</h6>
+                      <ul className="report-analysis-improvements">
+                        {selectedPrompt.analysis.improvements.map(
+                          (item, index) => {
+                            const evidence =
+                              item.evidence?.answerId ===
+                              selectedPrompt.answerId
+                                ? item.evidence
+                                : null;
+                            if (evidence === null) {
+                              return (
+                                <li key={`${index}:${item.text}`}>
+                                  <span>{item.text}</span>
+                                </li>
+                              );
+                            }
+                            const active =
+                              improvementHighlight !== null &&
+                              evidenceKey(improvementHighlight) ===
+                                evidenceKey(evidence);
                             return (
                               <li key={`${index}:${item.text}`}>
-                                <span>{item.text}</span>
+                                <button
+                                  aria-pressed={active}
+                                  className="report-analysis-improvement"
+                                  type="button"
+                                  onClick={() => activateImprovement(evidence)}
+                                >
+                                  {item.text}
+                                </button>
                               </li>
                             );
                           }
-                          const active =
-                            improvementHighlight !== null &&
-                            evidenceKey(improvementHighlight) ===
-                              evidenceKey(evidence);
-                          return (
-                            <li key={`${index}:${item.text}`}>
-                              <button
-                                aria-pressed={active}
-                                className="report-analysis-improvement"
-                                type="button"
-                                onClick={() => activateImprovement(evidence)}
-                              >
-                                {item.text}
-                              </button>
-                            </li>
-                          );
-                        }
-                      )}
-                    </ul>
-                  </section>
-                ) : null}
-                {selectedPrompt.analysis.gaps.length > 0 ? (
-                  <section>
-                    <h6>待补内容</h6>
-                    <ul>
-                      {selectedPrompt.analysis.gaps.map((item, index) => (
-                        <li key={`${index}:${item}`}>{item}</li>
-                      ))}
-                    </ul>
-                  </section>
-                ) : null}
+                        )}
+                      </ul>
+                    </section>
+                  ) : null}
+                  {selectedPrompt.analysis.gaps.length > 0 ? (
+                    <section>
+                      <h6>待补内容</h6>
+                      <ul>
+                        {selectedPrompt.analysis.gaps.map((item, index) => (
+                          <li key={`${index}:${item}`}>{item}</li>
+                        ))}
+                      </ul>
+                    </section>
+                  ) : null}
+                </div>
               </div>
-            </div>
-          ) : null}
+            ) : null}
 
-          {promptRecommendedAnswer(selectedPrompt) ? (
-            <div className="report-recommendation-line">
-              <span>推荐回答</span>
-              <p>{promptRecommendedAnswer(selectedPrompt)}</p>
-            </div>
+            {promptRecommendedAnswer(selectedPrompt) ? (
+              <div className="report-recommendation-line">
+                <span>推荐回答</span>
+                <p>{promptRecommendedAnswer(selectedPrompt)}</p>
+              </div>
+            ) : null}
+          </div>
+          {selectedDimensions.length > 0 ? (
+            <aside className="report-score-rail" aria-label="评分详情" key={selectedPrompt.id}>
+              <h5>评分详情</h5>
+              {renderDimensions(selectedDimensions)}
+            </aside>
           ) : null}
         </div>
       ) : (

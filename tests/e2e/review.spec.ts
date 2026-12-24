@@ -164,6 +164,22 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await page.getByRole("button", { name: "补评分" }).click();
   await expect(page.getByRole("button", { name: "补评分" })).toHaveCount(0);
   await expect(evidenceArticle).toContainText("70");
+  const rail = evidenceArticle.getByRole("complementary", { name: "评分详情" });
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await expect(rail).toHaveCSS("position", "sticky");
+  await expect.poll(() => rail.evaluate(el => {
+    const reading = el.previousElementSibling!.getBoundingClientRect();
+    return el.getBoundingClientRect().left - reading.right;
+  })).toBeGreaterThan(0);
+  await evidenceArticle.locator(".report-answer-text").first().evaluate(el =>
+    el.scrollIntoView({block:"start"}));
+  await expect(rail).toBeInViewport();
+  await page.setViewportSize({ width: 768, height: 900 });
+  await expect(rail).toHaveCSS("position", "static");
+  await expect.poll(() => rail.evaluate(el =>
+    el.getBoundingClientRect().top - el.previousElementSibling!.getBoundingClientRect().bottom
+  )).toBeGreaterThanOrEqual(0);
+  await page.setViewportSize({ width: 1280, height: 720 });
   await expect(page.locator(".report-question-subtab__score")).toHaveText(["70", "90", "80"]);
   await expect(evidenceArticle).not.toContainText("连续观察十分钟");
   const firstAnswer = evidenceArticle.locator(".report-answer-text").first();
