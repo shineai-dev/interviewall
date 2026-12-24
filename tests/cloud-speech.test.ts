@@ -434,9 +434,10 @@ describe("transcribeCloud", () => {
       },
       input: [
         {
-          file_uri:
+          uri:
             "https://generativelanguage.googleapis.com/v1beta/files/test-file",
-          type: "file"
+          type: "audio",
+          mime_type: "audio/wav"
         }
       ],
       model: "models/gemini-3.5-transcribe",
@@ -446,6 +447,16 @@ describe("transcribeCloud", () => {
       "https://generativelanguage.googleapis.com/v1beta/files/test-file"
     );
     expect(calls[3]!.init?.method).toBe("DELETE");
+  });
+
+  it("allows fallback when Google's list of valid input types mentions audio", async () => {
+    stubFetch(() => jsonResponse({ error: {
+      status: "INVALID_ARGUMENT",
+      message: "The value 'file' is not supported for 'type' at 'input[0]'. Supported values: 'audio', 'text'"
+    } }, 400));
+    await expect(transcribeCloud("google", { apiKey: "test-google-key" },
+      syntheticWav(), "audio/wav", new AbortController().signal
+    )).rejects.toMatchObject({ code: "INVALID_CONFIG", terminal: false });
   });
 
   it("marks empty speech as terminal and hides provider text", async () => {

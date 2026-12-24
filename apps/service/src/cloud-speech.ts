@@ -15,7 +15,7 @@ const GOOGLE_API_BASE_URL = "https://generativelanguage.googleapis.com";
 const GOOGLE_API_REVISION = "2026-05-20";
 const GOOGLE_DEFAULT_ASR_MODEL = "gemini-3.5-transcribe";
 const GOOGLE_DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts";
-const GOOGLE_FILE_DELETE_TIMEOUT_MS = 3_000;
+const GOOGLE_FILE_DELETE_TIMEOUT_MS = 5_000;
 export function speechModel(kind: string, category: "tts" | "asr", voice: string): string {
   if (kind === "google") return category === "tts" ? GOOGLE_DEFAULT_TTS_MODEL : GOOGLE_DEFAULT_ASR_MODEL;
   if (kind === "edge") return voice || EDGE_DEFAULT_VOICE;
@@ -372,7 +372,9 @@ async function responseError(
   } catch {
     diagnostic = "";
   }
+  // A schema error can list "audio" as an allowed value alongside INVALID_ARGUMENT.
   const invalidAudio =
+    !diagnostic.includes("supported values:") &&
     /audio|recording|decode|decod|codec|media|file format|unsupported format/.test(
       diagnostic
     ) && /invalid|corrupt|decode|unsupported|format|process/.test(diagnostic);
@@ -1069,8 +1071,9 @@ async function transcribeGoogle(
           },
           input: [
             {
-              file_uri: readyFile.uri,
-              type: "file"
+              uri: readyFile.uri,
+              mime_type: prepared.mime,
+              type: "audio"
             }
           ],
           model,
