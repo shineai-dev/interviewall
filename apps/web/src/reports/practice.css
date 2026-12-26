@@ -1,6 +1,6 @@
 .practice {
   container: practice / inline-size;
-  --practice-muted: #63738c;
+  --practice-muted: var(--tone-sub, #63738c);
   overflow-wrap: anywhere;
 }
 
@@ -58,10 +58,10 @@
 .practice-reference {
   white-space: pre-wrap;
   margin: 10px 0 0;
-  border-left: 3px solid #289675;
+  border-left: 3px solid var(--tone-green, #289675);
   border-radius: 6px;
   padding: 14px;
-  background: #f3faf8;
+  background: var(--tone-wash, #f3faf8);
   font-size: 14px;
   line-height: 1.75;
 }
@@ -71,8 +71,8 @@
   display: block;
   width: 100%;
   margin: 10px 0 12px;
-  border: 1px solid #cbd7e9;
-  background: #fbfcff;
+  border: 1px solid var(--tone-line, #cbd7e9);
+  background: var(--tone-wash, #fbfcff);
   color: var(--report-ink);
   font: inherit;
   font-size: 14px;
@@ -83,7 +83,7 @@
 }
 
 .practice-form textarea:focus {
-  outline: 2px solid #d9e7ff;
+  outline: 2px solid var(--tone-line, #d9e7ff);
   border-color: var(--report-blue);
 }
 
@@ -92,7 +92,7 @@
   border: none;
   padding: 10px 15px;
   border-radius: 8px;
-  color: white;
+  color: var(--tone-on-accent, white);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
@@ -107,7 +107,7 @@
 }
 
 .practice-submit:disabled { opacity: .55; cursor: not-allowed; }
-.practice [role="alert"] { color: #ad411d; font-size: 13px; }
+.practice [role="alert"] { color: var(--tone-gold, #ad411d); font-size: 13px; }
 .practice-done strong { color: var(--report-blue); font-size: 18px; }
 .practice-footer { align-items: flex-start; }
 .practice-footer .polish-voice { flex: 1 1 150px; }

@@ -1,4 +1,5 @@
 import { FailureHint } from "../FailureHint.js";
+import { SoundWave } from "../SoundWave.js";
 import {
   memo,
   useEffect,
@@ -13,7 +14,10 @@ import {
   AudioLines,
   ChevronDown,
   Clock3,
+  Feather,
   FileText,
+  History,
+  Mic,
   Pause,
   Play,
   SkipForward,
@@ -44,6 +48,7 @@ import {
 import { shouldSubmitAnswerOnKeyDown } from "./interaction.js";
 import { Recorder } from "./Recorder.js";
 import "./RoundScreen.css";
+import "./themes.css";
 
 export { shouldSubmitAnswerOnKeyDown } from "./interaction.js";
 
@@ -884,6 +889,7 @@ function RoundSession({
     useState(false);
   const [deleteError, setDeleteError] = useState("");
   const [deletingRound, setDeletingRound] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const actionInFlight = useRef(false);
   const deleteInFlight = useRef(false);
   const deleteRequestId = useRef<string | null>(null);
@@ -1611,53 +1617,89 @@ function RoundSession({
 
       <div className="round-session">
         <section className="round-focus panel" aria-label="作答区">
-          <div className="round-focus__progress">
-            <div className="round-focus__status">
-              <span
-                className={
-                  paused
-                    ? "round-live round-live--paused"
-                    : "round-live"
-                }
+          <div className="round-focus__intro">
+            <div className="round-focus__progress">
+              <div className="round-focus__status">
+                <span
+                  className={
+                    paused
+                      ? "round-live round-live--paused"
+                      : "round-live"
+                  }
+                >
+                  <i aria-hidden="true" />
+                  {paused ? "已暂停" : "面试中"}
+                </span>
+                <span className="round-progress-label">
+                  <span className="round-progress-label__copy">
+                    {currentPosition !== null
+                      ? `第 ${currentPosition} / ${topics.length} 题`
+                      : "准备题目"}
+                  </span>
+                  <span
+                    className="round-progress-label__index"
+                    aria-hidden="true"
+                  >
+                    {currentPosition !== null
+                      ? String(currentPosition).padStart(2, "0")
+                      : "--"}
+                  </span>
+                  <span
+                    className="round-progress-label__total"
+                    aria-hidden="true"
+                  >
+                    /{" "}
+                    {topics.length > 0
+                      ? String(topics.length).padStart(2, "0")
+                      : "--"}
+                  </span>
+                </span>
+              </div>
+              <div className="round-steps" aria-hidden="true">
+                {topics.length > 0 ? (
+                  topics.map((topic, index) => {
+                    const done =
+                      topic.status === "answered" ||
+                      topic.status === "skipped" ||
+                      topic.status === "unanswered" ||
+                      (activeTopicIndex >= 0 && index < activeTopicIndex);
+                    const current =
+                      topic.id === currentPrompt?.topicId;
+                    return (
+                      <i
+                        className={
+                          done
+                            ? "round-step round-step--done"
+                            : current
+                              ? "round-step round-step--current"
+                              : "round-step"
+                        }
+                        key={topic.id}
+                      />
+                    );
+                  })
+                ) : (
+                  <i className="round-step round-step--current" />
+                )}
+              </div>
+              <button
+                className="round-history-trigger round-history-trigger--stage"
+                type="button"
+                aria-label="历史问答"
+                aria-expanded={historyOpen}
+                aria-controls="round-history-body"
+                onClick={() => setHistoryOpen((current) => !current)}
               >
-                <i aria-hidden="true" />
-                {paused ? "已暂停" : "面试中"}
-              </span>
-              <span className="round-progress-label">
-                {currentPosition !== null
-                  ? `第 ${currentPosition} / ${topics.length} 题`
-                  : "准备题目"}
-              </span>
+                <History aria-hidden="true" size={16} />
+                <span>历史问答</span>
+              </button>
             </div>
-            <div className="round-steps" aria-hidden="true">
-              {topics.length > 0 ? (
-                topics.map((topic, index) => {
-                  const done =
-                    topic.status === "answered" ||
-                    topic.status === "skipped" ||
-                    topic.status === "unanswered" ||
-                    (activeTopicIndex >= 0 && index < activeTopicIndex);
-                  const current = topic.id === currentPrompt?.topicId;
-                  return (
-                    <i
-                      className={
-                        done
-                          ? "round-step round-step--done"
-                          : current
-                            ? "round-step round-step--current"
-                            : "round-step"
-                      }
-                      key={topic.id}
-                    />
-                  );
-                })
-              ) : (
-                <i className="round-step round-step--current" />
-              )}
-            </div>
-          </div>
+            {round.status === "needs_retry" ? null : (
+              <SoundWave className="round-stage-wave" />
+            )}
 
-          {round.status === "needs_retry" ? (
+
+            {round.status === "needs_retry" ? (
             <section className="retry-panel" aria-labelledby="retry-title">
               <div>
                 <p className="section-kicker">生成未完成</p>
@@ -1747,8 +1789,7 @@ function RoundSession({
                 </button>
               </div>
             </section>
-          ) : (
-            <>
+            ) : (
               <article className="prompt-panel">
                 <div className="prompt-meta">
                   <div className="prompt-meta__context">
@@ -1802,13 +1843,28 @@ function RoundSession({
                   </p>
                 ) : null}
               </article>
+            )}
+          </div>
 
-              <div className="answer-panel">
+          {round.status === "needs_retry" ? null : (
+            <div className="answer-panel">
                 <div className="round-answer-editor">
+                  <div className="round-answer-heading">
+                    <span className="round-answer-heading__title">
+                      <Feather aria-hidden="true" size={19} />
+                      <span>我的回答</span>
+                    </span>
+                    {answerMode === "text" ? (
+                      <span className="round-answer-heading__count">
+                        {answer.length} 字
+                      </span>
+                    ) : null}
+                  </div>
                   {answerMode === "text" ? (
                     <label className="field round-answer-field">
                       <span className="round-answer-label">回答</span>
                       <textarea
+                        aria-label="回答"
                         value={answer}
                         onChange={(event) => setAnswer(event.target.value)}
                         onKeyDown={(
@@ -1897,6 +1953,11 @@ function RoundSession({
                         onClick={() => setAnswerMode("voice")}
                         disabled={!canRecord}
                       >
+                        <Mic
+                          aria-hidden="true"
+                          className="answer-mode__icon"
+                          size={17}
+                        />
                         语音回答
                       </button>
                     </div>
@@ -1935,16 +1996,38 @@ function RoundSession({
                   submitting={busyAction.startsWith("answer:")}
                 />
               </div>
-            </>
-          )}
+            )}
         </section>
 
-        <aside className="round-history panel" aria-label="历史问答">
+        <aside
+          className={
+            historyOpen
+              ? "round-history panel round-history--open"
+              : "round-history panel"
+          }
+          aria-label="历史问答"
+        >
           <div className="round-history__header">
             <h2>历史问答</h2>
             <span>已答 {round.answers.length} 题</span>
+            <button
+              className="round-history-trigger round-history-trigger--aside"
+              type="button"
+              aria-expanded={historyOpen}
+              aria-controls="round-history-body"
+              onClick={() => setHistoryOpen((current) => !current)}
+            >
+              <History aria-hidden="true" size={18} />
+              <span>历史问答</span>
+              <small>已答 {round.answers.length} 题</small>
+              <ChevronDown
+                aria-hidden="true"
+                className="round-history-trigger__chevron"
+                size={18}
+              />
+            </button>
           </div>
-          <div className="round-history__body">
+          <div className="round-history__body" id="round-history-body">
             {round.answers.length > 0 ? (
               <CommittedAnswerTabs
                 answers={round.answers}

@@ -18,10 +18,10 @@
   gap: 6px;
   min-height: 34px;
   padding: 0 11px;
-  border: 1px solid var(--line, #dbe3ef);
+  border: 1px solid var(--line, var(--tone-line, #dbe3ef));
   border-radius: 9px;
-  color: var(--report-ink, var(--ink, #182338));
-  background: var(--surface, #fff);
+  color: var(--report-ink, var(--ink, var(--tone-ink, #182338)));
+  background: var(--surface, var(--tone-surface, #fff));
   font: inherit;
   font-size: 13px;
   font-weight: 500;
@@ -34,39 +34,39 @@
 }
 
 .polish-voice__button--primary {
-  border-color: #bfd2ff;
-  color: var(--report-blue, var(--blue, #255df5));
-  background: #f3f7ff;
+  border-color: var(--tone-line, #bfd2ff);
+  color: var(--report-blue, var(--blue, var(--tone-accent, #255df5)));
+  background: var(--tone-wash, #f3f7ff);
 }
 
 .polish-voice__button--stop {
-  border-color: #efc5c1;
-  color: #a52a20;
-  background: #fff5f4;
+  border-color: var(--tone-line, #efc5c1);
+  color: var(--tone-red, #a52a20);
+  background: var(--tone-wash, #fff5f4);
 }
 
 .polish-voice__button--quiet {
-  color: var(--report-sub, var(--sub, #647087));
+  color: var(--report-sub, var(--sub, var(--tone-sub, #647087)));
   background: transparent;
 }
 
 .polish-voice__button:hover:not(:disabled) {
-  border-color: #9dbaff;
-  background: #eaf1ff;
+  border-color: var(--tone-line, #9dbaff);
+  background: var(--tone-accent-wash, #eaf1ff);
 }
 
 .polish-voice__button--stop:hover:not(:disabled) {
-  border-color: #dc9992;
-  background: #ffebe9;
+  border-color: var(--tone-line, #dc9992);
+  background: var(--tone-red-wash, #ffebe9);
 }
 
 .polish-voice__button--quiet:hover:not(:disabled) {
-  border-color: var(--line, #cfd9e8);
-  background: var(--report-bg, #f5f7fb);
+  border-color: var(--line, var(--tone-line, #cfd9e8));
+  background: var(--report-bg, var(--tone-wash, #f5f7fb));
 }
 
 .polish-voice__button:focus-visible {
-  outline: 2px solid #7ea3ff;
+  outline: 2px solid var(--tone-accent, #7ea3ff);
   outline-offset: 2px;
 }
 
@@ -77,19 +77,19 @@
 
 .polish-voice__timer {
   margin-left: 2px;
-  color: #a52a20;
+  color: var(--tone-red, #a52a20);
   font-variant-numeric: tabular-nums;
 }
 
 .polish-voice__message {
   margin: 0;
-  color: var(--report-sub, var(--sub, #647087));
+  color: var(--report-sub, var(--sub, var(--tone-sub, #647087)));
   font-size: 12px;
   line-height: 1.5;
 }
 
 .polish-voice__message--error {
-  color: #b42318;
+  color: var(--tone-red, #b42318);
 }
 
 @media (prefers-reduced-motion: reduce) {

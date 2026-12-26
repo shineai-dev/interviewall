@@ -2,6 +2,7 @@ import { lazy, Suspense, StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 import "./linear.css";
+import "./themes.css";
 
 import type {
   HealthResponse,

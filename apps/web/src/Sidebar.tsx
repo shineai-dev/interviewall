@@ -1,5 +1,5 @@
 import { Activity, ChartNoAxesCombined, FileText, LayoutDashboard, MessagesSquare, Settings2, UserRound } from "lucide-react";
-import { Appearance } from "./Appearance.js";
+import { Appearance, useTheme } from "./Appearance.js";
 
 const pages = [
   ["home", "工作台", LayoutDashboard],
@@ -17,13 +17,16 @@ interface Props {
 }
 
 export function Sidebar({active, navigate, status}: Props) {
+  const theme = useTheme();
   return <header className="rail">
     <a href="#/home" aria-label="InterviewAll 工作台" className="rail-brand">
       <svg width="30" height="32" viewBox="0 0 32 32" aria-hidden="true" fill="currentColor">
-        <path d="M1 9 8 5v21l-7 4zM12 5 19 1v21l-7 4zM23 9 30 5v21l-7 4z"/>
+        {theme === "folio" ? <path d="M2 6 14.5 11v18L2 24zM30 6 17.5 11v18L30 24zM6 2l10 4 10-4v3L16 9 6 5z"/> :
+          theme === "pulse" ? <path d="M2 14v5m5-9v13m5-17v21m5-25v28m5-22v16m5-12v8m4-6v3" stroke="currentColor" strokeWidth="2.75" strokeLinecap="round"/> :
+        <path d="M1 9 8 5v21l-7 4zM12 5 19 1v21l-7 4zM23 9 30 5v21l-7 4z"/>}
       </svg>InterviewAll
     </a>
-    <nav aria-label="工作台" role="tablist" aria-orientation="vertical">
+    <nav aria-label="工作台" role="tablist" aria-orientation={theme === "linear" ? "vertical" : "horizontal"}>
       {pages.map(([id, label, Icon], index) =>
         <button key={id} role="tab" aria-selected={active === id} className="rail-item"
           tabIndex={active === id ? 0 : -1}

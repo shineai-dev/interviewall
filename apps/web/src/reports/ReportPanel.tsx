@@ -1,3 +1,4 @@
+import { useTheme } from "../Appearance.js";
 import { PracticePanel, usePracticeDrafts } from "./PracticePanel.js";
 import { FailureHint } from "../FailureHint.js";
 import {
@@ -610,6 +611,7 @@ function ReportScoreChart({
 }: {
   questions: readonly ReportQuestion[];
 }) {
+  const theme = useTheme();
   const width = 620;
   const height = 190;
   const left = 30;
@@ -665,10 +667,24 @@ function ReportScoreChart({
   return (
     <figure className="report-score-chart">
       <figcaption>
-        <span>逐题评分走势</span>
+        <span>{theme === "pulse" ? "各题得分" : "逐题评分走势"}</span>
         <small>百分制（0–100），未评分题目留空</small>
       </figcaption>
-      {scored.length > 0 ? (
+      {theme === "pulse" && scored.length > 0 ? (
+        <div className="score-columns" aria-label={accessibilityLabel} role="img">
+          {plotted.map(({question,index}) => (
+            <div key={question.topicId} title={question.title}>
+              <div className="score-column-scale">
+                <span style={{height: question.score === null ? "0%" : percentWidth(question.score)}}
+                  data-low={question.score !== null && question.score < 4}>
+                  <b>{formatNavigationScore(question.score)}</b>
+                </span>
+              </div>
+              <small>第 {index+1} 题</small>
+            </div>
+          ))}
+        </div>
+      ) : scored.length > 0 ? (
         <svg
           aria-label={accessibilityLabel}
           className="report-score-chart__canvas"
@@ -683,8 +699,8 @@ function ReportScoreChart({
               y1="0"
               y2="1"
             >
-              <stop offset="0" stopColor="#3775ff" stopOpacity="0.2" />
-              <stop offset="1" stopColor="#3775ff" stopOpacity="0.015" />
+              <stop offset="0" stopColor="var(--tone-accent, #3775ff)" stopOpacity="0.2" />
+              <stop offset="1" stopColor="var(--tone-accent, #3775ff)" stopOpacity="0.015" />
             </linearGradient>
           </defs>
           {[100, 80, 60, 40, 20, 0].map((value) => {
@@ -2305,6 +2321,13 @@ export function ReportPanel({
 
                     <dl className="report-stats">
                       <div className="report-stat report-stat--score">
+                        {report.summary.averageScore !== null && (
+                          <svg aria-hidden="true" className="report-score-dial" viewBox="0 0 120 120">
+                            <circle cx="60" cy="60" r="51" pathLength="100" strokeDasharray="78 100"/>
+                            <circle cx="60" cy="60" r="51" pathLength="100"
+                              strokeDasharray={`${78 * report.summary.averageScore / 5} 100`}/>
+                          </svg>
+                        )}
                         <dt>已答大题均分</dt>
                         <dd>
                           <strong>

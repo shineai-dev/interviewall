@@ -1,0 +1,200 @@
+/* Shared layout lives in the page styles. Without tone overrides their
+   original Linear colors remain the fallback, including in lazy routes. */
+html[data-theme="folio"] {
+  --paper: #faf8f1;
+  --surface: #fffdf7;
+  --surface-soft: #f3efe4;
+  --ink: #292923;
+  --sub: #625d53;
+  --muted: #766f62;
+  --blue: #b84925;
+  --on-accent: #fffdf7;
+  --line: #dcd6c9;
+  --tone-text: #423e37;
+  --tone-accent-wash: #f9e9dc;
+  --tone-gold: #965817;
+  --tone-gold-wash: #f6ead1;
+  --tone-green: #23705d;
+  --tone-green-wash: #e6f1e8;
+  --tone-red: #ab372c;
+  --tone-red-wash: #f9e5df;
+  --tone-violet: #79527d;
+  --green-bright: #993b1b;
+  --card-radius: 6px;
+  color-scheme: light;
+}
+
+html[data-theme="pulse"] {
+  --paper: #0c0e10;
+  --surface: #16191c;
+  --surface-soft: #1d2226;
+  --ink: #f3f6f9;
+  --sub: #b8c1c9;
+  --muted: #98a6b0;
+  --blue: #50efc4;
+  --on-accent: #06251f;
+  --line: #2b3338;
+  --tone-text: #d6dee6;
+  --tone-accent-wash: #16372f;
+  --tone-gold: #f2b673;
+  --tone-gold-wash: #37291c;
+  --tone-green: #69e5be;
+  --tone-green-wash: #15322b;
+  --tone-red: #ff928b;
+  --tone-red-wash: #3d2225;
+  --tone-violet: #beafff;
+  --green-bright: #79f8d5;
+  --card-radius: 15px;
+  color-scheme: dark;
+}
+
+html:is([data-theme="folio"],[data-theme="pulse"]) {
+  --serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", SimSun, Georgia, serif;
+  --bg: var(--paper);
+  --side: 0px;
+  --green: var(--blue);
+  --green-soft: var(--tone-accent-wash);
+  --danger: var(--tone-red);
+  --danger-soft: var(--tone-red-wash);
+  --amber-soft: var(--tone-gold-wash);
+  --tone-ink: var(--ink);
+  --tone-sub: var(--sub);
+  --tone-muted: var(--muted);
+  --tone-line: var(--line);
+  --tone-surface: var(--surface);
+  --tone-wash: var(--surface-soft);
+  --tone-accent: var(--blue);
+  --tone-on-accent: var(--on-accent);
+  --gutter: clamp(20px, 5vw, 90px);
+  background: var(--paper);
+  color: var(--ink);
+  scrollbar-color: var(--muted) var(--paper);
+}
+
+html:not([data-theme="linear"]) .app-shell {
+  margin: auto;
+  max-width: 1540px;
+  padding: clamp(24px, 3vw, 48px) var(--gutter) 64px;
+}
+
+html:not([data-theme="linear"]) .rail {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: clamp(10px, 2.2vw, 44px);
+  padding: 0 max(var(--gutter), (100vw - 1540px) / 2 + var(--gutter));
+  background: var(--paper);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  overflow: visible;
+}
+
+html[data-theme="pulse"] .rail { background: #101214; }
+html:not([data-theme="linear"]) .rail-brand {
+  padding: 0;
+  height: 72px;
+  font-size: 21px;
+  letter-spacing: -.7px;
+  color: var(--ink);
+  gap: 8px;
+}
+html:not([data-theme="linear"]) .rail-brand svg { width: 29px; height: 30px; }
+html[data-theme="folio"] .rail-brand { font: bold 24px Georgia, serif; }
+html:not([data-theme="linear"]) .rail nav {
+  display: flex;
+  flex: 1;
+  justify-content: center;
+  gap: clamp(12px, 2vw, 38px);
+  min-width: 0;
+  margin: 0;
+}
+
+html:not([data-theme="linear"]) .rail .rail-item {
+  position: relative;
+  inset: auto;
+  min-width: max-content;
+  width: auto;
+  padding: 0;
+  height: 72px;
+  margin: 0;
+  gap: 7px;
+  color: var(--sub);
+  font-size: 14px;
+  border-radius: 0;
+  background: none;
+  white-space: nowrap;
+}
+html:not([data-theme="linear"]) .rail nav .rail-item::before { display: none; }
+html:not([data-theme="linear"]) .rail .rail-item:is(:hover,[aria-selected="true"]) { color: var(--blue); }
+html:not([data-theme="linear"]) .rail nav [aria-selected="true"] {
+  box-shadow: inset 0 -3px var(--blue);
+  font-weight: 600;
+}
+
+html[data-theme="folio"] .rail nav .rail-item svg { display: none; }
+html:not([data-theme="linear"]) .rail-profile {
+  border: 0;
+  border-left: 1px solid var(--line);
+  margin: 0;
+  padding: 0 0 0 18px;
+  font-size: 12px;
+  gap: 9px;
+}
+html:not([data-theme="linear"]) .rail-profile small { font-size: 11px; }
+html:not([data-theme="linear"]) .rail-profile svg { color: var(--blue); background: var(--tone-accent-wash); }
+html[data-theme="folio"] .app-shell :is(h1,h2,h3,h4) { font-family: var(--serif); }
+html[data-theme="folio"] .app-shell :is(.button, input, textarea, select) { border-radius: 5px; }
+html:not([data-theme="linear"]) .app-shell :is(input,textarea,select)::placeholder { color: var(--muted); opacity: .88; }
+html:not([data-theme="linear"]) .app-shell :is(input,textarea,select):focus { box-shadow: 0 0 0 3px var(--tone-accent-wash); }
+html:not([data-theme="linear"]) .button--primary:not(:disabled):hover { background: var(--green-bright); }
+html:not([data-theme="linear"]) :is(dialog,option) { background-color: var(--surface); color: var(--ink); }
+html:not([data-theme="linear"]) dialog::backdrop { background: rgb(14 15 15 / 50%); }
+html:not([data-theme="linear"]) .app-shell :is(.button--primary,.practice-submit) { color: var(--on-accent); }
+
+.appearance > button { text-align: left; border: 1px solid var(--line); }
+.appearance > button[aria-pressed="true"] { border-color: var(--blue); }
+.appearance > button small { display: block; margin-top: 2px; font-size: 12px; color: var(--sub); font-weight: 400; }
+.appearance .swatch { width: 58px; height: 40px; }
+.appearance .swatch-folio { background: linear-gradient(135deg,#292923 28%,#faf8f1 28% 70%,#bd512b 70%); }
+.appearance .swatch-pulse { background: linear-gradient(135deg,#0c0e10 28%,#23302d 28% 70%,#50efc4 70%); }
+
+@media (max-width: 1280px) {
+  html:not([data-theme="linear"]) .rail-profile > div { display: none; }
+  html:not([data-theme="linear"]) .rail nav .rail-item svg { display: none; }
+  html:not([data-theme="linear"]) .rail nav { gap: 18px; }
+}
+
+@media (max-width: 1024px) {
+  html:not([data-theme="linear"]) .rail { flex-wrap: wrap; gap: 0; padding: 0 var(--gutter); }
+  html:not([data-theme="linear"]) .rail-brand { height: 56px; }
+  html:not([data-theme="linear"]) .rail > .rail-item { margin-left: auto; height: 44px; font-size: 13px; }
+  html:not([data-theme="linear"]) .rail nav {
+    flex: 0 0 100%;
+    order: 2;
+    gap: clamp(16px,4vw,32px);
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  html:not([data-theme="linear"]) .rail nav .rail-item { height: 43px; font-size: 13px; }
+}
+@media (max-width: 650px) {
+  html:not([data-theme="linear"]) { --gutter: 14px; }
+  html:not([data-theme="linear"]) .app-shell { padding-top: 20px; }
+  html:not([data-theme="linear"]) .rail-brand { font-size: 19px; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sound-ribbon {
+    transform-origin: center;
+    animation: breathe-wave 8s ease-in-out infinite alternate;
+  }
+  .sound-ribbon:nth-of-type(even) { animation-delay: -4s; animation-duration: 6s; }
+  @keyframes breathe-wave {
+    from { transform: scaleY(.88) translateY(-3px); }
+    to { transform: scaleY(1.04) translateY(3px); }
+  }
+}

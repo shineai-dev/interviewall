@@ -3,16 +3,25 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  Bookmark,
+  BookOpen,
+  Building2,
   CalendarDays,
   ChevronDown,
   ChevronRight,
   Clock3,
+  Cloud,
+  Code2,
   FileText,
+  Layers3,
   ListChecks,
   ListFilter,
+  Play,
   Plus,
   RotateCcw,
   Search,
+  Sparkles,
+  Sun,
   TrendingUp
 } from "lucide-react";
 
@@ -25,10 +34,14 @@ import type {
   RoundComparison,
   RoundDetail
 } from "../../../../packages/contracts/src/index.js";
+import { useTheme } from "../Appearance.js";
 import { listInterviews, listRounds } from "../interviews/api.js";
 import { readComparison } from "../reports/api.js";
 import { score100 } from "../reports/score.js";
+import { SoundWave } from "../SoundWave.js";
+import ridgeArtwork from "./ridge.svg";
 import "./Dashboard.css";
+import "./themes.css";
 
 interface DashboardProps {
   resumes: ResumeSummary[];
@@ -219,6 +232,114 @@ function scoreLabel(record: DashboardRecord): string {
       : String(score100(score));
   }
   return REPORT_STATUS_LABELS[status];
+}
+
+function padTwo(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function formatChineseDate(timestamp: number, withWeekday = false): string {
+  const date = new Date(timestamp);
+  const base = `${date.getFullYear()} 年 ${date.getMonth() + 1} 月 ${date.getDate()} 日`;
+  if (!withWeekday) {
+    return base;
+  }
+  return `${base}　星期${"日一二三四五六".charAt(date.getDay())}`;
+}
+
+function greetingForHour(hour: number): string {
+  if (hour < 6) {
+    return "夜深了";
+  }
+  if (hour < 12) {
+    return "早上好";
+  }
+  if (hour < 18) {
+    return "下午好";
+  }
+  return "晚上好";
+}
+
+function fivePointScore(record: DashboardRecord | null): number | null {
+  const score = record?.summary?.averageScore;
+  return typeof score === "number" ? score : null;
+}
+
+function recordScoreLabel(record: DashboardRecord): {
+  text: string;
+  numeric: boolean;
+} {
+  const score = fivePointScore(record);
+  if (score !== null) {
+    return { text: String(score100(score)), numeric: true };
+  }
+  return { text: scoreLabel(record), numeric: false };
+}
+
+function formatDelta(delta: number): string {
+  if (delta === 0) {
+    return "持平";
+  }
+  return `${delta > 0 ? "+" : ""}${delta}`;
+}
+
+function PulseGlyph({ tone, size = 20 }: { tone: number; size?: number }) {
+  if (tone === 1) {
+    return <Layers3 size={size} aria-hidden="true" />;
+  }
+  if (tone === 2) {
+    return <Code2 size={size} aria-hidden="true" />;
+  }
+  if (tone === 3) {
+    return <Cloud size={size} aria-hidden="true" />;
+  }
+  return <Sparkles size={size} aria-hidden="true" />;
+}
+
+function PulseDial({ score }: { score: number }) {
+  const tickCount = 48;
+  const activeTicks = Math.round(clamp(score / 5, 0, 1) * tickCount);
+  const startAngle = 140;
+  const sweepAngle = 260;
+  const center = 90;
+  const outerRadius = 76;
+  const innerRadius = 63;
+  const ticks = Array.from({ length: tickCount }, (_, index) => {
+    const angle =
+      ((startAngle + (index / (tickCount - 1)) * sweepAngle) * Math.PI) / 180;
+    return {
+      index,
+      x1: center + Math.cos(angle) * innerRadius,
+      y1: center + Math.sin(angle) * innerRadius,
+      x2: center + Math.cos(angle) * outerRadius,
+      y2: center + Math.sin(angle) * outerRadius
+    };
+  });
+
+  return (
+    <svg
+      className="ia-pulse-dial-art"
+      viewBox="0 0 180 180"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {ticks.map((tick) => (
+        <line
+          key={tick.index}
+          className={
+            tick.index < activeTicks
+              ? "ia-pulse-dial-tick is-on"
+              : "ia-pulse-dial-tick"
+          }
+          x1={tick.x1}
+          y1={tick.y1}
+          x2={tick.x2}
+          y2={tick.y2}
+          strokeLinecap="round"
+        />
+      ))}
+    </svg>
+  );
 }
 
 function BlueprintArtwork() {
@@ -508,6 +629,7 @@ export function Dashboard({
   navigate,
   reportsOnly
 }: DashboardProps) {
+  const theme = useTheme();
   const [loadState, setLoadState] = useState<LoadState>({ status: "loading" });
   const [reloadToken, setReloadToken] = useState(0);
   const [period, setPeriod] = useState<(typeof PERIOD_OPTIONS)[number]>(6);
@@ -718,6 +840,40 @@ export function Dashboard({
     .filter((dimension) => dimension.averageScore < 4)
     .sort((left, right) => left.averageScore - right.averageScore)
     .slice(0, 2);
+  const latestOverallReadyRecord =
+    formalReadyRecords[formalReadyRecords.length - 1] ?? null;
+  const reviewRecord = latestReadyRecord ?? latestOverallReadyRecord ?? null;
+  const reviewScore = fivePointScore(reviewRecord);
+  const reviewScoreLabel =
+    reviewScore === null ? "—" : String(score100(reviewScore));
+  const reviewScoredIndex = reviewRecord
+    ? scoredRecords.findIndex(
+        ({ record }) => record.round.id === reviewRecord.round.id
+      )
+    : -1;
+  const reviewPreviousScore =
+    reviewScoredIndex > 0 ? scoredRecords[reviewScoredIndex - 1]!.score : null;
+  const reviewDelta =
+    reviewScore !== null && reviewPreviousScore !== null
+      ? score100(reviewScore) - score100(reviewPreviousScore)
+      : null;
+  const reviewDeltaText = reviewDelta === null ? null : formatDelta(reviewDelta);
+  const reviewProgress = reviewRecord
+    ? questionProgress(reviewRecord.round)
+    : { done: 0, total: 0 };
+  const reviewCoverage = reviewRecord?.summary?.coverage ?? null;
+  const reviewCovered = reviewCoverage?.scoredQuestions ?? reviewProgress.done;
+  const reviewPlanned =
+    reviewCoverage?.plannedTopics ?? reviewProgress.total;
+  const reviewWeakDimensions = [...(reviewRecord?.summary?.dimensions ?? [])]
+    .filter((dimension) => dimension.averageScore < 4)
+    .sort((left, right) => left.averageScore - right.averageScore)
+    .slice(0, 2);
+  const completedRecords = records.filter(
+    (record) => record.round.status === "ended"
+  );
+  const folioRecentRecords = completedRecords.slice(0, 6);
+  const pulseRecentRecords = completedRecords.slice(0, 3);
 
   const baseRecords = reportsOnly
     ? records.filter((record) => record.round.status === "ended")
@@ -755,6 +911,9 @@ export function Dashboard({
     day: "numeric",
     weekday: "long"
   }).format(new Date());
+  const currentDate = new Date();
+  const greeting = greetingForHour(currentDate.getHours());
+  const folioDate = formatChineseDate(currentDate.getTime(), true);
 
   const roundProgress = featuredRecord
     ? questionProgress(featuredRecord.round)
@@ -789,15 +948,57 @@ export function Dashboard({
     : activeRecord
       ? roundLabel(featuredRecord.round)
       : "最近面试";
+  const pulseStatusText = activeRecord
+    ? activeRecord.round.status === "paused"
+      ? "面试已暂停"
+      : activeRecord.round.status === "needs_retry"
+        ? "需要重试"
+        : "面试进行中"
+    : featuredRecord
+      ? "最近面试"
+      : "准备开始";
+  const pulseRoundText = featuredRecord
+    ? roundLabel(featuredRecord.round)
+    : "等待第一轮";
+  const pulseQuestionNumber =
+    featuredRecord && roundProgress.total > 0
+      ? activeRecord
+        ? Math.min(roundProgress.total, roundProgress.done + 1)
+        : Math.min(roundProgress.total, roundProgress.done)
+      : null;
+  const pulseQuestionLabel = activeRecord
+    ? "当前题目"
+    : featuredRecord
+      ? "题目进度"
+      : "当前题目";
+  const pulseElapsed = featuredRecord
+    ? formatDuration(featuredRecord.round.timing.roundElapsedMs)
+    : "00:00";
+  const featuredPromptText =
+    featuredRecord?.round.currentPrompt?.text ??
+    featuredRecord?.round.prompts.find(
+      (prompt) => prompt.status === "awaiting"
+    )?.text ??
+    "等待下一道题目生成…";
 
   const tablePanel = (
     <section
-      className={`ia-panel ${reportsOnly ? "ia-reports-panel" : "ia-recent"}`}
+      className={`ia-panel ia-theme-records ${
+        reportsOnly ? "ia-reports-panel" : "ia-recent"
+      }`}
       aria-labelledby="ia-records-title"
     >
       <div className="ia-section-head">
         <h2 id="ia-records-title">
-          {reportsOnly ? "复盘列表" : "最近面试"}
+          <span className="ia-records-label ia-records-label--linear">
+            {reportsOnly ? "复盘列表" : "最近面试"}
+          </span>
+          <span className="ia-records-label ia-records-label--folio">
+            {reportsOnly ? "复盘档案" : "最近记录"}
+          </span>
+          <span className="ia-records-label ia-records-label--pulse">
+            {reportsOnly ? "复盘列表" : "最近面试"}
+          </span>
         </h2>
         {!noRecords ? (
           <div className="ia-tools">
@@ -840,7 +1041,15 @@ export function Dashboard({
                   type="button"
                   onClick={() => navigate("/interviews")}
                 >
-                  查看全部
+                  <span className="ia-action-label ia-action-label--linear">
+                    查看全部
+                  </span>
+                  <span className="ia-action-label ia-action-label--folio">
+                    全部记录
+                  </span>
+                  <span className="ia-action-label ia-action-label--pulse">
+                    全部记录
+                  </span>
                   <ArrowUpRight size={15} aria-hidden="true" />
                 </button>
               </>
@@ -892,7 +1101,13 @@ export function Dashboard({
                       className={`ia-logo ia-logo--${tone}`}
                       aria-hidden="true"
                     >
-                      {monogram(company, record.interview.role)}
+                      <span className="ia-logo-monogram">
+                        {monogram(company, record.interview.role)}
+                      </span>
+                      <FileText className="ia-logo-file" size={18} />
+                      <span className="ia-logo-pulse">
+                        <PulseGlyph tone={tone} size={18} />
+                      </span>
                     </span>
                     <span>
                       <b>{company}</b>
@@ -937,7 +1152,7 @@ export function Dashboard({
             );
           })}
           {tableRecords.length === 0 ? (
-            <tr>
+            <tr className="ia-empty-row">
               <td colSpan={6}>
                 <div className="ia-empty">
                   <h3>
@@ -977,9 +1192,657 @@ export function Dashboard({
     ? "正在读取复盘记录…"
     : "正在读取面试记录…";
 
+  const folioRecordList = (
+    <div className="ia-folio-record-list">
+      {folioRecentRecords.map((record) => {
+        const company = companyName(record.interview);
+        const timestamp =
+          record.round.endedAt ??
+          record.round.updatedAt ??
+          record.round.createdAt;
+        const rating = recordScoreLabel(record);
+        return (
+          <button
+            className="ia-folio-record"
+            type="button"
+            key={record.round.id}
+            onClick={() =>
+              navigate(`/rounds/${encodeURIComponent(record.round.id)}`)
+            }
+            aria-label={`打开 ${company} ${record.interview.role} ${roundLabel(
+              record.round
+            )}`}
+          >
+            <FileText
+              className="ia-folio-record-icon"
+              size={18}
+              aria-hidden="true"
+            />
+            <strong>
+              {company}
+              <span className="ia-folio-mid"> · </span>
+              {record.interview.role}
+            </strong>
+            <span className="ia-folio-record-round">
+              {roundLabel(record.round)}
+            </span>
+            <time className="ia-folio-record-date">
+              {formatTableDate(timestamp)}
+            </time>
+            <span
+              className={
+                rating.numeric
+                  ? "ia-folio-record-rate"
+                  : "ia-folio-record-rate is-status"
+              }
+            >
+              {rating.text}
+              {rating.numeric ? <small> / 100</small> : null}
+            </span>
+            <ChevronRight size={17} aria-hidden="true" />
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  const pulseRecordList = (
+    <div className="ia-pulse-record-list">
+      {pulseRecentRecords.map((record) => {
+        const company = companyName(record.interview);
+        const tone = logoTone(company);
+        const timestamp =
+          record.round.endedAt ??
+          record.round.updatedAt ??
+          record.round.createdAt;
+        const rating = recordScoreLabel(record);
+        return (
+          <button
+            className="ia-pulse-record"
+            type="button"
+            key={record.round.id}
+            onClick={() =>
+              navigate(`/rounds/${encodeURIComponent(record.round.id)}`)
+            }
+            aria-label={`打开 ${company} ${record.interview.role} ${roundLabel(
+              record.round
+            )}`}
+          >
+            <span
+              className={`ia-pulse-record-mark ia-pulse-record-mark--${tone}`}
+              aria-hidden="true"
+            >
+              <PulseGlyph tone={tone} size={22} />
+            </span>
+            <span className="ia-pulse-record-copy">
+              <strong>{record.interview.role || company}</strong>
+              <small>
+                {company} · {roundLabel(record.round)}
+              </small>
+            </span>
+            <time className="ia-pulse-record-date">
+              {formatChartDate(timestamp)}
+            </time>
+            <span
+              className={
+                rating.numeric
+                  ? "ia-pulse-record-value"
+                  : "ia-pulse-record-value is-status"
+              }
+            >
+              {rating.text}
+            </span>
+            <ChevronRight size={17} aria-hidden="true" />
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  const folioHome = (
+    <div className="ia-folio-home">
+      <section className="ia-folio-hero" aria-labelledby="ia-folio-greeting">
+        <img
+          className="ia-ridge"
+          src={ridgeArtwork}
+          alt="松林、河谷与群山间的日出"
+        />
+        <div className="ia-folio-intro">
+          <div className="ia-folio-date">
+            <Sun size={20} aria-hidden="true" />
+            <span>{folioDate}</span>
+          </div>
+          <h1 id="ia-folio-greeting">
+            {greeting}，准备开始<span aria-hidden="true">。</span>
+          </h1>
+          <button
+            className="ia-btn ia-folio-black"
+            type="button"
+            onClick={() => navigate(newInterviewPath)}
+          >
+            <Plus size={19} aria-hidden="true" />
+            {newInterviewLabel}
+          </button>
+        </div>
+      </section>
+
+      <div className="ia-folio-spread">
+        <article className="ia-folio-ongoing">
+          {activeRecord && featuredRecord ? (
+            <>
+              <div className="ia-folio-line">
+                <h2 className="ia-folio-active-title">
+                  <i aria-hidden="true" />
+                  {featuredRecord.round.status === "paused"
+                    ? "面试已暂停"
+                    : "面试进行中"}
+                </h2>
+                <span className="ia-folio-elapsed">
+                  <Clock3 size={16} aria-hidden="true" />
+                  已用{" "}
+                  {formatDuration(
+                    featuredRecord.round.timing.roundElapsedMs
+                  )}
+                </span>
+              </div>
+              <h3 className="ia-folio-job">
+                {featuredCompany}
+                <span className="ia-folio-mid"> · </span>
+                {featuredRecord.interview.role}
+              </h3>
+              <div className="ia-folio-meta">
+                <span>{roundLabel(featuredRecord.round)}</span>
+                <i aria-hidden="true" />
+                <FileText size={16} aria-hidden="true" />
+                <span>
+                  {resumeLabelForRound(featuredRecord.round, resumes)}
+                </span>
+              </div>
+              <div className="ia-folio-progress">
+                <span className="ia-folio-segments" aria-hidden="true">
+                  {Array.from(
+                    {
+                      length: Math.max(
+                        1,
+                        Math.min(roundProgress.total || 6, 10)
+                      )
+                    },
+                    (_, index) => (
+                      <i
+                        key={index}
+                        className={
+                          index < roundProgress.done
+                            ? "is-done"
+                            : index === roundProgress.done &&
+                                index < (roundProgress.total || 6)
+                              ? "is-current"
+                              : ""
+                        }
+                      />
+                    )
+                  )}
+                </span>
+                <span>
+                  {roundProgress.total > 0
+                    ? progressText
+                    : "题目准备中"}
+                </span>
+              </div>
+              <p className="ia-folio-question">{featuredPromptText}</p>
+              <button
+                className="ia-btn ia-folio-copper"
+                type="button"
+                onClick={() =>
+                  navigate(
+                    `/rounds/${encodeURIComponent(activeRecord.round.id)}`
+                  )
+                }
+              >
+                继续面试
+                <ArrowRight size={19} aria-hidden="true" />
+              </button>
+            </>
+          ) : featuredRecord ? (
+            <>
+              <h2 className="ia-folio-ended-title">本轮面试已结束</h2>
+              <h3 className="ia-folio-job">
+                {featuredCompany}
+                <span className="ia-folio-mid"> · </span>
+                {featuredRecord.interview.role}
+              </h3>
+              <p className="ia-folio-ended-meta">
+                {roundLabel(featuredRecord.round)} · 已作答{" "}
+                {roundProgress.done} 题 · 用时{" "}
+                {formatDuration(
+                  featuredRecord.round.timing.roundElapsedMs
+                )}
+              </p>
+              <button
+                className="ia-btn ia-folio-copper"
+                type="button"
+                onClick={() => navigate(`/rounds/${encodeURIComponent(featuredRecord.round.id)}/actions`)}
+              >
+                <Plus size={18} aria-hidden="true" />
+                开始下一轮
+              </button>
+            </>
+          ) : (
+            <>
+              <h2 className="ia-folio-ended-title">还没有面试记录</h2>
+              <p className="ia-folio-empty-copy">
+                从简历库选择一份简历，开始第一轮模拟面试。每轮结束并生成报告后，评分与批注会沉淀在这里。
+              </p>
+              <button
+                className="ia-btn ia-folio-copper"
+                type="button"
+                onClick={() => navigate(newInterviewPath)}
+              >
+                <Plus size={18} aria-hidden="true" />
+                {newInterviewLabel}
+              </button>
+            </>
+          )}
+        </article>
+
+        <aside
+          className="ia-folio-summary"
+          aria-labelledby="ia-folio-review-title"
+        >
+          <div className="ia-folio-line">
+            <h2 id="ia-folio-review-title">
+              <Bookmark size={22} aria-hidden="true" />
+              上轮复盘
+            </h2>
+            <small>
+              {reviewRecord ? roundLabel(reviewRecord.round) : "暂无记录"}
+            </small>
+          </div>
+          {reviewRecord ? (
+            <>
+              <div className="ia-folio-metrics">
+                <div>
+                  <small>平均得分</small>
+                  <div className="ia-folio-num">
+                    <strong>{reviewScoreLabel}</strong>
+                    <sub>/ 100</sub>
+                    {reviewDeltaText ? (
+                      <b
+                        className={
+                          reviewDelta !== null && reviewDelta < 0
+                            ? "is-negative"
+                            : ""
+                        }
+                      >
+                        <TrendingUp size={14} aria-hidden="true" />
+                        {reviewDeltaText}
+                      </b>
+                    ) : null}
+                  </div>
+                </div>
+                <div>
+                  <small>答题覆盖</small>
+                  <div className="ia-folio-num">
+                    <strong>
+                      {reviewPlanned > 0 ? reviewCovered : "—"}
+                    </strong>
+                    {reviewPlanned > 0 ? (
+                      <sub>/ {reviewPlanned}</sub>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+              <div className="ia-folio-issues">
+                <small>待加强</small>
+                {reviewWeakDimensions.length > 0 ? (
+                  reviewWeakDimensions.map((dimension) => (
+                    <span key={dimension.id}>{dimension.label}</span>
+                  ))
+                ) : (
+                  <span className="is-clear">暂无明显短板</span>
+                )}
+              </div>
+              <button
+                className="ia-folio-textlink"
+                type="button"
+                onClick={() =>
+                  navigate(
+                    `/rounds/${encodeURIComponent(reviewRecord.round.id)}`
+                  )
+                }
+              >
+                查看完整复盘
+                <ArrowUpRight size={18} aria-hidden="true" />
+              </button>
+            </>
+          ) : (
+            <div className="ia-folio-review-empty">
+              <BookOpen size={24} aria-hidden="true" />
+              <h3>还没有上轮复盘</h3>
+              <p>
+                完成一轮面试并生成报告后，这里会显示真实评分、答题覆盖和待加强项。
+              </p>
+              <button
+                className="ia-folio-textlink"
+                type="button"
+                onClick={() => navigate("/interviews")}
+              >
+                查看面试记录
+                <ArrowRight size={17} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </aside>
+      </div>
+
+      <section
+        className="ia-folio-records"
+        aria-labelledby="ia-folio-records-title"
+      >
+        <div className="ia-folio-line">
+          <h2 id="ia-folio-records-title">最近记录</h2>
+          <button
+            className="ia-folio-quiet"
+            type="button"
+            onClick={() => navigate("/interviews")}
+          >
+            全部记录
+            <ArrowRight size={16} aria-hidden="true" />
+          </button>
+        </div>
+        {folioRecentRecords.length > 0 ? (
+          folioRecordList
+        ) : (
+          <div className="ia-folio-record-empty">
+            <FileText size={20} aria-hidden="true" />
+            <p>
+              {records.length > 0
+                ? "当前轮次正在面试中，结束后会出现在这里。"
+                : "完成第一轮面试后，记录会按时间排列在这里。"}
+            </p>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+
+  const pulseHome = (
+    <div className="ia-pulse-home">
+      <header className="ia-pulse-top ia-pulse-only">
+        <div className="ia-pulse-greet">
+          <h1>{greeting}，欢迎回来</h1>
+          <Sun size={27} aria-hidden="true" />
+        </div>
+        <button
+          className="ia-btn ia-btn--primary"
+          type="button"
+          onClick={() => navigate(newInterviewPath)}
+        >
+          <Plus size={17} aria-hidden="true" />
+          新建面试
+        </button>
+      </header>
+
+      <section
+        className="ia-panel ia-pulse-hero"
+        aria-labelledby="ia-pulse-hero-title"
+      >
+        <SoundWave className="ia-pulse-wave" />
+        <div className="ia-pulse-brief">
+          <div className="ia-pulse-status-line">
+            <span className={heroStatusClass}>
+              <i aria-hidden="true" />
+              {pulseStatusText}
+            </span>
+            <span className="ia-pulse-divider" aria-hidden="true" />
+            <span className="ia-pulse-round">{pulseRoundText}</span>
+          </div>
+
+          <div className="ia-pulse-headline">
+            <h2 id="ia-pulse-hero-title">
+              {featuredRecord?.interview.role ?? "还没有面试记录"}
+            </h2>
+            <div className="ia-pulse-meta">
+              <span>
+                <Building2 size={17} aria-hidden="true" />
+                {featuredRecord
+                  ? featuredCompany
+                  : "准备开始第一轮模拟面试"}
+              </span>
+              <i aria-hidden="true" />
+              <span>
+                <FileText size={17} aria-hidden="true" />
+                {featuredRecord
+                  ? resumeLabelForRound(featuredRecord.round, resumes)
+                  : emptyResumeMeta}
+              </span>
+            </div>
+          </div>
+
+          <div className="ia-pulse-hero-bottom">
+            <div className="ia-pulse-stats">
+              <div className="ia-pulse-stat">
+                <span>{pulseQuestionLabel}</span>
+                <strong className="ia-pulse-number">
+                  {pulseQuestionNumber !== null && roundProgress.total > 0 ? (
+                    <>
+                      {padTwo(pulseQuestionNumber)}
+                      <em> / {padTwo(roundProgress.total)}</em>
+                    </>
+                  ) : (
+                    <em>-- / --</em>
+                  )}
+                </strong>
+              </div>
+              <div className="ia-pulse-stat">
+                <span>已用时间</span>
+                <time className="ia-pulse-number">{pulseElapsed}</time>
+              </div>
+            </div>
+            <button
+              className="ia-btn ia-btn--primary ia-pulse-continue"
+              type="button"
+              onClick={() => {
+                if (activeRecord) {
+                  navigate(
+                    `/rounds/${encodeURIComponent(activeRecord.round.id)}`
+                  );
+                } else if (featuredRecord) {
+                  navigate(
+                    `/rounds/${encodeURIComponent(featuredRecord.round.id)}`
+                  );
+                } else {
+                  navigate(newInterviewPath);
+                }
+              }}
+            >
+              {activeRecord ? (
+                <Play size={18} fill="currentColor" aria-hidden="true" />
+              ) : featuredRecord ? (
+                <ArrowUpRight size={18} aria-hidden="true" />
+              ) : (
+                <Plus size={18} aria-hidden="true" />
+              )}
+              {activeRecord
+                ? "继续面试"
+                : featuredRecord
+                  ? featuredRecord.summary?.reportStatus === "ready"
+                    ? "查看复盘"
+                    : "查看记录"
+                  : newInterviewLabel}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div className="ia-pulse-lower">
+        <section
+          className="ia-panel ia-pulse-review"
+          aria-labelledby="ia-pulse-review-title"
+        >
+          <div className="ia-pulse-card-head">
+            <h2 id="ia-pulse-review-title">上轮复盘</h2>
+            <button
+              className="ia-pulse-card-link"
+              type="button"
+              onClick={() => {
+                if (reviewRecord) {
+                  navigate(
+                    `/rounds/${encodeURIComponent(reviewRecord.round.id)}`
+                  );
+                } else {
+                  navigate("/reports");
+                }
+              }}
+            >
+              {reviewRecord ? "查看报告" : "全部复盘"}
+              <ArrowUpRight size={15} aria-hidden="true" />
+            </button>
+          </div>
+
+          {reviewRecord ? (
+            <div className="ia-pulse-review-body">
+              <figure className="ia-pulse-dial">
+                <PulseDial score={reviewScore ?? 0} />
+                <div className="ia-pulse-dial-score">
+                  <strong>{reviewScoreLabel}</strong>
+                  <small>/ 100</small>
+                </div>
+                <figcaption>
+                  {reviewDeltaText ? (
+                    <>
+                      较上轮
+                      <span
+                        className={
+                          reviewDelta !== null && reviewDelta < 0
+                            ? "is-negative"
+                            : reviewDelta === 0
+                              ? "is-flat"
+                              : ""
+                        }
+                      >
+                        <TrendingUp size={16} aria-hidden="true" />
+                        {reviewDeltaText}
+                      </span>
+                    </>
+                  ) : (
+                    "暂无上轮对比"
+                  )}
+                </figcaption>
+              </figure>
+
+              <div className="ia-pulse-snapshot">
+                <h3>
+                  {companyName(reviewRecord.interview)}
+                  <span> · </span>
+                  {roundLabel(reviewRecord.round)}
+                </h3>
+                <div className="ia-pulse-coverage">
+                  <span>考点覆盖</span>
+                  <strong>
+                    {reviewPlanned > 0 ? reviewCovered : "—"}
+                    {reviewPlanned > 0 ? ` / ${reviewPlanned}` : ""}
+                  </strong>
+                </div>
+                <div className="ia-pulse-cover" aria-hidden="true">
+                  {Array.from(
+                    {
+                      length: Math.max(
+                        1,
+                        Math.min(reviewPlanned || 6, 10)
+                      )
+                    },
+                    (_, index) => (
+                      <i
+                        key={index}
+                        className={
+                          reviewPlanned > 0 && index < reviewCovered
+                            ? "is-filled"
+                            : ""
+                        }
+                      />
+                    )
+                  )}
+                </div>
+                <small className="ia-pulse-weak-label">薄弱项</small>
+                <div className="ia-pulse-tags">
+                  {reviewWeakDimensions.length > 0 ? (
+                    reviewWeakDimensions.map((dimension) => (
+                      <span key={dimension.id}>{dimension.label}</span>
+                    ))
+                  ) : (
+                    <span className="is-clear">暂无明显短板</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="ia-pulse-review-empty">
+              <Sparkles size={24} aria-hidden="true" />
+              <h3>还没有上轮复盘</h3>
+              <p>完成一轮面试并生成报告后，这里会显示评分、考点覆盖与薄弱项。</p>
+            </div>
+          )}
+        </section>
+
+        <section
+          className="ia-panel ia-pulse-recent"
+          aria-labelledby="ia-pulse-recent-title"
+        >
+          <div className="ia-pulse-card-head">
+            <h2 id="ia-pulse-recent-title">最近面试</h2>
+            <button
+              className="ia-pulse-card-link"
+              type="button"
+              onClick={() => navigate("/interviews")}
+            >
+              全部记录
+              <ArrowUpRight size={15} aria-hidden="true" />
+            </button>
+          </div>
+          {pulseRecentRecords.length > 0 ? (
+            pulseRecordList
+          ) : (
+            <div className="ia-pulse-list-empty">
+              <Sparkles size={24} aria-hidden="true" />
+              <h3>还没有面试记录</h3>
+              <p>完成第一轮面试后，最近记录会出现在这里。</p>
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+
+  const busyStatePanel =
+    loadState.status === "loading" ? (
+      <section className="ia-panel ia-state-panel" aria-busy="true">
+        <p role="status">{loadingLabel}</p>
+      </section>
+    ) : loadState.status === "error" ? (
+      <section className="ia-panel ia-state-panel" role="alert">
+        <h2>{reportsOnly ? "无法读取复盘记录" : "无法读取面试记录"}</h2>
+        <p>{loadState.message}</p>
+        <button
+          className="ia-btn ia-btn--outline"
+          type="button"
+          onClick={() => setReloadToken((value) => value + 1)}
+        >
+          重新读取
+        </button>
+      </section>
+    ) : null;
+
   return (
-    <div className="ia-dashboard">
-      <header className="ia-dashboard-head">
+    <div
+      className={`ia-dashboard ${
+        reportsOnly ? "ia-dashboard--reports" : "ia-dashboard--home"
+      }`}
+    >
+      <header
+        className={`ia-dashboard-head ${
+          reportsOnly ? "ia-dashboard-head--reports" : "ia-linear-only"
+        }`}
+      >
         <div className="ia-title-group">
           {reportsOnly ? (
             <button
@@ -992,7 +1855,12 @@ export function Dashboard({
               <ArrowLeft size={18} aria-hidden="true" />
             </button>
           ) : null}
-          <h1>{reportsOnly ? "复盘报告" : "工作台"}</h1>
+          <div className="ia-title-copy">
+            {reportsOnly ? (
+              <span className="ia-report-kicker">面试复盘 · 档案</span>
+            ) : null}
+            <h1>{reportsOnly ? "复盘报告" : "工作台"}</h1>
+          </div>
           {!reportsOnly ? (
             <span className="ia-head-date">
               <CalendarDays size={15} aria-hidden="true" />
@@ -1010,27 +1878,7 @@ export function Dashboard({
         </button>
       </header>
 
-      {loadState.status === "loading" ? (
-        <section className="ia-panel ia-state-panel" aria-busy="true">
-          <p role="status">{loadingLabel}</p>
-        </section>
-      ) : null}
-
-      {loadState.status === "error" ? (
-        <section className="ia-panel ia-state-panel" role="alert">
-          <h2>
-            {reportsOnly ? "无法读取复盘记录" : "无法读取面试记录"}
-          </h2>
-          <p>{loadState.message}</p>
-          <button
-            className="ia-btn ia-btn--outline"
-            type="button"
-            onClick={() => setReloadToken((value) => value + 1)}
-          >
-            重新读取
-          </button>
-        </section>
-      ) : null}
+      {busyStatePanel}
 
       {loadState.status === "ready" && loadState.partialFailure ? (
         <p className="ia-notice" role="status">
@@ -1043,7 +1891,12 @@ export function Dashboard({
       ) : null}
 
       {loadState.status === "ready" && !reportsOnly ? (
-        <div className="ia-grid">
+        theme === "folio" ? (
+          folioHome
+        ) : theme === "pulse" ? (
+          pulseHome
+        ) : (
+          <div className="ia-grid ia-linear-only">
           <div className="ia-left">
             <section className="ia-panel ia-hero" aria-labelledby="ia-hero-title">
               <BlueprintArtwork />
@@ -1284,7 +2137,8 @@ export function Dashboard({
               </button>
             </section>
           </aside>
-        </div>
+          </div>
+        )
       ) : null}
     </div>
   );
