@@ -154,6 +154,7 @@ export type ModelPurpose =
   | "plan"
   | "question"
   | "report"
+  | "practice"
   | "polish"
   | "resume";
 
@@ -692,6 +693,23 @@ export interface PolishRequest {
 export interface PolishResult {
   polish: AnswerPolish;
   recommendedAnswer?: string;
+}
+
+export interface PracticeRequest {
+  requestId: string;
+  answerId: string;
+  text: string;
+  inputMode: "text" | "voice";
+  elapsedMs: number;
+}
+
+export interface PracticeAttempt extends PracticeRequest {
+  createdAt: number;
+  score: number;
+  dimensions: ReportDimensionScore[];
+  strengths: string[];
+  improvements: string[];
+  gaps: string[];
 }
 
 export interface ReportPrompt {

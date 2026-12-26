@@ -1,5 +1,7 @@
 import type {
   GenerateReportRequest,
+  PracticeRequest,
+  PracticeAttempt,
   PolishRequest,
   PolishResult,
   ReportPrompt,
@@ -143,5 +145,19 @@ export function readComparison(
   return requestJson<RoundComparison>(
     `/api/interviews/${encodeURIComponent(interviewId)}/comparison`,
     { signal }
+  );
+}
+
+export function readPractice(roundId: string, answerId: string, signal: AbortSignal) {
+  return requestJson<PracticeAttempt[]>(
+    "/api/rounds/" + encodeURIComponent(roundId) + "/report/practice?answerId=" + encodeURIComponent(answerId),
+    { signal }
+  );
+}
+
+export function submitPractice(roundId: string, input: PracticeRequest) {
+  return requestJson<PracticeAttempt>(
+    "/api/rounds/" + encodeURIComponent(roundId) + "/report/practice",
+    { method:"POST", body:JSON.stringify(input) }
   );
 }

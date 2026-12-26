@@ -157,6 +157,18 @@ class ScenarioModel implements ModelGateway {
       });
     }
 
+    if (input.purpose === "practice") {
+      if (this.holdPolish) {
+        await new Promise<void>((_, reject) => signal.addEventListener("abort", () =>
+          reject(new Error("cancelled")), {once:true}));
+      }
+      return JSON.stringify({
+        requestId: context.requestId, answerId: context.answerId,
+        dimensions: [{id:context.kind === "intro" ? "intro_fit" : "communication",
+          score:4, reason:"职责明确", quote:"容量验证"}],
+        strengths:["表述明确"], improvements:["补充结果"], gaps:["观察窗口"]
+      });
+    }
     if (input.purpose === "polish") {
       if (this.holdPolish) {
         await new Promise<void>((_, reject) => signal.addEventListener("abort", () =>
@@ -710,6 +722,39 @@ describe("round reports", () => {
     expect(a.data.report!.learningPlan).toEqual(report!.learningPlan);
     expect((await score()).status).toBe(200);
     expect(model.reportCalls).toBe(3);
+  });
+
+  it("keeps practice isolated by answer and validates evidence before saving or replaying", async () => {
+    const model = new ScenarioModel();
+    const server = await startWorkspace(await createWorkspace(), model);
+    const resume = await createResume(server);
+    const interview = await createInterview(server, resume.id);
+    const {round} = await createCoreRound(server, interview.id);
+    const {report} = await waitForReport(server, round.id, "ready");
+    const url = "/api/rounds/" + round.id + "/report/practice";
+    const answerId = report!.questions[0].answerId!;
+    const input = {answerId,requestId:"practice-1",text:"我做了容量验证",inputMode:"text",elapsedMs:3500};
+    const send = (overrides = {}) => callJson<any>(server,"POST",url,{...input,...overrides});
+    const read = (id:string) => callJson<any>(server,"GET",url+"?answerId="+id);
+    expect((await send({text:"  "})).status).toBe(400);
+    expect((await send({answerId:"missing"})).status).toBe(400);
+    expect((await send({text:"证据不存在"})).status).toBe(502);
+    expect((await read(answerId)).data).toEqual([]);
+    const [a,b] = await Promise.all([send(),send()]);
+    expect(a.status).toBe(200);
+    expect(b.data).toEqual(a.data);
+    expect(a.data).toMatchObject({...input,score:4,dimensions:[{evidence:[{start:3,end:7,quote:"容量验证"}]}]});
+    expect((await send()).data).toEqual(a.data);
+    expect((await send({text:"修改后容量验证"})).status).toBe(409);
+    expect((await send({requestId:"practice-2",inputMode:"voice"})).status).toBe(200);
+    const intro = report!.introduction.answerId!;
+    expect((await read(intro)).data).toEqual([]);
+    expect((await send({requestId:"practice-3",answerId:intro})).data.dimensions[0].label).toBe("岗位匹配度");
+    expect((await read(answerId)).data).toHaveLength(2);
+    expect((await readReport(server,round.id)).report).toEqual(report);
+    const calls = model.calls.filter(c=>c.purpose==="practice");
+    expect(calls).toHaveLength(4);
+    expect(calls[0].conversationId).toBe(model.calls.find(c=>c.purpose==="intro")!.conversationId);
   });
 
   it("polishes in the original session with immutable versions, adoption and persisted history", async () => {
@@ -1434,7 +1479,7 @@ describe("round reports", () => {
     expect(secondModel.reportCalls).toBe(1);
   });
 
-  it("cancels an in-flight polish when another instance deletes the round", async () => {
+  it.each(["polish", "practice"])("cancels in-flight %s when another instance deletes the round", async (purpose) => {
     const dir = await createWorkspace();
     const model = new ScenarioModel();
     model.holdPolish = true;
@@ -1445,10 +1490,12 @@ describe("round reports", () => {
     const { report } = await waitForReport(first,round.id,"ready");
     const second = await startWorkspace(dir,new ScenarioModel());
     const path = "/api/rounds/" + round.id;
-    const job = callJson(first,"POST",path + "/report/polish",{
+    const job = callJson(first,"POST",path + "/report/"+purpose, purpose === "practice" ? {
+      requestId:"cancel-practice",answerId:report!.questions[0].answerId,text:"容量验证",elapsedMs:1000,inputMode:"text"
+    } : {
       requestId:"cancel-polish",answerId:report!.questions[0].answerId,action:"start",revision:0,baseVersion:0
     });
-    await vi.waitFor(() => expect(model.calls.at(-1)?.purpose).toBe("polish"));
+    await vi.waitFor(() => expect(model.calls.at(-1)?.purpose).toBe(purpose));
     expect((await callJson(second,"DELETE",path,{requestId:"remove-polish-round"})).status).toBe(200);
     const status = await Promise.race([job.then(r => r.status),new Promise(resolve => setTimeout(() => resolve(0),2500))]);
     expect(status).toBe(409);

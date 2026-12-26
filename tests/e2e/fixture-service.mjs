@@ -39,6 +39,14 @@ const modelGateway = {
     ) {
       throw new Error("Synthetic route failure");
     }
+    if (input.purpose === "practice") {
+      return JSON.stringify({
+        requestId:payload.requestId, answerId:payload.answerId,
+        dimensions:[{id:payload.kind==="intro"?"intro_structure":"communication",
+          score:payload.inputMode==="voice"?4.5:4,reason:"能说明验证方法",quote:payload.text.slice(0,4)}],
+        strengths:["明确了核验步骤"],improvements:["解释观察窗口的选择"],gaps:["回滚阈值"]
+      });
+    }
     if (input.purpose === "polish") {
       const initial = payload.task === "start_answer";
       if (!payload.requestId || !payload.topicId || !payload.promptId || !payload.roundId || !payload.answerId) {

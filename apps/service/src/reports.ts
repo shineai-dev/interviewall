@@ -1,3 +1,4 @@
+import { parsePracticeResult, practiceInput, practiceMessages } from "./answer-practice.js";
 import { summarizeTextSpeechEstimates } from "../../../packages/contracts/src/speech-estimate.js";
 import { generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -25,6 +26,8 @@ import {
   type ReportIntroduction,
   type ReportLearningAction,
   type ReportPrompt,
+  type PracticeAttempt,
+  type PracticeRequest,
   type PolishRequest,
   type PolishResult,
   type ReportAnswerAnalysis,
@@ -999,6 +1002,11 @@ function mapReportState(
 export class ReportStore {
   private readonly now: Clock;
   private readonly newId: () => string;
+  private readonly practicing = new Map<string, {
+    hash: string;
+    controller: AbortController;
+    task: Promise<PracticeAttempt>;
+  }>();
   private readonly polishing = new Map<string, {
     hash: string;
     controller: AbortController;
@@ -1118,9 +1126,104 @@ export class ReportStore {
     return this.readReport(roundId);
   }
 
+  private practiceTarget(roundId: string, answerId: unknown) {
+    const row = this.readReportRow(this.database.connection, roundId);
+    if (this.closed || row?.status !== "ready" || !row.report_json) {
+      throw new ReportServiceError(409, "REPORT_NOT_READY", "请先生成本轮复盘。");
+    }
+    const report = JSON.parse(row.report_json) as InterviewReport;
+    const question = report.introduction?.answerId === answerId
+      ? openingQuestion(report.introduction, this.rounds.readRound(roundId))
+      : report.questions.find(q => q.prompts.some(p => p.answerId === answerId));
+    const prompt = question?.prompts.find(p => p.answerId === answerId);
+    if (!question || !prompt?.answerId || !prompt.answerText) {
+      throw new ReportServiceError(400, "INVALID_REPORT_INPUT", "请选择已回答的主问题、追问或自我介绍。");
+    }
+    return { question, prompt, token:row.request_id };
+  }
+
+  practiceHistory(roundId: string, answerId: unknown): PracticeAttempt[] {
+    const { prompt } = this.practiceTarget(roundId, answerId);
+    const rows = this.database.connection.prepare(
+      "SELECT result_json FROM answer_practice WHERE owner_id=? AND round_id=? AND answer_id=? ORDER BY id"
+    ).all(this.ownerId, roundId, prompt.answerId);
+    return rows.map(row => JSON.parse(String(row.result_json)) as PracticeAttempt);
+  }
+
+  private savedPractice(roundId: string, input: PracticeRequest): PracticeAttempt | undefined {
+    const row = this.database.connection.prepare(
+      "SELECT result_json FROM answer_practice WHERE owner_id=? AND round_id=? AND request_id=?"
+    ).get(this.ownerId, roundId, input.requestId);
+    if (!row) return;
+    const saved = JSON.parse(String(row.result_json)) as PracticeAttempt;
+    if (saved.answerId !== input.answerId || saved.text !== input.text ||
+        saved.elapsedMs !== input.elapsedMs || saved.inputMode !== input.inputMode) {
+      throw new ReportServiceError(409, "REPORT_STATE_CONFLICT", "这次重练已提交，请刷新查看历史记录。");
+    }
+    return saved;
+  }
+
+  async practice(roundId: string, value: Record<string, unknown>): Promise<PracticeAttempt> {
+    const input = practiceInput(value);
+    if (!input) throw new ReportServiceError(400, "INVALID_REPORT_INPUT", "请检查重练内容、输入方式和耗时。");
+    const target = this.practiceTarget(roundId, input.answerId);
+    const existing = this.savedPractice(roundId, input);
+    if (existing) return existing;
+    const hash = hashRequest(input);
+    const pending = this.practicing.get(roundId);
+    if (pending?.hash === hash) return pending.task;
+    if (pending || this.polishing.has(roundId)) {
+      throw new ReportServiceError(409, "REPORT_STATE_CONFLICT", "本轮正在评分或打磨，请稍后提交。");
+    }
+    const controller = new AbortController();
+    const task = this.gradePractice(roundId, input, target, controller)
+      .finally(() => this.practicing.delete(roundId));
+    this.practicing.set(roundId, { hash, controller, task });
+    return task;
+  }
+
+  private async gradePractice(roundId: string, input: PracticeRequest,
+    { question, prompt, token }: { question: ReportQuestion; prompt: ReportPrompt; token: string },
+    controller: AbortController) {
+    const round = this.rounds.readRound(roundId);
+    const requestId = "practice_" + this.newId();
+    const watch = startExternalTaskWatch({
+      controller, database:this.database.connection, ownerId:this.ownerId,
+      resource:"readyReport", resourceId:roundId, token
+    });
+    let attempt: PracticeAttempt;
+    try {
+      const raw = await this.modelGateway.complete({
+        purpose:"practice", requestId, route:round.route,
+        conversationId:this.rounds.sessionId(roundId, round.conversationId),
+        messages:practiceMessages(input, requestId, roundId, question, prompt, this.roundContext(roundId))
+      }, controller.signal);
+      attempt = parsePracticeResult(raw, input, prompt, requestId, readClock(this.now));
+    } catch (error) {
+      if (controller.signal.aborted) throw new ReportServiceError(409, "REPORT_STATE_CONFLICT", "本轮已删除或重练已取消。");
+      throw new ReportServiceError(502, "SCORING_FAILED",
+        generationFailure(error, "评分未完成或证据未匹配本次回答，请重试。"));
+    } finally {
+      watch.stop();
+    }
+    return this.database.transaction(db => {
+      if (controller.signal.aborted || this.practiceTarget(roundId, input.answerId).token !== token) {
+        throw new ReportServiceError(409, "REPORT_STATE_CONFLICT", "本轮复盘已更新，请刷新后重试。");
+      }
+      const existing = this.savedPractice(roundId, input);
+      if (existing) return existing;
+      db.prepare("INSERT INTO answer_practice(owner_id,round_id,answer_id,request_id,result_json) VALUES(?,?,?,?,?)")
+        .run(this.ownerId,roundId,input.answerId,input.requestId,JSON.stringify(attempt));
+      return attempt;
+    });
+  }
+
   async polish(roundId: string, value: Record<string, unknown>): Promise<PolishResult> {
     try {
       const input = parsePolishRequest(value);
+      if (this.practicing.has(roundId) && (input.action === "start" || input.action === "refine")) {
+        throw new ReportServiceError(409, "REPORT_STATE_CONFLICT", "本轮正在重练评分，请稍后打磨。");
+      }
       const hash = hashRequest({ roundId, input });
       // A native conversation can only have one active turn at a time.
       const pending = this.polishing.get(roundId);
@@ -1168,7 +1271,7 @@ export class ReportStore {
       const requestId = "polish_" + this.newId();
       const watch = startExternalTaskWatch({
         controller, database: this.database.connection, ownerId: this.ownerId,
-        resource: "polish", resourceId: roundId, token: reportRequestId
+        resource: "readyReport", resourceId: roundId, token: reportRequestId
       });
       try {
         const raw = await this.modelGateway.complete({
@@ -1636,6 +1739,7 @@ export class ReportStore {
   }
 
   async waitForIdle(): Promise<void> {
+    await Promise.allSettled([...this.practicing.values()].map(item => item.task));
     await Promise.allSettled([...this.polishing.values()].map(item => item.task));
     await Promise.allSettled([...this.pendingTopicTasks.values()].map(item => item.task));
     while (this.activeGenerations.size > 0) {
@@ -1644,6 +1748,7 @@ export class ReportStore {
   }
 
   cancelGeneration(roundIds: readonly string[]): void {
+    for (const id of roundIds) this.practicing.get(id)?.controller.abort();
     for (const id of roundIds) this.polishing.get(id)?.controller.abort();
     for (const item of this.pendingTopicTasks.values()) {
       if (roundIds.includes(item.roundId)) item.controller.abort();
@@ -1913,6 +2018,7 @@ export class ReportStore {
 
   private async closeInternal(): Promise<void> {
     this.closed = true;
+    for (const item of this.practicing.values()) item.controller.abort();
     for (const item of this.polishing.values()) item.controller.abort();
     for (const item of this.pendingTopicTasks.values()) item.controller.abort();
     for (const controller of this.activeControllers.values()) {

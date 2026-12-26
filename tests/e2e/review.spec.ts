@@ -521,6 +521,77 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   ).toBeVisible();
 });
 
+test("practices one turn with voice, history, and isolated drafts", async ({ page, request }) => {
+  await configureRoute(request);
+  const resume = await request.post(baseURL + "/api/resumes", { data: {
+    markdown: "# 合成候选人\n\n- 容量治理", name: "单题练习演示", requestId: "e2e-practice"
+  }});
+  expect(resume.status()).toBe(201);
+  await page.goto(baseURL + "/#/resumes");
+  await page.getByRole("button", { name: "开始模拟" }).click();
+  await page.getByLabel("目标岗位").fill("单题练习 SRE");
+  await page.getByRole("button", { name: "开始面试" }).click();
+  await page.getByLabel("回答").fill("负责稳定性和可观测性。");
+  await page.getByRole("button", { name: "提交回答" }).click();
+  await expect(page.getByTestId("interview-question")).toContainText("容量治理");
+  await completeFirstTopic(page);
+  await finishRound(page);
+  await page.getByRole("tab", { name: "逐题" }).click();
+  const reportUrl = baseURL + "/api/rounds/" + page.url().split("/rounds/")[1]!.split("/")[0] + "/report";
+  const before = (await (await request.get(reportUrl)).json()).report;
+  const tab = (name:string) => page.getByRole("tab",{name,exact:true});
+  const answer = page.getByRole("textbox",{name:"重练回答"});
+  const submit = page.getByRole("button",{name:/提交评分/});
+  const panel = page.getByRole("article",{name:"单题重练"});
+  await tab("单题重练").click();
+  await expect(panel).toContainText("请用一分钟介绍");
+  await answer.fill("自我介绍草稿");
+  await tab("容量治理").click();
+  await tab("单题重练").click();
+  await expect(answer).toHaveValue("");
+  await answer.fill("先检查变更，再验证容量。");
+  await page.getByRole("button",{name:"追问 1"}).click();
+  await expect(answer).toHaveValue("");
+  await expect(panel).toContainText("验证结果");
+  await page.getByRole("button",{name:"主问题",exact:true}).click();
+  await expect(answer).toHaveValue("先检查变更，再验证容量。");
+  await answer.press("Control+Enter");
+  await expect(panel.getByRole("status")).toContainText("80 / 100");
+  await page.getByRole("button",{name:"再练一次"}).click();
+  await page.route("**/speech/transcribe",route=>route.fulfill({json:{text:"容量恢复后观察十分钟"}}));
+  await page.getByRole("button",{name:"开始语音输入"}).click();
+  const stop = page.getByRole("button",{name:"停止录音"});
+  await expect(stop.locator(".polish-voice__timer")).toHaveText(/00:0[1-9]/);
+  await stop.click();
+  await expect(answer).toHaveValue("容量恢复后观察十分钟");
+  await answer.fill("容量恢复后观察十分钟，并核对错误率。");
+  await submit.click();
+  await expect(panel.getByRole("status")).toContainText("90 / 100");
+  await expect(panel).toContainText("语音输入");
+  await expect(panel).toContainText("2 次重练");
+  await expect(panel).toContainText("+10");
+  await page.getByRole("button",{name:"对照原答"}).click();
+  await expect(panel).toContainText(FIRST_TOPIC_ANSWER);
+  await page.setViewportSize({width:390,height:844});
+  await expect.poll(()=>panel.evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+  await page.setViewportSize({width:1440,height:900});
+  await tab("自我介绍").click();
+  await expect(answer).toHaveValue("自我介绍草稿");
+  await page.reload();
+  await tab("逐题").click();
+  await tab("容量治理").click();
+  await tab("单题重练").click();
+  await expect(panel).toContainText("2 次重练");
+  await panel.getByRole("button",{name:/第 1 次/}).click();
+  await expect(panel).toContainText("先检查变更，再验证容量。");
+  await page.getByRole("button",{name:"追问 1"}).click();
+  await expect(panel.getByText("历史对比")).toHaveCount(0);
+  await answer.fill("复核错误率和响应时间。");
+  await submit.click();
+  await expect(panel).toContainText("1 次重练");
+  expect((await (await request.get(reportUrl)).json()).report).toEqual(before);
+});
+
 test("polishes a single answer and adopts an edited version without rescoring", async ({ page, request }) => {
   await configureRoute(request);
   const resume = await request.post(baseURL + "/api/resumes", { data: {

@@ -1104,7 +1104,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
     }
 
     const roundMatch = requestUrl.pathname.match(
-      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route|\/report|\/report\/polish|\/report\/scores|\/report\/recommendations|\/retest))?$/
+      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route|\/report|\/report\/practice|\/report\/polish|\/report\/scores|\/report\/recommendations|\/retest))?$/
     );
     if (roundMatch) {
       const roundId = decodePathSegment(roundMatch[1]!);
@@ -1178,7 +1178,19 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
           sendJson(response, 200, state);
           return true;
         }
+        if (controlAction === "/report/practice" && request.method === "GET") {
+          const history = withServiceErrors(() =>
+            context.reports.practiceHistory(roundId, requestUrl.searchParams.get("answerId")));
+          sendJson(response, 200, history);
+          return true;
+        }
         assertMethod(request, "POST");
+        if (controlAction === "/report/practice") {
+          const input = readJsonObject(body);
+          const result = await withServiceErrorsAsync(() => context.reports.practice(roundId, input));
+          sendJson(response, 200, result);
+          return true;
+        }
         if (controlAction === "/report/polish") {
           const input = readJsonObject(body);
           const result = await withServiceErrorsAsync(() => context.reports.polish(roundId, input));

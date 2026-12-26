@@ -1271,6 +1271,24 @@ const migrations: Migration[] = [
         CREATE INDEX call_diagnostics_owner ON call_diagnostics(owner_id, id);
       `);
     }
+  },
+  {
+    version: 18,
+    name: "answer_practice",
+    apply(database) {
+      database.exec(`
+        CREATE TABLE answer_practice (
+          id INTEGER PRIMARY KEY,
+          owner_id TEXT NOT NULL,
+          round_id TEXT NOT NULL REFERENCES round_reports(round_id) ON DELETE CASCADE,
+          answer_id TEXT NOT NULL,
+          request_id TEXT NOT NULL,
+          result_json TEXT NOT NULL CHECK(json_valid(result_json)),
+          UNIQUE(owner_id, round_id, request_id)
+        );
+        CREATE INDEX practice_by_answer ON answer_practice(owner_id, round_id, answer_id, id);
+      `);
+    }
   }
 ];
 

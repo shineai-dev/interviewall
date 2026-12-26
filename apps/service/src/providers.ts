@@ -1023,7 +1023,7 @@ export class ProviderGateway implements ModelGateway {
 
     const controller = new AbortController();
     let timedOut = false;
-    const deadlineMs = input.purpose === "report" || input.purpose === "polish" ? this.#reportTimeoutMs : this.#timeoutMs;
+    const deadlineMs = input.purpose === "report" || input.purpose === "polish" || input.purpose === "practice" ? this.#reportTimeoutMs : this.#timeoutMs;
     const abortFromCaller = () => controller.abort(signal.reason);
     signal.addEventListener("abort", abortFromCaller, { once: true });
     const timeout = setTimeout(() => {

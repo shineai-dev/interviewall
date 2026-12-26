@@ -1,3 +1,4 @@
+import { PracticePanel, usePracticeDrafts } from "./PracticePanel.js";
 import { FailureHint } from "../FailureHint.js";
 import {
   ArrowRight,
@@ -1418,7 +1419,8 @@ export function ReportPanel({
     Record<string, RecommendationRequestState>
   >({});
   const recommendationInFlight = useRef(new Set<string>());
-  const [polishModes, setPolishModes] = useState<Record<string, boolean>>({});
+  const practiceDraft = usePracticeDrafts();
+  const [answerModes, setAnswerModes] = useState<Record<string, "review" | "polish" | "practice">>({});
   const [polishWorkspaces, setPolishWorkspaces] = useState<
     Record<string, AnswerPolishWorkspace>
   >({});
@@ -1971,7 +1973,7 @@ export function ReportPanel({
         ? activeView
         : defaultQuestionView(activeQuestion);
   const activePolishPrompt =
-    activeQuestion !== null && questionReadyForPolish(activeQuestion)
+    activeQuestion !== null && (questionReadyForPolish(activeQuestion) || effectiveActiveView.kind === "prompt")
       ? effectiveActiveView.kind === "prompt"
         ? questionPrompts(activeQuestion).find(
             (prompt) => prompt.id === effectiveActiveView.promptId
@@ -1996,11 +1998,12 @@ export function ReportPanel({
   const activePolishDraft = activePolishWorkspaceKey
     ? polishWorkspaces[activePolishWorkspaceKey]
     : undefined;
-  const showPolishMode =
-    activeQuestion !== null &&
-    activePolishPrompt !== null &&
-    activePolishAnswerId !== "" &&
-    polishModes[activePolishModeKey] === true;
+  const answerMode = answerModes[activePolishModeKey] ?? "review";
+  const canPractice = effectiveActiveView.kind === "prompt" && !!activePolishPrompt?.answerText;
+  const visibleMode = answerMode === "practice" && !canPractice ? "review" : answerMode;
+  function selectMode(mode: "review" | "polish" | "practice") {
+    setAnswerModes(current => ({...current, [activePolishModeKey]:mode}));
+  }
   const recommendationLoading = Object.values(recommendationRequests).some(
     (request) => request.status === "loading"
   );
@@ -2084,22 +2087,6 @@ export function ReportPanel({
     }
     event.preventDefault();
     selectQuestion(nextIndex);
-  }
-
-  function setQuestionPolishMode(
-    roundId: string,
-    topicId: string,
-    enabled: boolean
-  ): void {
-    const key = polishModeKey(roundId, topicId);
-    setPolishModes((current) =>
-      current[key] === enabled
-        ? current
-        : {
-            ...current,
-            [key]: enabled
-          }
-    );
   }
 
   function updateQuestionPolishWorkspace(
@@ -2594,62 +2581,25 @@ export function ReportPanel({
                             className="report-answer-viewtabs"
                             role="tablist"
                           >
-                            <button
-                              aria-controls={`report-answer-workspace-${activeQuestion.topicId}`}
-                              aria-selected={!showPolishMode}
-                              className={
-                                showPolishMode
-                                  ? "report-answer-viewtab"
-                                  : "report-answer-viewtab report-answer-viewtab--active"
-                              }
-                              id={`report-answer-review-${activeQuestion.topicId}`}
-                              role="tab"
-                              type="button"
-                              onClick={() =>
-                                setQuestionPolishMode(
-                                  round.id,
-                                  activeQuestion.topicId,
-                                  false
-                                )
-                              }
-                            >
-                              回答复盘
-                            </button>
-                            <button
-                              aria-controls={`report-answer-workspace-${activeQuestion.topicId}`}
-                              aria-selected={showPolishMode}
-                              className={
-                                showPolishMode
-                                  ? "report-answer-viewtab report-answer-viewtab--active"
-                                  : "report-answer-viewtab"
-                              }
-                              id={`report-answer-polish-${activeQuestion.topicId}`}
-                              role="tab"
-                              type="button"
-                              onClick={() =>
-                                setQuestionPolishMode(
-                                  round.id,
-                                  activeQuestion.topicId,
-                                  true
-                                )
-                              }
-                            >
-                              回答打磨
-                            </button>
+                            {(["review", "polish", "practice"] as const).map(mode =>
+                              mode === "practice" && !canPractice ? null : (
+                                <button key={mode}
+                                  aria-controls={`report-answer-workspace-${activeQuestion.topicId}`}
+                                  aria-selected={visibleMode === mode}
+                                  className={visibleMode === mode
+                                    ? "report-answer-viewtab report-answer-viewtab--active"
+                                    : "report-answer-viewtab"}
+                                  id={`report-answer-${mode}-${activeQuestion.topicId}`}
+                                  role="tab" type="button" onClick={() => selectMode(mode)}
+                                >
+                                  {mode === "review" ? "回答复盘" : mode === "polish" ? "回答打磨" : "单题重练"}
+                                </button>
+                              )
+                            )}
                           </div>
-                          {!showPolishMode ? (
-                            <button
-                              aria-label="继续打磨"
-                              className="report-continue-polish"
-                              type="button"
-                              onClick={() =>
-                                setQuestionPolishMode(
-                                  round.id,
-                                  activeQuestion.topicId,
-                                  true
-                                )
-                              }
-                            >
+                          {visibleMode === "review" ? (
+                            <button aria-label="继续打磨" className="report-continue-polish"
+                              type="button" onClick={() => selectMode("polish")}>
                               <Sparkles aria-hidden="true" size={14} />
                               继续打磨
                             </button>
@@ -2659,9 +2609,7 @@ export function ReportPanel({
                       <div
                         aria-labelledby={
                           activePolishPrompt && activePolishAnswerId
-                            ? showPolishMode
-                              ? `report-answer-polish-${activeQuestion.topicId}`
-                              : `report-answer-review-${activeQuestion.topicId}`
+                            ? `report-answer-${visibleMode}-${activeQuestion.topicId}`
                             : undefined
                         }
                         className="report-answer-workspace"
@@ -2672,7 +2620,13 @@ export function ReportPanel({
                             : undefined
                         }
                       >
-                        {showPolishMode &&
+                        {visibleMode === "practice" && activePolishPrompt && activePolishAnswerId ? (
+                          <PracticePanel key={activePolishWorkspaceKey} roundId={round.id}
+                            prompt={activePolishPrompt}
+                            mainQuestion={activePolishPrompt.kind === "follow_up" ? mainPrompt(activeQuestion)?.text : undefined}
+                            {...practiceDraft(activePolishWorkspaceKey)}
+                          />
+                        ) : visibleMode === "polish" &&
                         activePolishPrompt &&
                         activePolishAnswerId ? (
                           <AnswerPolishPanel

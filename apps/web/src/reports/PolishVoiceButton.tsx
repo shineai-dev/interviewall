@@ -33,7 +33,8 @@ type VoicePhase =
 
 export interface PolishVoiceButtonProps {
   disabled: boolean;
-  onTranscript: (text: string) => void;
+  onTranscript: (text: string, durationMs: number) => void;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 function normalizeAudioType(value: string): string {
@@ -159,7 +160,8 @@ export async function requestPolishTranscript(
 
 export function PolishVoiceButton({
   disabled,
-  onTranscript
+  onTranscript,
+  onBusyChange
 }: PolishVoiceButtonProps) {
   const [phase, setPhase] = useState<VoicePhase>("idle");
   const [error, setError] = useState("");
@@ -178,6 +180,7 @@ export function PolishVoiceButton({
   const retryBlob = useRef<Blob | null>(null);
   const timer = useRef<number | null>(null);
   const startedAt = useRef(0);
+  const duration = useRef(0);
 
   disabledRef.current = disabled;
   onTranscriptRef.current = onTranscript;
@@ -267,7 +270,7 @@ export function PolishVoiceButton({
       setSuccess("转写完成，已填入回答，可继续编辑。");
       setPhase("success");
       try {
-        onTranscriptRef.current(text);
+        onTranscriptRef.current(text, duration.current);
       } catch {
         retryBlob.current = blob;
         setSuccess("");
@@ -314,6 +317,7 @@ export function PolishVoiceButton({
     setCanRetryTranscription(false);
     setPhase("transcribing");
     try {
+      duration.current = Math.max(0, Date.now() - startedAt.current);
       activeRecorder.stop();
     } catch {
       releaseCapture();
@@ -359,6 +363,7 @@ export function PolishVoiceButton({
       const captureChunks: Blob[] = [];
       chunks.current = captureChunks;
       startedAt.current = captureStartedAt;
+      duration.current = 0;
 
       activeRecorder.ondataavailable = (event) => {
         if (event.data.size > 0) {
@@ -384,6 +389,7 @@ export function PolishVoiceButton({
         }
         capturedStream.getTracks().forEach((track) => track.stop());
         clearTimer();
+        if (!duration.current) duration.current = Math.max(0, Date.now() - captureStartedAt);
         startedAt.current = 0;
         if (!isCurrent(token)) {
           chunks.current = [];
@@ -459,6 +465,8 @@ export function PolishVoiceButton({
     phase === "requesting" ||
     phase === "recording" ||
     phase === "transcribing";
+
+  useEffect(() => { onBusyChange?.(active); }, [active, onBusyChange]);
 
   return (
     <div className="polish-voice" data-phase={phase}>
