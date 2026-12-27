@@ -17,8 +17,10 @@ function applyTheme(id: string | null) {
   listeners.forEach(listener => listener());
 }
 
-try { applyTheme(localStorage.getItem(key)); }
-catch { applyTheme(null); }
+if (typeof document !== "undefined") {
+  try { applyTheme(window.localStorage.getItem(key)); }
+  catch { applyTheme(null); }
+}
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
@@ -26,7 +28,7 @@ function subscribe(listener: () => void) {
 }
 
 export function useTheme() {
-  return useSyncExternalStore(subscribe, () => current);
+  return useSyncExternalStore(subscribe, () => current, () => "linear" as const);
 }
 
 export function Appearance() {

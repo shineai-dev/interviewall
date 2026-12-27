@@ -4,3 +4,24 @@ dist/
 data/
 playwright-report/
 test-results/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.db
+*.db-*
+*.pem
+*.pfx
+*.key
+*.log
+gitleaks-report.*
+InterviewAll-LAN.txt
+.superpowers/
+# Retired local LearnAll archives and their build notes
+/vendor/learnall-ai-*.tgz
+/vendor/learnall-ai-*.patch
+/vendor/README.md
+credentials/
+voice-audio/

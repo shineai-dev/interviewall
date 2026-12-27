@@ -75,7 +75,7 @@ interface WhisperFixtureResponse {
 }
 
 const WINDOWS_ASR_SAMPLE =
-  "C:/Users/developer/AppData/Local/Temp/interviewall-asr-example/sample-16k.wav";
+  process.env.INTERVIEWALL_TEST_ASR_WAV ?? "";
 
 const servers = new Set<LocalServer>();
 const fixtures = new Set<WhisperFixture>();

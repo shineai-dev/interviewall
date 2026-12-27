@@ -1,173 +1,162 @@
+<div align="center">
+
 # InterviewAll
 
-InterviewAll 是 Windows 本地运行的面试练习工作台。浏览器和 Electron
-桌面端共用同一套 React 界面、回环 Node 服务、SQLite 数据库和模型配置。
+**A local-first interview practice workbench for Windows.**<br>
+Turn a real resume and job description into timed mock interviews, evidence-backed reviews, targeted retakes, and clearer answers. The browser and Electron desktop app share one workspace, local service, and SQLite database.
 
-## 外观风格
+[Quick start](#quick-start) · [Guide](docs/guide.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Chinese](README.zh-CN.md)
 
-在导航栏点击「外观风格」即可切换。默认的「序列」使用浅色侧栏，「手记」使用暖白纸面与横线编辑区，「声场」使用深色背景、装饰性波形和分数仪表盘。三种外观使用相同的面试记录和百分制评分。切换风格不会重新加载当前页面。选择保存在当前浏览器或桌面窗口的本地存储中，不同设备和访问地址分别记忆。
+<a href="docs/images/home.png"><img src="docs/images/home.png" alt="InterviewAll dashboard" width="100%"></a>
 
-## 运行环境
+</div>
 
-- Windows 10/11 x64
-- Node.js `>=22.22.1` 是包元数据中的最低版本。实际验收使用开发运行时 Node
-  `26.13.0`；其他满足下限的 Node 版本未在本任务中逐一验证。
-- npm 和 Microsoft Edge
-- Electron `45.4.1`，使用官方 Windows x64 运行时
-- 仅使用文字时不需要 FFmpeg。使用语音时，`whisper_http` 和 Windows
-  `System.Speech` 都会先调用 FFmpeg 转成标准 WAV，因此 FFmpeg 是必需依赖。
+## Why InterviewAll
 
-Electron `45.4.1` 的官方二进制由 npm 在首次使用时下载并缓存。已验证该运行时
-内嵌 Node `24.22.3`，并可使用 `node:sqlite` 的 `DatabaseSync`。桌面自启的服务
-子进程通过 `ELECTRON_RUN_AS_NODE=1` 使用该内嵌 Node，因此服务代码不得依赖
-Node 26 专有 API。
+InterviewAll keeps preparation grounded in your actual experience: the resume you send, the answers you give, and the evidence behind each score.
 
-## 安装与启动
+- **Resume library with version history.** Write Markdown resumes, compare any two saved versions, and request an AI optimization that opens as an editable diff. Saving creates a new immutable version, while completed interviews keep the resume snapshot they started with.
+- **Structured mock interviews.** Each formal round opens with a self-introduction, then moves through main questions and evidence-seeking follow-ups. Start a new round with or without earlier history, pause or resume, and recover an in-progress round after closing the window.
+- **Reviews tied to your own words.** Open an overview or inspect one question, follow-up, or question summary at a time. Evidence links jump to the original passage, scores show the dimensions that can be verified, and skipped or unanswered items stay clearly separated from scored answers.
+- **Practice that leaves the formal record intact.** Run targeted retakes from chosen questions, compare each new attempt with the original, or refine a recommended answer through a branching version history. Practice history and answer polishing do not overwrite original answers, timers, scores, or resume versions.
+- **Local data with explicit model routes.** Use an OpenAI Chat Completions-compatible API, Codex app-server, DeepSeek Harness ACP, or CodeBuddy ACP. Each round records the route it used, and API keys remain in the local service.
+- **Text and voice practice.** Read questions aloud, answer by typing or recording, edit transcription text before submitting, and set fallback order across enabled speech services. A local-only speech configuration is available for recordings that should stay on the machine.
+
+## Quick start
+
+### Prerequisites
+
+- Windows 10 or 11 x64
+- Node.js `>=22.22.1` and npm
+- Microsoft Edge
+- FFmpeg when using voice input or local transcription
+
+Electron `45.4.1` is pinned by the project and installed through npm. A separate global Electron installation is unnecessary. With a text-only workflow, FFmpeg can be omitted.
+
+### Install and run
+
+From the repository root:
 
 ```powershell
 npm ci
 ```
 
-浏览器版：
+Start the browser edition:
 
 ```powershell
 npm run serve
 ```
 
-打开 `http://127.0.0.1:4185`。`serve` 会先构建服务、Web 和桌面入口，再启动本地
-服务。
+This builds the service, web interface, and desktop entry, then starts the local service at [http://127.0.0.1:4185](http://127.0.0.1:4185). Open that address in Microsoft Edge.
 
-桌面版：
+Start the desktop edition:
 
 ```powershell
 npm run desktop
 ```
 
-桌面端先读取 `/api/health` 验证应用身份和当前工作区。匹配服务已运行时直接复用。
-没有匹配服务时，桌面端启动自己持有的服务子进程。关闭桌面只关闭自启子进程，
-独立运行的 `npm run serve` 不会被关闭。
+The desktop app builds the project and opens the shared interface in Electron. It reuses a running InterviewAll service only when the app identity, address, and workspace all match. Otherwise it starts and owns its own local service. Closing the desktop app stops only a service it started.
 
-Electron 已经提供服务时，直接在 Edge 打开同一个回环地址，默认是
-`http://127.0.0.1:4185`。两端通过该服务读取同一个工作区，启动一次服务即可。
-
-已有构建产物时，也可只启动 Electron：
+After an initial build, launch Electron directly with:
 
 ```powershell
 npm run desktop:start
 ```
 
-## 工作区与端口
+When Electron already provides the service, Edge can open the same loopback address and share the workspace and settings without another server.
 
-默认数据目录为 `%LOCALAPPDATA%\InterviewAll`，默认服务地址为
-`http://127.0.0.1:4185`。服务只监听回环地址。
+### Common commands
 
-服务使用 `INTERVIEWALL_DATA_DIR` 选择保存简历、面试、连接设置和语音草稿的工作区。
-Edge 通过回环 URL 访问服务，Electron 使用同一个工作区路径和服务地址。例如，先启动
-独立服务：
+| Command | Purpose |
+| --- | --- |
+| `npm run serve` | Build all targets and run the local service |
+| `npm run desktop` | Build all targets and launch Electron |
+| `npm run desktop:start` | Launch Electron from existing build output |
+| `npm run build` | Build service, web, and desktop targets |
+| `npm run typecheck` | Run TypeScript checks |
+| `npm test` | Run the Vitest suite |
+
+## Workspaces and configuration
+
+The default workspace is `%LOCALAPPDATA%\InterviewAll`, and the default service address is `http://127.0.0.1:4185`. The service accepts connections on loopback only.
+
+| Variable | Meaning |
+| --- | --- |
+| `INTERVIEWALL_DATA_DIR` | Workspace directory for resumes, interviews, reports, settings, SQLite data, SDK sessions, and temporary voice drafts |
+| `INTERVIEWALL_PORT` | Service port from `0` to `65535`, default `4185` |
+| `INTERVIEWALL_ORIGIN` | Loopback origin Electron connects to, default `http://127.0.0.1:4185`. When Electron launches its own service, the port comes from this origin |
+| `INTERVIEWALL_FFMPEG_PATH` | Explicit FFmpeg executable path. Otherwise InterviewAll uses `ffmpeg` from `PATH` |
+| `INTERVIEWALL_POWERSHELL_PATH` | Optional PowerShell executable used by Windows `System.Speech`, default `powershell.exe` |
+| `INTERVIEWALL_SPEECH_VAULT_KEY` | Base64-encoded 32-byte encryption key for speech credentials on non-Windows server deployments. Windows uses DPAPI |
+
+To use a separate workspace and port, set the same workspace in both terminals:
 
 ```powershell
-$env:INTERVIEWALL_DATA_DIR = "C:\Users\me\InterviewAllWorkspace"
+$env:INTERVIEWALL_DATA_DIR = Join-Path $env:LOCALAPPDATA "InterviewAllWorkspace"
 $env:INTERVIEWALL_PORT = "4190"
 npm run serve
 ```
 
-另一个终端启动桌面：
-
 ```powershell
-$env:INTERVIEWALL_DATA_DIR = "C:\Users\me\InterviewAllWorkspace"
+$env:INTERVIEWALL_DATA_DIR = Join-Path $env:LOCALAPPDATA "InterviewAllWorkspace"
 $env:INTERVIEWALL_ORIGIN = "http://127.0.0.1:4190"
 npm run desktop:start
 ```
 
-此时 Edge 打开 `http://127.0.0.1:4190`。如果由 Electron 自启服务，设置
-`INTERVIEWALL_DATA_DIR` 和 `INTERVIEWALL_ORIGIN` 后先启动 Electron，再从 Edge
-打开 `INTERVIEWALL_ORIGIN` 指定的地址。
+Open `http://127.0.0.1:4190` in Edge to use the same workspace from the browser.
 
-如果 `INTERVIEWALL_ORIGIN` 被其他应用占用，或服务属于另一个工作区，桌面窗口会
-显示可读的启动错误，而不是空白窗口。
+## Model connections
 
-## 调用诊断与口述估算
+Add connections in Settings or rescan for locally installed clients. Saving and testing a connection does not change existing rounds. New formal rounds use the default route, and the route is pinned when the round starts.
 
-进入「设置」时会自动扫描本机 DeepSeek Harness、Codex 和 CodeBuddy，也可重新扫描。选择可用客户端会创建连接草稿并读取模型列表。保存前不会更改已有连接。发现客户端不代表账号有调用额度。
+| Connection | Integration |
+| --- | --- |
+| OpenAI Chat Completions-compatible API | Endpoint, API key, and model selection, with JSON and SSE response support |
+| Codex app-server | Local Codex CLI app-server |
+| DeepSeek Harness ACP | Local DeepSeek Harness ACP command |
+| CodeBuddy ACP | Local CodeBuddy ACP command |
 
-「调用诊断」保留当前工作区最近 500 次已结束的调用，可按类型、状态或关键词筛选，也可以确认清空。模型列表探测、连接检测、模型请求和每次语音尝试分别记录。可沿同一请求查看语音服务的降级顺序。
+InterviewAll uses `agent-passage@0.5.0` for agent-backed connections. SDK session state is stored in the workspace's `agent-passage.sqlite`. Deleting an interview or round schedules cleanup of the associated SDK session and retries transient deletion failures after restarts. Histories owned by external clients remain under those clients' control.
 
-诊断只记录调用元数据，不记录请求正文、模型回复、录音、密钥或原始异常。成功表示调用已返回，后续业务格式校验可能仍会失败。仅在兼容 API 返回用量时显示 Token。客户端未返回默认模型的具体型号时显示「跟随客户端」。
+Discovering a client shows that it is reachable. Account access, model availability, and remaining quota still depend on that client or API account. Use connection detection, model listing, and Call diagnostics to distinguish configuration, authentication, billing, quota, timeout, and response-format issues.
 
-文字回答按每分钟 240 个汉字、150 个英文单词分段估算口述时长，数字和标点不折算。估算仅供参考，不参与评分、作答计时和自动收尾。语音仍使用实测时长。
+## Voice and speech services
 
-## 模型连接
+Question reading and answer transcription are configured independently in Settings. Connections can be enabled, disabled, reordered, tested with a synthetic sample, and arranged for automatic fallback on connection errors.
 
-InterviewAll 服务使用 `agent-passage@0.5.0` 对接本地 Agent。每轮独立保存对话，同轮切换 Agent 时会向所选服务提供必要的上下文。复盘和简历优化各自使用独立会话。开始新一轮时，是否引用以前的回答仍由开轮选项决定。
+- **Question reading:** Edge online voice and Google Gemini TTS.
+- **Answer transcription:** local Windows `System.Speech`, local `whisper.cpp` HTTP on loopback, Tencent Cloud Flash ASR, Groq Whisper, and Google Gemini.
+- **Local processing:** `System.Speech` uses Windows language-pack recognizers. `whisper.cpp` needs a separately installed and running service. Both local transcription paths require FFmpeg to convert browser recordings.
+- **Drafts:** uploaded audio and editable transcription drafts are stored in the shared workspace so another client can resume them. Submitted audio is cleaned up, and unsubmitted drafts expire after 24 hours of inactivity.
+- **Credential protection:** Windows stores provider and speech secrets with the current user's DPAPI. A non-Windows server deployment must supply a stable 32-byte key through `INTERVIEWALL_SPEECH_VAULT_KEY`.
 
-SDK 会话保存在当前工作区的 `agent-passage.sqlite`。删除面试或轮次时，业务库会同时登记关联会话的清理任务。服务在提交删除后调用 SDK 的 `deleteSession`，遇到占用等失败会定期重试，并在重启后继续。清理范围为 InterviewAll 的 SDK 记录，外部客户端的原生历史由相应客户端管理。
-
-在“设置”添加面试模型连接。API 连接可从服务提供的模型列表选择；ACP 连接可沿用客户端当前模型。
-
-- OpenAI Chat Completions 兼容 API。填写接口地址和 API 密钥。API 直接发送业务消息，兼容 JSON 和 SSE 响应，不创建本地 Agent 会话。
-- Codex app-server。使用本机 Codex CLI 的 app-server。
-- DeepSeek Harness ACP。使用本机 DeepSeek Harness 的 ACP 命令。
-- CodeBuddy ACP。使用本机 CodeBuddy 的 ACP 命令。
-
-保存后可在连接列表中点“检测”，再点“设为默认”指定新面试使用的模型。
-
-API 密钥由本地服务保存，不会回传到浏览器或桌面渲染进程。面试连接与语音转写
-设置相互独立。每轮开始时固定模型路由，报告记录对话配置和实际评估模型。
-
-正式轮开场先做自我介绍。自动收尾要求有效面试时间达到 60 分钟，并且至少答过 5 道主问题。自我介绍和追问不增加主问题数。专项重练按选定题目进行。
-
-复盘默认打开总览。逐题复盘左侧选择大题、主问题、追问或整题总结，右侧只显示当前项。分数证据位于对应维度下，点击可定位到原文。补习计划单独查看。在操作区可以优化简历、选择题目重练，或开始新一轮正式面试。开始新一轮时可以选择是否参考此前的回答。
-
-在面试列表可以删除整场面试；打开轮次详情后可以删除该轮。删除正式轮会一并删除它的重练，单独删除重练则保留正式轮。确认前会显示删除范围。已经保存的简历版本会保留。
-
-评分按百分制显示，沿用原有五级评估标准，内部每分对应 20 分。单次作答取有原文证据的适用维度均分，大题取已答主问题与各次追问的均分，整轮对计分大题等权平均。跳过和未回答部分不计分。缺少可核验评分的回答不会套用整题分数。历史报告保留原评分，点击「补评分」会调用原评估模型并重算该题与整轮成绩。
-
-逐题复盘按原始回答、回答分析、推荐回答的顺序展示。点击「生成逐条分析」后，先分析当前大题和每次追问，再结合各自的原文与分析生成推荐回答。两步分别保存，重试时复用已有分析。旧报告可点击「根据分析更新推荐回答」。有唯一原文引文的改进点可定位到原回答。补习计划汇总已分析的待补内容。保留原文、证据、分数与整题建议。跳过的题仍展示参考答法。
-
-逐题复盘的首个标签为已回答的「自我介绍」。它单独按表达结构、岗位匹配度、项目亮点、成果量化、时间控制、面试引导评估，只有能核验原文证据的维度参与计分。自我介绍不计入正式题号、整轮均分、覆盖率或专项重练。总览只列自我介绍分数，旧报告可按需补评分。
-
-逐题复盘中的「单题重练」只练当前选中的自我介绍、主问题或追问。默认隐藏推荐回答，可主动展开。支持文字、可编辑的语音转写和 Ctrl+Enter 提交。文字计时从开始输入到提交，切换题目期间暂停。含语音的回答记录累计录音时长，不计转写耗时。练习使用原轮次会话和唯一请求标识，只根据本次重答的原文证据评分。每次成功评分后保存独立历史，可对照原答和上一次重练。不会改动正式复盘、打磨版本或面试轮次。草稿只在当前复盘页面保留，删除轮次会同时删除重练历史。
-
-在逐题复盘选中已回答的自我介绍、主问题或追问，打开「回答打磨」。首次打磨将已有推荐回答作为 V1，没有推荐时生成初稿。AI 可以询问项目细节，也可以在信息足够时停止追问。录音转写后可以修改文字再发送，录音不会存入正式面试。每次发送以所选版本为起点，自动保存新版本。可对比版本、手动保存或采用指定版本。只有采用才更新复盘里的推荐回答，原始回答、计时、分数和简历保持不变。
-
-打磨沿用本轮最后使用的面试连接与模型。Agent 复用本轮原会话，各次请求以任务、请求、轮次、题目、提示、回答和基准版本标识当前目标。普通 API 将本题上下文、固定简历和打磨对话随请求发送。打磨历史跟随轮次保存，删除轮次时一同删除。发送补充内容会调用模型，手动编辑、对比与采用均在本地完成。
-
-复盘报告默认最多等待模型 5 分钟，普通面试提问仍为 85 秒。达到本地等待上限时，调用诊断会标明具体秒数。模型服务或客户端也可能提前结束请求。复盘失败后可以在原轮次重试，无需重新提交回答。
-
-## 问题朗读与回答转写
-
-设置页分别保存朗读与转写的连接。可以启停连接，用拖动或上下移动调整优先级。第一条已启用连接为首选。打开对应类别的自动降级后，首选服务发生连接错误时，同一条问题或同一份录音会按顺序发给下一家已启用服务。使用“测试”发送合成样本。
-
-- 问题朗读支持 Edge 在线语音和 Google Gemini TTS。Google 可引用已有 Google 转写连接的密钥。题目旁可朗读、停止或重播；自动朗读新问题可单独开启。
-- 录音文件转写支持本地转写、腾讯云录音文件识别极速版（AppID、SecretId、SecretKey）、Groq Whisper（API Key）和 Google Gemini（API Key）。停录后校对文字再提交，识别等待时间单独记录。想使用 Google 月度 Cloud 额度，请将 API 项目关联到领取该额度的结算账号。
-- Windows 使用当前用户的 DPAPI 保护服务密钥。其他服务端系统可通过密钥管理器注入 `INTERVIEWALL_SPEECH_VAULT_KEY`，其值为 32 个随机字节的 Base64 编码，重启应使用同一密钥。应用服务目前仍以本机工作区模式启动。
-
-在「设置」的「录音转写」里添加本地连接。它和在线服务共用优先级与自动降级设置。希望录音始终留在本机时，只启用本地连接。本地连接使用 InterviewAll 服务所在机器上的识别工具。
-
-- `Windows System.Speech`：使用本机 Windows 语言包，需要可用的中文识别器和
-  FFmpeg。
-- `本机 whisper.cpp HTTP`：默认目标
-  `http://127.0.0.1:8080/inference`，只允许回环 HTTP 地址。whisper.cpp 服务
-  需另行安装和启动，FFmpeg 用于转换浏览器录音格式。
-
-FFmpeg 在 `PATH` 中时直接使用。也可指定固定路径：
+For an FFmpeg installation outside `PATH`:
 
 ```powershell
-$env:INTERVIEWALL_FFMPEG_PATH = "C:\tools\ffmpeg\bin\ffmpeg.exe"
+$env:INTERVIEWALL_FFMPEG_PATH = Join-Path $env:LOCALAPPDATA "Programs\ffmpeg\bin\ffmpeg.exe"
 ```
 
-录音上传后，音频和可编辑转写草稿保存在共享工作区中，可在另一客户端恢复。
-提交、放弃或过期后清理临时音频，已提交回答保留确认后的文字与计时。
+## Review, scoring, and practice
 
-## 安全边界
+Formal rounds have a self-introduction followed by main questions and follow-ups. Completion requires at least 60 minutes of effective interview time and at least five main questions. The self-introduction and follow-ups do not count toward the five-question threshold. Targeted retakes focus on selected questions and do not create new formal round numbers.
 
-- 渲染进程启用 `contextIsolation` 和 `sandbox`，禁用 Node 集成。
-- 同源导航和重定向限制在已验证的 `http://127.0.0.1:<port>`。
-- 新窗口和 WebView 被拒绝。
-- 麦克风权限只允许已验证窗口的主框架、精确同源、纯音频请求；其他来源和摄像头
-  请求均拒绝。
+Reviews use a percentage display over the five-level rubric. A single answer is scored from the applicable dimensions that have verifiable evidence. A main question averages its answered prompts and follow-ups. A round averages scored main questions with equal weight. Skipped and unanswered items receive no score, and an unverifiable answer does not inherit its question's overall score. Existing reports keep their stored scores and can be rescored with the original evaluation model.
 
-## 验证命令
+The self-introduction is assessed separately for structure, role fit, project highlights, measurable outcomes, time control, and interview direction. It is excluded from formal question numbering, the round average, coverage, and targeted retake selection.
+
+Per-question review separates the original answer, analysis, and recommended answer. Analysis and recommendation generation are saved as separate steps so a retry can reuse completed work. The single-question retake tool hides the recommended answer by default, accepts text or editable voice transcription, and stores its own attempt history. Answer polishing starts from a recommended answer or a generated draft and saves each sent turn as a new version. Only an explicit adoption updates the recommended answer in the review.
+
+## Security, diagnostics, and privacy
+
+- The service listens on `127.0.0.1` and enforces same-origin write requests and workspace identity checks.
+- Electron renderers run with `contextIsolation`, Chromium sandboxing, and `nodeIntegration` disabled. Navigation and redirects are restricted to the verified local origin. New windows and webviews are denied.
+- Microphone permission is limited to the trusted main window, the verified local origin, and audio-only requests.
+- Model and speech credentials are held by the local service and are not returned to the browser or desktop renderer.
+- Call diagnostics keep metadata for the latest 500 completed calls in the current workspace. Entries can be filtered and cleared. They omit prompts, model replies, recordings, keys, and raw upstream exceptions. Token counts appear only when a provider reports usage. A transport-level success can still fail InterviewAll's response validation, so inspect the final status as well as the duration.
+
+See [SECURITY.md](SECURITY.md) and [docs/architecture.md](docs/architecture.md) for the full boundaries and design.
+
+## Verification
 
 ```powershell
 npm run typecheck
@@ -178,22 +167,29 @@ npm run test:e2e:desktop
 git diff --check
 ```
 
-桌面测试默认使用 `4199`。并行运行其他 Playwright 验收时可指定独立端口：
+Playwright creates an isolated temporary workspace for each run. Before starting a run, clear `INTERVIEWALL_E2E_DATA_DIR` and `INTERVIEWALL_E2E_RUN_ID` so stale values cannot bind the test service to the wrong directory. Desktop end-to-end tests default to port `4199`; set `INTERVIEWALL_E2E_PORT` to another port when running suites in parallel.
 
-```powershell
-$env:INTERVIEWALL_E2E_PORT = "4201"
-npm run test:e2e:desktop
-```
+Detailed acceptance coverage is recorded in [docs/verification/phase-one.md](docs/verification/phase-one.md).
 
-每次 Playwright 运行都用 `mkdtemp` 创建专用临时工作区。worker 和测试服务只接受继承的
-本次运行标识及其匹配目录，创建者负责清理。运行前请清除
-`INTERVIEWALL_E2E_DATA_DIR` 和 `INTERVIEWALL_E2E_RUN_ID`；目录或标识不匹配时，
-测试服务会在打开数据库前退出。直接运行 `node tests/e2e/start-fixture.mjs` 同样会
-分配新的临时工作区。
+## Troubleshooting
 
-完整验收说明见 [docs/verification/phase-one.md](docs/verification/phase-one.md)。
+- **The desktop window reports that InterviewAll cannot start.** Another process may occupy the configured port, or an InterviewAll service may belong to a different workspace. Make `INTERVIEWALL_DATA_DIR` and `INTERVIEWALL_ORIGIN` agree across desktop and standalone launches. You can check the configured service at `http://127.0.0.1:<port>/api/health`.
+- **`npm run desktop:start` exits before opening a window.** Run `npm run build`, `npm run serve`, or `npm run desktop` once to create the required `dist` output.
+- **Voice capture ends with a transcription error.** Install FFmpeg and confirm it is on `PATH` or set `INTERVIEWALL_FFMPEG_PATH`. For `System.Speech`, verify the Windows speech recognizer and language pack. For `whisper.cpp`, confirm the configured loopback endpoint is running. A failed transcription leaves the recording in an editable draft so you can retry the same audio or switch to text.
+- **A saved model connection fails during a round.** Check that the chosen client is still signed in and has access to the selected model, then review Call diagnostics for the recorded error class. Discovery alone does not prove that the account can make calls.
+- **A review is taking longer than expected.** Report generation has a five-minute local wait limit, while ordinary interview prompts use 85 seconds. The model or client can also end a request earlier. A failed report can be retried on the same round without resubmitting answers.
+- **Playwright refuses to start its fixture.** Remove inherited `INTERVIEWALL_E2E_DATA_DIR` and `INTERVIEWALL_E2E_RUN_ID` values before retrying.
 
-## 当前范围
+## Scope and documentation
 
-本仓库交付从源码运行的 Windows Web 和 Electron 开发版。安装包、手机端、多用户
-账号、在线同步、PDF/Word 导入和自动排版不在当前一期范围内。
+This repository delivers the source-run Windows browser and Electron development edition. Installers, mobile clients, user accounts, online synchronization, PDF and Word import, and automatic resume layout belong to later phases.
+
+| Document | Contents |
+| --- | --- |
+| [docs/guide.md](docs/guide.md) | English setup, workflow, and troubleshooting guide |
+| [docs/guide.zh-CN.md](docs/guide.zh-CN.md) | Chinese setup, workflow, and troubleshooting guide |
+| [docs/architecture.md](docs/architecture.md) | Application architecture and data flow |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development workflow and contribution expectations |
+| [SECURITY.md](SECURITY.md) | Security model and vulnerability reporting |
+| [docs/verification/phase-one.md](docs/verification/phase-one.md) | Phase-one acceptance scenarios and recorded verification |
+| [README.zh-CN.md](README.zh-CN.md) | Chinese landing page |

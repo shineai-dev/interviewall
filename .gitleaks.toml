@@ -1,0 +1,11 @@
+[extend]
+useDefault = true
+
+# Only the public Edge read-aloud client constant in its adapter.
+# https://github.com/rany2/edge-tts/blob/master/src/edge_tts/constants.py
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+condition = "AND"
+paths = ['''(?:^|[/\\])apps[/\\]service[/\\]src[/\\]cloud-speech\.ts$''']
+regexes = ['''^6A5AA1D4EAFF4E9FB37E23D68491D6F4$''']
