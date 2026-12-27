@@ -270,3 +270,7 @@ npm run test:e2e:desktop
 | [SECURITY.md](SECURITY.md) | 安全模型与漏洞报告方式 |
 | [docs/verification/phase-one.md](docs/verification/phase-one.md) | 一期验收场景与验证记录 |
 | [README.md](README.md) | 英文首页 |
+
+## 开源许可
+
+InterviewAll 采用 [MIT 许可证](LICENSE)。

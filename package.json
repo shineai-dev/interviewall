@@ -1,6 +1,7 @@
 {
   "name": "interviewall",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "main": "dist/desktop/apps/desktop/src/main.js",

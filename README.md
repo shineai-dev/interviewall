@@ -193,3 +193,7 @@ This repository delivers the source-run Windows browser and Electron development
 | [SECURITY.md](SECURITY.md) | Security model and vulnerability reporting |
 | [docs/verification/phase-one.md](docs/verification/phase-one.md) | Phase-one acceptance scenarios and recorded verification |
 | [README.zh-CN.md](README.zh-CN.md) | Chinese landing page |
+
+## License
+
+InterviewAll is licensed under the [MIT License](LICENSE).
