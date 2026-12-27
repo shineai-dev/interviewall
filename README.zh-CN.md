@@ -154,7 +154,7 @@ npm run desktop:start
 
 保存后可以检测连接、选择模型并设为默认，之后开始的新面试使用该路由。每轮开始时固定路由，报告中记录本轮实际使用的模型和评估模型。
 
-InterviewAll 使用 `agent-passage@0.5.0` 管理 Agent 会话。SDK 会话保存在当前工作区的 `agent-passage.sqlite`。删除面试或轮次时，业务数据库会同时登记关联会话的清理任务，服务在提交删除后调用 SDK 的 `deleteSession`。遇到占用等临时失败会定期重试，并在重启后继续。清理范围限于 InterviewAll 的 SDK 记录，外部客户端自己的原生历史仍由相应客户端管理。
+InterviewAll 使用 `agent-passage@0.5.1` 管理 Agent 会话。SDK 会话保存在当前工作区的 `agent-passage.sqlite`。删除面试或轮次时，业务数据库会同时登记关联会话的清理任务，服务在提交删除后调用 SDK 的 `deleteSession`。遇到占用等临时失败会定期重试，并在重启后继续。清理范围限于 InterviewAll 的 SDK 记录，外部客户端自己的原生历史仍由相应客户端管理。
 
 扫描发现客户端只能说明本机可以找到它，不能证明账号已经登录、拥有模型权限或仍有调用额度。排错时应结合连接检测、模型列表和「调用诊断」判断。
 

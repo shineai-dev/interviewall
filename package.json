@@ -21,7 +21,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "agent-passage": "0.5.0",
+    "agent-passage": "0.5.1",
     "lucide-react": "1.95.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",

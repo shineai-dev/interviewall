@@ -32,7 +32,7 @@ InterviewAll is designed as a single-user, local-workspace application.
 
 ## Dependency review
 
-Run `npm audit --omit=dev` before publishing. At the initial source review, the registry reported four high-severity package entries along one path through `agent-passage@0.5.0`, `html-to-text`, `htmlparser2` and `domutils`. The advisories concern resource use when processing complex documents, including [excessive CPU use](https://github.com/advisories/GHSA-42h4-gpjh-8xhf) and [stack exhaustion](https://github.com/advisories/GHSA-f3vc-4w2g-4762). npm offered no compatible fix. Reachability from this application's model paths has not been established. Recheck the lockfile when an upstream fix becomes available and retest the adapters before upgrading.
+Run `npm audit --omit=dev` and `npm audit` before publishing. InterviewAll uses `agent-passage@0.5.1`, which replaces the previous HTML conversion dependency chain with `parse5-sax-parser`. The lockfile no longer includes `html-to-text`, `htmlparser2` or `domutils`. Review new advisories against the current lockfile and retest model adapters after dependency changes.
 
 ## Out of Scope
 

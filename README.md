@@ -116,7 +116,7 @@ Add connections in Settings or rescan for locally installed clients. Saving and 
 | DeepSeek Harness ACP | Local DeepSeek Harness ACP command |
 | CodeBuddy ACP | Local CodeBuddy ACP command |
 
-InterviewAll uses `agent-passage@0.5.0` for agent-backed connections. SDK session state is stored in the workspace's `agent-passage.sqlite`. Deleting an interview or round schedules cleanup of the associated SDK session and retries transient deletion failures after restarts. Histories owned by external clients remain under those clients' control.
+InterviewAll uses `agent-passage@0.5.1` for agent-backed connections. SDK session state is stored in the workspace's `agent-passage.sqlite`. Deleting an interview or round schedules cleanup of the associated SDK session and retries transient deletion failures after restarts. Histories owned by external clients remain under those clients' control.
 
 Discovering a client shows that it is reachable. Account access, model availability, and remaining quota still depend on that client or API account. Use connection detection, model listing, and Call diagnostics to distinguish configuration, authentication, billing, quota, timeout, and response-format issues.
 
