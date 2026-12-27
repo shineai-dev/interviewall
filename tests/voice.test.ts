@@ -34,7 +34,7 @@ import type {
   StartRoundRequest,
   VoiceDraft,
   VoiceSettings
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
 import {
   AUDIO_DRAFT_TTL_MS,

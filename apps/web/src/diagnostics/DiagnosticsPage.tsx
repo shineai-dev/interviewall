@@ -11,7 +11,7 @@ import {
   X
 } from "lucide-react";
 
-import type { CallDiagnostic } from "../../../../packages/contracts/src/index.js";
+import type { CallDiagnostic } from "@interviewall/contracts";
 import { clearDiagnostics, readDiagnostics } from "./api.js";
 import {
   filterDiagnostics,

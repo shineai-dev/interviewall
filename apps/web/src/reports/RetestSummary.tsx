@@ -2,7 +2,7 @@ import type {
   ComparisonChildRound,
   ReportEvidence,
   ReportStatus
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import {
   ComparisonInputTimings,
   ComparisonModelDetails

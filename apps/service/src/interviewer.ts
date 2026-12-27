@@ -4,13 +4,13 @@ import type {
   RoundDetail,
   RoundPrompt,
   RoundTopic
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import {
   INTRO_DIMENSIONS,
   REPORT_DIMENSIONS,
   REPORT_RUBRIC_SCALE,
   REPORT_RUBRIC_VERSION
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 export const FIXED_INTRO =
   "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";

@@ -12,6 +12,12 @@ InterviewAll is a local interview practice application for Windows. The browser 
 | Contracts | `packages/contracts/` | Shared request, response, domain, and scoring types used across app boundaries. |
 | Tests | `tests/` | Vitest coverage for service and desktop logic plus Playwright coverage for Edge and Electron workflows. |
 
+## Shared contracts
+
+The root npm project links the private workspace `@interviewall/contracts`. Its entry point re-exports the protocol, resume, optimization, provider, interview, round, speech, report, comparison and diagnostics modules. Use `@interviewall/contracts/speech-estimate` for the shared duration helpers. The package emits ESM and TypeScript declarations in `packages/contracts/dist`. Keep its runtime code browser-safe.
+
+Run `npm ci` at the repository root. The standard build, test and typecheck commands build contracts automatically. Run `npm run build:contracts` before invoking individual tools directly on a fresh checkout or after editing a shared type.
+
 ## Runtime Topology
 
 1. `apps/service/src/cli.ts` resolves the workspace directory and port, then starts the HTTP server.

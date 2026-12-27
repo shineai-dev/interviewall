@@ -4,8 +4,8 @@ import type {
   CreateInterviewRequest,
   Interview,
   InterviewListResponse
-} from "../../../packages/contracts/src/index.js";
-import { REPORT_RUBRIC_VERSION } from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
+import { REPORT_RUBRIC_VERSION } from "@interviewall/contracts";
 import type { LocalDatabase } from "./db.js";
 import { readClock, type Clock } from "./timing.js";
 

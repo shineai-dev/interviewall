@@ -5,7 +5,7 @@ import type {
   Interview,
   ResumeSummary,
   RoundDetail
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { Comparison } from "../reports/Comparison.js";
 import { deleteInterview, listInterviews, listRounds } from "./api.js";
 import "./interview-list.css";

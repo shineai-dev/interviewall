@@ -12,7 +12,7 @@ import type {
   ResumeDetail,
   ResumeVersion,
   RoundDetail
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
 
 interface OptimizationEvidence {

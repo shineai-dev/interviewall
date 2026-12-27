@@ -37,7 +37,7 @@ import {
   type SwitchRoundRouteRequest,
   type UpdateOptimizationDraftRequest,
   type VoiceDraftListResponse
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import type { LocalDatabase } from "./db.js";
 import { SpeechError, type SpeechConnections } from "./speech-connections.js";
 import { validateSpeechAudio } from "./speech-audio.js";

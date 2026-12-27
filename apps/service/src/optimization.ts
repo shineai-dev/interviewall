@@ -13,7 +13,7 @@ import type {
   ResumeVersion,
   RoundDetail,
   Route
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import type { LocalDatabase } from "./db.js";
 import { startExternalTaskWatch } from "./external-task-watch.js";
 import type { ReportStore } from "./reports.js";

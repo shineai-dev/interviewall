@@ -33,7 +33,7 @@ import type {
   VoiceDraft,
   VoiceDraftStatus,
   VoiceSettings
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import type { LocalDatabase } from "./db.js";
 import { startExternalTaskWatch } from "./external-task-watch.js";
 import {

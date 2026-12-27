@@ -2,7 +2,7 @@ import {
   INTRO_DIMENSIONS, REPORT_DIMENSIONS, REPORT_RUBRIC_SCALE,
   type ModelMessage, type PracticeAttempt, type PracticeRequest,
   type ReportDimensionScore, type ReportPrompt, type ReportQuestion
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 function validText(value: unknown, max: number): value is string {
   return typeof value === "string" && !!value.trim() && value.length <= max;

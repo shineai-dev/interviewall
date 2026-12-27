@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import type {
   SaveVoiceSettingsRequest,
   VoiceSettings
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import type { LocalDatabase } from "./db.js";
 import type { CredentialVault } from "./providers.js";
 import {

@@ -7,7 +7,7 @@ import type {
   ModelCompletionRequest,
   ModelGateway,
   RoundDetail
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import {
   LOCAL_OWNER_ID,
   openLocalDatabase,

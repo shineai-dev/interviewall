@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
-import type { RoundDetail } from "../packages/contracts/src/index.js";
+import type { RoundDetail } from "@interviewall/contracts";
 
 interface AudioHandle {
   src: string;

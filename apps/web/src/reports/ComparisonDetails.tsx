@@ -2,7 +2,7 @@ import type {
   ComparisonInputTiming,
   ComparisonModelIdentity,
   Route
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import {
   formatEstimatedSpeechDuration,
   SPEECH_ESTIMATE_BASIS

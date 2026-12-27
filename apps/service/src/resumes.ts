@@ -7,7 +7,7 @@ import type {
   ResumeSummary,
   ResumeVersion,
   SaveResumeVersionInput
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import type { LocalDatabase } from "./db.js";
 
 export interface ResumeStoreOptions {

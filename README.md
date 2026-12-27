@@ -73,6 +73,7 @@ When Electron already provides the service, Edge can open the same loopback addr
 | `npm run desktop` | Build all targets and launch Electron |
 | `npm run desktop:start` | Launch Electron from existing build output |
 | `npm run build` | Build service, web, and desktop targets |
+| `npm run build:contracts` | Build the shared contracts workspace |
 | `npm run typecheck` | Run TypeScript checks |
 | `npm test` | Run the Vitest suite |
 

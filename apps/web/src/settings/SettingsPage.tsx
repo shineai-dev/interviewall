@@ -6,7 +6,7 @@ import type {
   ProviderKind,
   ProviderModel,
   ProviderSettings
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import {
   checkConnection,
   deleteConnection,

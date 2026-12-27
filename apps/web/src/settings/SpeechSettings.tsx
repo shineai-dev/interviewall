@@ -30,7 +30,7 @@ import type {
   SpeechConnectionKind as SpeechKind,
   SpeechSettings as ContractSpeechSettings,
   TranscriptionBackendKind
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import "./SpeechSettings.css";
 import "./SpeechSettingsLinear.css";
 

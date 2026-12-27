@@ -14,7 +14,7 @@ import {
 import type {
   VoiceDraft,
   VoiceDraftListResponse
-} from "../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import {
   installMediaCaptureProbe,
   waitForCapturedMedia

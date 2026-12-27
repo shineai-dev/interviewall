@@ -11,7 +11,11 @@
   },
   "include": [
     "apps/desktop/src/**/*.ts",
-    "apps/service/src/workspace.ts",
-    "packages/contracts/src/**/*.ts"
+    "apps/service/src/workspace.ts"
+  ],
+  "references": [
+    {
+      "path": "./packages/contracts"
+    }
   ]
 }

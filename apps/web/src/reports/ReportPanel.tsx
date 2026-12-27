@@ -29,7 +29,7 @@ import type {
   ReportState,
   RoundDetail,
   Route
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { readSettings } from "../settings/api.js";
 import {
   ensurePendingMutation,

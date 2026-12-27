@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { CallDiagnostic } from "../../../packages/contracts/src/index.js";
+import type { CallDiagnostic } from "@interviewall/contracts";
 import { LOCAL_OWNER_ID } from "./db.js";
 import { ModelDeadlineError } from "./model-deadlines.js";
 

@@ -8,7 +8,7 @@ import {
   APP_ID,
   PROTOCOL_VERSION,
   type ModelGateway
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import {
   LOCAL_OWNER_ID,
   openLocalDatabase,

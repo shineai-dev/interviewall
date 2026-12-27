@@ -2,7 +2,7 @@ import type {
   SaveTranscriptRequest,
   VoiceDraft,
   VoiceDraftListResponse
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { WorkspaceApiError } from "../settings/api.js";
 
 async function readError(

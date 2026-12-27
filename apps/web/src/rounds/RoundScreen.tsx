@@ -31,7 +31,7 @@ import type {
   RoundDetail,
   RoundTiming,
   Route
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { readSettings, WorkspaceApiError } from "../settings/api.js";
 import { ReportPanel } from "../reports/ReportPanel.js";
 import { speechEstimateText } from "../reports/speechEstimate.js";

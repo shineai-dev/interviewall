@@ -36,7 +36,7 @@ import type {
   ResumeSummary,
   ResumeVersion,
   ResumeVersionConflictResponse
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 interface HttpResponse {
   status: number;

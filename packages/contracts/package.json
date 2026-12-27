@@ -1,0 +1,14 @@
+{
+  "name": "@interviewall/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./speech-estimate": "./dist/speech-estimate.js"
+  },
+  "scripts": {
+    "build": "tsc -b"
+  }
+}

@@ -4,7 +4,7 @@ import type {
   ProviderSettings,
   SaveProviderConnectionRequest,
   SetDefaultRouteRequest
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 export class WorkspaceApiError extends Error {
   constructor(

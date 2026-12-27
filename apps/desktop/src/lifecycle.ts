@@ -5,7 +5,7 @@ import {
   PROTOCOL_VERSION,
   type ApiErrorResponse,
   type HealthResponse
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 1_500;
 const DEFAULT_STARTUP_TIMEOUT_MS = 20_000;

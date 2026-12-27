@@ -19,7 +19,7 @@ import type {
   ResumeDetail,
   RoundDetail,
   StartRoundRequest
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { LOCAL_OWNER_ID } from "../apps/service/src/db.js";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
 

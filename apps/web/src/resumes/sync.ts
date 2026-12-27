@@ -1,7 +1,7 @@
 import type {
   ResumeDetail,
   ResumeSummary
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 import { selectVersionPair } from "./diff.js";
 

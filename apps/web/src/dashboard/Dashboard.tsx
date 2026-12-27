@@ -33,7 +33,7 @@ import type {
   ResumeSummary,
   RoundComparison,
   RoundDetail
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { useTheme } from "../Appearance.js";
 import { listInterviews, listRounds } from "../interviews/api.js";
 import { readComparison } from "../reports/api.js";

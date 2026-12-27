@@ -9,7 +9,7 @@ Key paths:
 - `apps/web/`: React UI, hash routing, themes, and browser API clients.
 - `apps/desktop/`: Electron window, service discovery/startup, and browser security policy.
 - `apps/service/`: loopback HTTP service, SQLite persistence, model providers, speech, reports, and background cleanup.
-- `packages/contracts/`: shared API and domain types.
+- `packages/contracts/`: shared API and domain types. Import from `@interviewall/contracts` or its exported subpaths. Run `npm run build:contracts` before standalone tools that need the compiled workspace.
 - `tests/`: Vitest unit/integration tests and Playwright browser/desktop tests.
 - `docs/`: user, architecture, and verification documentation.
 

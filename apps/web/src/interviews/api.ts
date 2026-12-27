@@ -12,7 +12,7 @@ import type {
   SkipRequest,
   StartRoundRequest,
   SwitchRoundRouteRequest
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { WorkspaceApiError } from "../settings/api.js";
 
 async function requestJson<T>(

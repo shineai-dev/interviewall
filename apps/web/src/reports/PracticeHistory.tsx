@@ -4,7 +4,7 @@ import type {
   PracticeAttempt,
   ReportDimensionScore,
   ReportPrompt
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { score100 } from "./score.js";
 import "./practice-history.css";
 

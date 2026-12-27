@@ -16,7 +16,7 @@ import type {
   RoundControlRequest,
   RoundDetail,
   StartRoundRequest
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
 
 interface ReportStateResponse {

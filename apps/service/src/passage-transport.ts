@@ -11,7 +11,7 @@ import {
   type AgentSession
 } from "agent-passage";
 
-import type { ModelCompletionRequest } from "../../../packages/contracts/src/index.js";
+import type { ModelCompletionRequest } from "@interviewall/contracts";
 import { AGENT_REQUEST_TIMEOUT_MS } from "./model-deadlines.js";
 
 export type AgentKind = "codex" | "dsh" | "codebuddy";

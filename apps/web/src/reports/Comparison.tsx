@@ -4,7 +4,7 @@ import type {
   ComparisonFormalRound,
   ReportStatus,
   RoundComparison
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { readComparison } from "./api.js";
 import { score100 } from "./score.js";
 import {

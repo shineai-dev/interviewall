@@ -20,7 +20,7 @@ import type {
   PolishResult,
   PolishVersion,
   ReportPrompt
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { DiffView } from "../resumes/DiffView.js";
 import { polishReportAnswer } from "./api.js";
 import { PolishVoiceButton } from "./PolishVoiceButton.js";

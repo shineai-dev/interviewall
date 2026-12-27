@@ -16,7 +16,7 @@ import type {
   RoundDetail,
   StartRetestRequest,
   StartRoundRequest
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { summarizeInputTimings } from "../apps/service/src/reports.js";
 import { startServer, type LocalServer } from "../apps/service/src/server.js";
 

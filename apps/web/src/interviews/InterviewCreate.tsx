@@ -6,7 +6,7 @@ import type {
   ProviderSettings,
   ResumeSummary,
   Route
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { readSettings } from "../settings/api.js";
 import { createInterview, startRound } from "./api.js";
 import "./interview-create.css";

@@ -1,6 +1,6 @@
 import type {
   AnswerPolish, ModelMessage, PolishRequest, ReportPrompt, ReportQuestion, RoundDetail
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 export class PolishError extends Error {
   constructor(readonly status: 400 | 409 | 502, message: string) {

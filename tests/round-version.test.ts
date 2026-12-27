@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { RoundDetail } from "../packages/contracts/src/index.js";
+import type { RoundDetail } from "@interviewall/contracts";
 import { roundVersionNoticeText } from "../apps/web/src/rounds/RoundScreen.js";
 
 type VersionRound = Pick<

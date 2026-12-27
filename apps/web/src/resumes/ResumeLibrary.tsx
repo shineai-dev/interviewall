@@ -11,7 +11,7 @@ import type {
   ResumeDetail,
   ResumeSummary,
   ResumeVersion
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 import {
   ResumeApiError,

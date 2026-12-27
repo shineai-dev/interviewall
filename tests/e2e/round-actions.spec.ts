@@ -1,6 +1,6 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
 
-import type { RoundDetail } from "../../packages/contracts/src/index.js";
+import type { RoundDetail } from "@interviewall/contracts";
 import { confirmRoundActionTwice } from "./round-actions.js";
 
 interface FixtureRound {

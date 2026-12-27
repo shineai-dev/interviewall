@@ -1,4 +1,4 @@
-import type { ModelCompletionRequest } from "../../../packages/contracts/src/index.js";
+import type { ModelCompletionRequest } from "@interviewall/contracts";
 
 class ModelClientError extends Error {
   readonly code: string;

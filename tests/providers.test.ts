@@ -15,7 +15,7 @@ import type {
   RoundControlRequest,
   RoundDetail,
   StartRoundRequest
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { openLocalDatabase } from "../apps/service/src/db.js";
 import { describeFailure } from "../apps/service/src/diagnostics.js";
 import {

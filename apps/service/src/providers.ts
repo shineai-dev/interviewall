@@ -19,7 +19,7 @@ import type {
   ProbeProviderConnectionRequest,
   Route,
   SaveProviderConnectionRequest
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { normalizeOpenAIEndpoint, completeApi } from "./passage-api.js";
 import {
   PassageTransport,

@@ -7,7 +7,7 @@ import type {
   ReportQuestion,
   RoundAnswer,
   RoundPrompt
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import {
   estimateSpeechDurationMs,
   SPEECH_ESTIMATE_BASIS,

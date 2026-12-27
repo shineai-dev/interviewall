@@ -1,5 +1,5 @@
-import { estimateSpeechDurationMs, SPEECH_ESTIMATE_BASIS } from "../../../../packages/contracts/src/speech-estimate.js";
-export * from "../../../../packages/contracts/src/speech-estimate.js";
+import { estimateSpeechDurationMs, SPEECH_ESTIMATE_BASIS } from "@interviewall/contracts/speech-estimate";
+export * from "@interviewall/contracts/speech-estimate";
 
 export function formatEstimatedSpeechDuration(
   milliseconds: number

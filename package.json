@@ -9,19 +9,26 @@
     "node": ">=22.22.1"
   },
   "scripts": {
-    "build": "npm run build:service && npm run build:web && npm run build:desktop",
-    "build:desktop": "tsc -p tsconfig.desktop.build.json",
-    "build:service": "tsc -p tsconfig.service.build.json",
-    "build:web": "vite build",
+    "build": "tsc -b tsconfig.service.build.json tsconfig.desktop.build.json && vite build",
+    "build:contracts": "npm run build --workspace @interviewall/contracts",
+    "build:desktop": "tsc -b tsconfig.desktop.build.json",
+    "build:service": "tsc -b tsconfig.service.build.json",
+    "build:web": "npm run build:contracts && vite build",
     "desktop": "npm run build && electron .",
     "desktop:start": "electron .",
     "serve": "npm run build && node dist/service/apps/service/src/cli.js",
     "test": "vitest run",
     "test:desktop": "vitest run tests/desktop.test.ts",
     "test:e2e:desktop": "playwright test tests/e2e/desktop.spec.ts --project=desktop --workers=1 --reporter=line",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "npm run build:contracts && tsc --noEmit",
+    "pretest": "npm run build:contracts",
+    "pretest:desktop": "npm run build:contracts"
   },
+  "workspaces": [
+    "packages/*"
+  ],
   "dependencies": {
+    "@interviewall/contracts": "0.1.0",
     "agent-passage": "0.5.1",
     "lucide-react": "1.95.0",
     "react": "19.3.1",

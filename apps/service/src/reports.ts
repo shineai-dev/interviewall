@@ -1,5 +1,5 @@
 import { parsePracticeResult, practiceInput, practiceMessages } from "./answer-practice.js";
-import { summarizeTextSpeechEstimates } from "../../../packages/contracts/src/speech-estimate.js";
+import { summarizeTextSpeechEstimates } from "@interviewall/contracts/speech-estimate";
 import { generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -40,7 +40,7 @@ import {
   type RoundPrompt,
   type RoundTopic,
   type StartRetestRequest
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import type { LocalDatabase } from "./db.js";
 import { startExternalTaskWatch } from "./external-task-watch.js";
 import {

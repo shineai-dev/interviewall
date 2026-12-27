@@ -10,7 +10,11 @@
     "sourceMap": false
   },
   "include": [
-    "apps/service/src/**/*.ts",
-    "packages/contracts/src/**/*.ts"
+    "apps/service/src/**/*.ts"
+  ],
+  "references": [
+    {
+      "path": "./packages/contracts"
+    }
   ]
 }

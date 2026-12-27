@@ -5,7 +5,7 @@ import type {
   ResumeListResponse,
   ResumeVersion,
   SaveResumeVersionRequest
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 export class ResumeApiError extends Error {
   constructor(

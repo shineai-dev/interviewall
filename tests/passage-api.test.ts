@@ -12,7 +12,7 @@ import {
   completeApi,
   normalizeOpenAIEndpoint
 } from "../apps/service/src/passage-api.js";
-import type { ModelCompletionRequest } from "../packages/contracts/src/index.js";
+import type { ModelCompletionRequest } from "@interviewall/contracts";
 
 interface CapturedRequest {
   body: Record<string, unknown>;

@@ -73,6 +73,7 @@ Electron 已经提供服务时，可以直接用 Edge 打开同一个回环地�
 | `npm run desktop` | 构建全部目标并启动 Electron |
 | `npm run desktop:start` | 使用已有构建产物启动 Electron |
 | `npm run build` | 构建本地服务、Web 与桌面入口 |
+| `npm run build:contracts` | 单独构建前后端共用的接口契约包 |
 | `npm run typecheck` | 运行 TypeScript 类型检查 |
 | `npm test` | 运行 Vitest 单元与集成测试 |
 

@@ -26,7 +26,7 @@ import {
 } from "../apps/web/src/reports/PolishVoiceButton.js";
 import type {
   SaveVoiceSettingsRequest
-} from "../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 interface SpeechHttpResponse {
   status: number;

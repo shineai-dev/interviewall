@@ -9,7 +9,7 @@ import type {
   RoundComparison,
   RoundDetail,
   StartRetestRequest
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { WorkspaceApiError } from "../settings/api.js";
 
 export interface ReportRecommendationsRequest {

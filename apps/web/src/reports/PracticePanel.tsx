@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Clock3, RotateCcw, Send } from "lucide-react";
-import type { PracticeAttempt, PracticeRequest, ReportPrompt } from "../../../../packages/contracts/src/index.js";
+import type { PracticeAttempt, PracticeRequest, ReportPrompt } from "@interviewall/contracts";
 import { readPractice, submitPractice } from "./api.js";
 import { PolishVoiceButton } from "./PolishVoiceButton.js";
 import { PracticeHistory } from "./PracticeHistory.js";

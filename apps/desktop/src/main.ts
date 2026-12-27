@@ -10,7 +10,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { WORKSPACE_ID_HEADER } from "../../../packages/contracts/src/index.js";
+import { WORKSPACE_ID_HEADER } from "@interviewall/contracts";
 import { resolveWorkspaceIdentity } from "../../service/src/workspace.js";
 import {
   attachOrStartService,

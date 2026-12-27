@@ -8,7 +8,7 @@ import {
 import type {
   RoundDetail,
   VoiceDraft
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { answerPrompt } from "../interviews/api.js";
 import {
   discardVoiceDraft,

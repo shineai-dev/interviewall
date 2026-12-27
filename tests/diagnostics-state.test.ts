@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { CallDiagnostic } from "../packages/contracts/src/index.js";
+import type { CallDiagnostic } from "@interviewall/contracts";
 import {
   filterDiagnostics,
   newestFirst,

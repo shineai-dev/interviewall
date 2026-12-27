@@ -6,7 +6,7 @@ import {
   type Page
 } from "@playwright/test";
 
-import type { RoundDetail, VoiceDraft } from "../../packages/contracts/src/index.js";
+import type { RoundDetail, VoiceDraft } from "@interviewall/contracts";
 import {
   installMediaCaptureProbe,
   waitForCapturedMedia

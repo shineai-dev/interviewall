@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { RoundTiming } from "../packages/contracts/src/index.js";
+import type { RoundTiming } from "@interviewall/contracts";
 
 describe("round reminder timing", () => {
   it("crosses the persisted target between server reads and freezes while paused", async () => {

@@ -7,7 +7,7 @@ import type {
   RebaseOptimizationDraftRequest,
   ResumeVersion,
   UpdateOptimizationDraftRequest
-} from "../../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 
 export class OptimizationApiError extends Error {
   constructor(

@@ -1,4 +1,4 @@
-import type { CallDiagnostic } from "../../../../packages/contracts/src/index.js";
+import type { CallDiagnostic } from "@interviewall/contracts";
 
 export type DiagnosticCategoryFilter = "all" | CallDiagnostic["category"];
 export type DiagnosticStatusFilter = "all" | CallDiagnostic["status"];

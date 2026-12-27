@@ -9,7 +9,7 @@ import type {
   Interview,
   ResumeSummary,
   RoundDetail
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import { InterviewCreate } from "./interviews/InterviewCreate.js";
 import { InterviewList } from "./interviews/InterviewList.js";
 import { readInterview } from "./interviews/api.js";

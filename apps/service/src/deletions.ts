@@ -5,7 +5,7 @@ import type {
   DeleteInterviewResponse,
   DeleteResourceRequest,
   DeleteRoundResponse
-} from "../../../packages/contracts/src/index.js";
+} from "@interviewall/contracts";
 import type { LocalDatabase } from "./db.js";
 import type { OptimizationStore } from "./optimization.js";
 import type { ReportStore } from "./reports.js";
