@@ -1577,7 +1577,7 @@ describe("voice drafts and local transcription", () => {
     const settings = createVoiceSettingsStore(database, {
       ownerId: "local-owner"
     });
-    const audioDirectory = join(dataDir, "voice-audio");
+    const audioDirectory = join(workspace.physicalPath, "voice-audio");
     await mkdir(audioDirectory, { recursive: true });
     const locked = join(
       audioDirectory,
@@ -1593,7 +1593,7 @@ describe("voice drafts and local transcription", () => {
     await utimes(locked, agedAt, agedAt);
     await utimes(removable, agedAt, agedAt);
     const drafts = createVoiceDraftStore(database, {
-      dataDir,
+      dataDir: workspace.physicalPath,
       ownerId: "local-owner",
       removeOrphanAudioFile: async (path) => {
         if (path === locked) {
@@ -2122,7 +2122,7 @@ describe("voice drafts and local transcription", () => {
       ownerId: "local-owner"
     });
     const drafts = createVoiceDraftStore(database, {
-      dataDir,
+      dataDir: workspace.physicalPath,
       ownerId: "local-owner",
       settings,
       beforeUploadCommit: async () => {
@@ -2258,14 +2258,13 @@ describe("voice drafts and local transcription", () => {
 
 describe("safe audio removal", () => {
   async function createRemovalStore(dataDir: string) {
-    const database = await openLocalDatabase({
-      workspace: await resolveWorkspaceIdentity(dataDir)
-    });
+    const workspace = await resolveWorkspaceIdentity(dataDir);
+    const database = await openLocalDatabase({ workspace });
     const settings = createVoiceSettingsStore(database, {
       ownerId: LOCAL_OWNER_ID
     });
     const store = createVoiceDraftStore(database, {
-      dataDir,
+      dataDir: workspace.physicalPath,
       ownerId: LOCAL_OWNER_ID,
       settings,
       sweepIntervalMs: 0
