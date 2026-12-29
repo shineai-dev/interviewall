@@ -5,7 +5,6 @@ import {
   GitCompareArrows,
   History,
   LoaderCircle,
-  MessageSquareText,
   RotateCcw,
   Save,
   Send,
@@ -13,7 +12,9 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { polishConversation } from "@interviewall/contracts";
 import type {
+  ReportAnswerAnalysis,
   AnswerPolish,
   PolishMessage,
   PolishRequest,
@@ -30,7 +31,7 @@ export interface AnswerPolishWorkspace {
   selectedVersion: number;
   editorTexts: Record<number, string>;
   compareVersion: number | null;
-  replyText: string;
+  replies: Record<number, string>;
 }
 
 interface AnswerPolishPanelProps {
@@ -114,7 +115,7 @@ function resolveWorkspace(
     selectedVersion,
     editorTexts: draft?.editorTexts ?? {},
     compareVersion,
-    replyText: draft?.replyText ?? ""
+    replies: draft?.replies ?? {}
   };
 }
 
@@ -154,6 +155,27 @@ function versionLabel(version: PolishVersion): string {
   return `V${version.version}`;
 }
 
+function AnalysisBody({ title, analysis }: { title: string; analysis: ReportAnswerAnalysis }) {
+  const groups = [
+    { title: "亮点", items: analysis.strengths },
+    { title: "改进点", items: analysis.improvements.map(item => item.text) },
+    { title: "待补内容", items: analysis.gaps }
+  ];
+  return (
+    <section>
+      <h5>{title}</h5>
+      {groups.map(group => (
+        <div key={group.title}>
+          <h6>{group.title}</h6>
+          {group.items.length ? (
+            <ul>{group.items.map((item, i) => <li key={i}>{item}</li>)}</ul>
+          ) : <p>暂无</p>}
+        </div>
+      ))}
+    </section>
+  );
+}
+
 function buildMessageQuestions(
   messages: readonly PolishMessage[],
   activeQuestions: readonly string[]
@@ -185,6 +207,7 @@ export function AnswerPolishPanel({
   roundId,
   topicId
 }: AnswerPolishPanelProps) {
+  const [side, setSide] = useState<"coach" | "analysis">("coach");
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [failedRequest, setFailedRequest] =
     useState<FailedPolishRequest | null>(null);
@@ -223,11 +246,15 @@ export function AnswerPolishPanel({
           (version) => version.version === workspace.compareVersion
         )
       : undefined;
-  const activeQuestions = (polish?.questions ?? [])
+  const replyText = workspace?.replies[workspace.selectedVersion] ?? "";
+  const messages = polish && selectedVersion
+    ? polishConversation(polish).filter(m => m.version === selectedVersion.version)
+    : [];
+  const activeQuestions = (messages.findLast(m => m.role === "assistant")?.questions ?? [])
     .map((question) => question.trim())
     .filter((question) => question !== "");
   const messageQuestions = buildMessageQuestions(
-    polish?.messages ?? [],
+    messages,
     activeQuestions
   );
   const active =
@@ -267,7 +294,7 @@ export function AnswerPolishPanel({
       ) {
         return;
       }
-      if (request.action !== "adopt") {
+      if (request.action !== "adopt" && request.action !== "analyze") {
         const createdVersion =
           result.polish.versions[result.polish.versions.length - 1];
         if (createdVersion) {
@@ -275,6 +302,8 @@ export function AnswerPolishPanel({
           if (request.action === "edit") {
             delete editorTexts[request.baseVersion];
           }
+          const replies = { ...requestWorkspace.replies };
+          if (request.action === "refine") delete replies[request.baseVersion];
           onDraftChange({
             ...requestWorkspace,
             editorTexts,
@@ -283,10 +312,7 @@ export function AnswerPolishPanel({
               request.action === "start"
                 ? requestWorkspace.compareVersion
                 : request.baseVersion,
-            replyText:
-              request.action === "refine"
-                ? ""
-                : requestWorkspace.replyText
+            replies
           });
         }
       }
@@ -328,7 +354,7 @@ export function AnswerPolishPanel({
     if (
       polish === undefined ||
       workspace === null ||
-      workspace.replyText.trim() === "" ||
+      replyText.trim() === "" ||
       workspace.selectedVersion === 0
     ) {
       return;
@@ -339,7 +365,7 @@ export function AnswerPolishPanel({
       requestId: createRequestId("refine"),
       revision: polish.revision,
       baseVersion: workspace.selectedVersion,
-      text: workspace.replyText.trim()
+      text: replyText.trim()
     });
   }
 
@@ -386,7 +412,7 @@ export function AnswerPolishPanel({
       return;
     }
     updateWorkspace({
-      replyText: appendTranscript(workspace.replyText, transcript)
+      replies: { ...workspace.replies, [workspace.selectedVersion]: appendTranscript(replyText, transcript) }
     });
   }
 
@@ -422,7 +448,7 @@ export function AnswerPolishPanel({
         </section>
       ) : null}
 
-      {failedRequest ? (
+      {failedRequest && failedRequest.request.baseVersion === (selectedVersion?.version ?? 0) ? (
         <div className="answer-polish__error" role="alert">
           <span>{failedRequest.message}</span>
           <button
@@ -445,6 +471,8 @@ export function AnswerPolishPanel({
             ? "正在生成第一版与澄清问题…"
             : busyAction === "refine"
               ? "正在按补充内容生成新版本…"
+              : busyAction === "analyze"
+                ? "正在分析当前完整回答…"
               : busyAction === "edit"
                 ? "正在保存手动版本…"
                 : "正在更新采用的版本…"}
@@ -699,133 +727,168 @@ export function AnswerPolishPanel({
             aria-label="打磨对话与主动澄清"
             className="answer-polish__conversation"
           >
-            <div className="answer-polish__section-head">
-              <div>
-                <span className="answer-polish__section-kicker">
-                  <MessageSquareText aria-hidden="true" size={14} />
-                  打磨对话
-                </span>
-                <small>补充事实、改法或篇幅要求</small>
+            <div className="answer-polish__side-nav">
+              <div className="report-answer-viewtabs" role="tablist" aria-label="打磨助手">
+                {(["coach", "analysis"] as const).map(tab => (
+                  <button type="button" role="tab" key={tab}
+                    id={`polish-tab-${tab}`} aria-controls={`polish-panel-${tab}`}
+                    aria-selected={side === tab} tabIndex={side === tab ? 0 : -1}
+                    className={`report-answer-viewtab${side === tab ? " report-answer-viewtab--active" : ""}`}
+                    onClick={() => setSide(tab)}
+                    onKeyDown={event => {
+                      if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+                      event.preventDefault();
+                      const next = tab === "coach" ? "analysis" : "coach";
+                      setSide(next);
+                      document.getElementById("polish-tab-" + next)?.focus();
+                    }}>
+                    {tab === "coach" ? "教练" : "回答分析"}
+                  </button>
+                ))}
               </div>
-              <span className="answer-polish__count">
-                {polish.messages.length}
-              </span>
+              <span className="answer-polish__count">{versionLabel(selectedVersion)}</span>
             </div>
-
-            {activeQuestions.length > 0 ? (
-              <section
-                aria-labelledby="answer-polish-questions-title"
-                className="answer-polish__questions"
-              >
-                <h5 id="answer-polish-questions-title">
-                  <Sparkles aria-hidden="true" size={14} />
-                  主动澄清
-                </h5>
-                <ol>
-                  {activeQuestions.map((question) => (
-                    <li key={question}>{question}</li>
-                  ))}
-                </ol>
-              </section>
-            ) : null}
-
-            {polish.messages.length > 0 ? (
-              <ol
-                aria-label="打磨消息"
-                aria-live="polite"
-                className="answer-polish__messages"
-              >
-                {polish.messages.map((message, index) => {
-                  const questions = messageQuestions[index] ?? [];
-                  return (
-                    <li
-                      className={`answer-polish__message answer-polish__message--${message.role}`}
-                      key={`${message.createdAt}:${message.role}:${index}`}
-                    >
-                      <div className="answer-polish__message-meta">
-                        <span>
-                          {message.role === "assistant" ? "教练" : "你"}
-                        </span>
-                        <span>V{message.version}</span>
-                        <time
-                          dateTime={new Date(message.createdAt).toISOString()}
-                        >
-                          <Clock3 aria-hidden="true" size={11} />
-                          {formatMessageTime(message.createdAt)}
-                        </time>
-                      </div>
-                      <p>{message.text}</p>
-                      {questions.length > 0 ? (
-                        <ul
-                          aria-label="当时提出的澄清问题"
-                          className="answer-polish__message-questions"
-                        >
-                          {questions.map((question) => (
-                            <li key={question}>{question}</li>
-                          ))}
-                        </ul>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ol>
-            ) : (
-              <p className="answer-polish__messages-empty">
-                还没有对话，可在下方补充信息或提出修改要求。
-              </p>
-            )}
-
-            <div className="answer-polish__composer">
-              <label htmlFor="answer-polish-reply">
-                补充说明或修改要求
-              </label>
-              <textarea
-                aria-label="补充说明或修改要求"
-                className="answer-polish__textarea answer-polish__textarea--reply"
-                disabled={!active}
-                id="answer-polish-reply"
-                placeholder="例如：补充实际指标，或要求压缩到三段…"
-                rows={4}
-                value={workspace.replyText}
-                onChange={(event) =>
-                  updateWorkspace({ replyText: event.target.value })
-                }
-              />
-              <div className="answer-polish__composer-actions">
-                <PolishVoiceButton
-                  disabled={!active}
-                  key={selectedVersion.version}
-                  onTranscript={handleTranscript}
-                />
-                <button
-                  aria-label="发送补充/要求"
-                  className="answer-polish__send"
-                  disabled={
-                    !active || workspace.replyText.trim() === ""
-                  }
-                  type="button"
-                  onClick={refineAnswer}
+            <section id="polish-panel-analysis" role="tabpanel" aria-labelledby="polish-tab-analysis"
+              hidden={side !== "analysis"} className="answer-polish__analysis">
+              {prompt.analysis && selectedVersion.version === 1 && (
+                <AnalysisBody title="原始回答复盘" analysis={prompt.analysis} />
+              )}
+              {selectedVersion.analysis ? (
+                <AnalysisBody title={versionLabel(selectedVersion) + " 完整回答分析"} analysis={selectedVersion.analysis} />
+              ) : (
+                <div>
+                  <p>此版本还没有独立分析。分析将使用已保存的完整回答，不会修改正文或评分。</p>
+                  <button type="button" className="report-continue-polish" disabled={!active || dirty}
+                    onClick={() => void submit({ action: "analyze", baseVersion: selectedVersion.version,
+                      requestId: createRequestId("analyze"), answerId, revision: polish.revision })}>
+                    分析此版本
+                  </button>
+                </div>
+              )}
+              {dirty && <p>当前编辑尚未保存，请保存新版本后再分析。</p>}
+              {prompt.analysis && selectedVersion.version !== 1 && (
+                <details><summary>对照原始回答复盘</summary>
+                  <AnalysisBody title="原始回答复盘" analysis={prompt.analysis} />
+                </details>
+              )}
+            </section>
+            <section id="polish-panel-coach" role="tabpanel" aria-labelledby="polish-tab-coach"
+              className="answer-polish__coach" hidden={side !== "coach"}>
+              {activeQuestions.length > 0 ? (
+                <section
+                  aria-labelledby="answer-polish-questions-title"
+                  className="answer-polish__questions"
                 >
-                  {busyAction === "refine" ? (
-                    <LoaderCircle
-                      aria-hidden="true"
-                      className="answer-polish__spin"
-                      size={14}
-                    />
-                  ) : (
-                    <Send aria-hidden="true" size={14} />
-                  )}
-                  {busyAction === "refine"
-                    ? "正在发送…"
-                    : "发送补充/要求"}
-                </button>
+                  <h5 id="answer-polish-questions-title">
+                    <Sparkles aria-hidden="true" size={14} />
+                    主动澄清
+                  </h5>
+                  <ol>
+                    {activeQuestions.map((question) => (
+                      <li key={question}>{question}</li>
+                    ))}
+                  </ol>
+                </section>
+              ) : null}
+
+              {messages.length > 0 ? (
+                <ol
+                  aria-label="打磨消息"
+                  aria-live="polite"
+                  className="answer-polish__messages"
+                >
+                  {messages.map((message, index) => {
+                    const questions = messageQuestions[index] ?? [];
+                    return (
+                      <li
+                        className={`answer-polish__message answer-polish__message--${message.role}`}
+                        key={`${message.createdAt}:${message.role}:${index}`}
+                      >
+                        <div className="answer-polish__message-meta">
+                          <span>
+                            {message.role === "assistant" ? "教练" : "你"}
+                          </span>
+                          <span>V{message.version}</span>
+                          <time
+                            dateTime={new Date(message.createdAt).toISOString()}
+                          >
+                            <Clock3 aria-hidden="true" size={11} />
+                            {formatMessageTime(message.createdAt)}
+                          </time>
+                        </div>
+                        <p>{message.text}</p>
+                        {questions.length > 0 ? (
+                          <ul
+                            aria-label="当时提出的澄清问题"
+                            className="answer-polish__message-questions"
+                          >
+                            {questions.map((question) => (
+                              <li key={question}>{question}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ol>
+              ) : (
+                <p className="answer-polish__messages-empty">
+                  还没有对话，可在下方补充信息或提出修改要求。
+                </p>
+              )}
+
+              <div className="answer-polish__composer">
+                <label htmlFor="answer-polish-reply">
+                  补充说明或修改要求
+                </label>
+                <textarea
+                  aria-label="补充说明或修改要求"
+                  className="answer-polish__textarea answer-polish__textarea--reply"
+                  disabled={!active}
+                  id="answer-polish-reply"
+                  placeholder="例如：补充实际指标，或要求压缩到三段…"
+                  rows={4}
+                  value={replyText}
+                  onChange={(event) =>
+                    updateWorkspace({ replies: { ...workspace.replies, [selectedVersion.version]: event.target.value } })
+                  }
+                />
+                <div className="answer-polish__composer-actions">
+                  <PolishVoiceButton
+                    disabled={!active}
+                    key={selectedVersion.version}
+                    onTranscript={handleTranscript}
+                  />
+                  <button
+                    aria-label="发送补充/要求"
+                    className="answer-polish__send"
+                    disabled={
+                      !active || replyText.trim() === ""
+                    }
+                    type="button"
+                    onClick={refineAnswer}
+                  >
+                    {busyAction === "refine" ? (
+                      <LoaderCircle
+                        aria-hidden="true"
+                        className="answer-polish__spin"
+                        size={14}
+                      />
+                    ) : (
+                      <Send aria-hidden="true" size={14} />
+                    )}
+                    {busyAction === "refine"
+                      ? "正在发送…"
+                      : "发送补充/要求"}
+                  </button>
+                </div>
+                <small>
+                  {dirty
+                    ? `发送会保留当前未保存编辑；新版本基于已保存的 ${versionLabel(selectedVersion)} 生成。`
+                    : `新版本会以左侧当前基准 ${versionLabel(selectedVersion)} 为基础生成。`}
+                </small>
               </div>
-              <small>
-                {dirty
-                  ? `发送会保留当前未保存编辑；新版本基于已保存的 ${versionLabel(selectedVersion)} 生成。`
-                  : `新版本会以左侧当前基准 ${versionLabel(selectedVersion)} 为基础生成。`}
-              </small>
-            </div>
+            </section>
           </aside>
         </div>
       )}

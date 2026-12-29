@@ -1223,7 +1223,7 @@ export class ReportStore {
   async polish(roundId: string, value: Record<string, unknown>): Promise<PolishResult> {
     try {
       const input = parsePolishRequest(value);
-      if (this.practicing.has(roundId) && (input.action === "start" || input.action === "refine")) {
+      if (this.practicing.has(roundId) && (input.action === "start" || input.action === "refine" || input.action === "analyze")) {
         throw new ReportServiceError(409, "REPORT_STATE_CONFLICT", "本轮正在重练评分，请稍后打磨。");
       }
       const hash = hashRequest({ roundId, input });
@@ -1268,7 +1268,7 @@ export class ReportStore {
     }
     checkRevision(prompt, input);
     let coach: ReturnType<typeof parseCoachReply> | undefined;
-    if (input.action === "start" || input.action === "refine") {
+    if (input.action === "start" || input.action === "refine" || input.action === "analyze") {
       const round = this.rounds.readRound(roundId);
       const requestId = "polish_" + this.newId();
       const watch = startExternalTaskWatch({

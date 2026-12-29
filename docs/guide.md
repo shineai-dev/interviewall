@@ -131,6 +131,8 @@ In 逐题 choose the introduction or a topic. Switch between the main question, 
 
 Open 回答打磨 and click 开始打磨. Reply to clarification questions with details such as the observation window or rollback threshold. Send text or a corrected transcript. Compare versions, edit and save. Adopting a version changes the suggested answer while preserving the original and formal score.
 
+Select a version on the left. 教练 shows its conversation and clarification questions. 回答分析 shows strengths, improvements and gaps for the full answer alongside the original review. Manual edits are saved locally. Choose 分析此版本 to request analysis for a saved version without rewriting it.
+
 ![Refine an answer with AI](images/polish.png)
 
 <a id="step-15"></a>

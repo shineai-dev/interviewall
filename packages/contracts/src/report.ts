@@ -60,6 +60,7 @@ export interface ReportAnswerAnalysis {
 }
 
 export interface PolishVersion {
+  analysis?: ReportAnswerAnalysis;
   version: number;
   text: string;
   source: "initial" | "ai" | "manual";
@@ -84,9 +85,20 @@ export interface AnswerPolish {
   questions: string[];
 }
 
+// Older reports tagged candidate messages with the source version. Each
+// successful refinement atomically stored the reply immediately afterwards.
+export function polishConversation(state: AnswerPolish): PolishMessage[] {
+  return state.messages.map((message, index) => {
+    const next = state.messages[index + 1];
+    return message.role === "user" && next?.role === "assistant" && next.version !== message.version
+      ? { ...message, version: next.version }
+      : message;
+  });
+}
+
 export interface PolishRequest {
   requestId: string;
-  action: "start" | "refine" | "edit" | "adopt";
+  action: "start" | "refine" | "edit" | "adopt" | "analyze";
   answerId: string;
   revision: number;
   baseVersion: number;

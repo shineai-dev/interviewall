@@ -1187,3 +1187,36 @@
     animation: none;
   }
 }
+
+.answer-polish__conversation { align-content: start; }
+.answer-polish__side-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.answer-polish__coach:not([hidden]), .answer-polish__analysis:not([hidden]) {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+.answer-polish__analysis {
+  font-size: 13px;
+  color: var(--report-ink);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.answer-polish__analysis > * {
+  padding: 12px 14px;
+  border: 1px solid var(--report-line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.answer-polish__analysis h5 { margin: 0; font-size: 14px; }
+.answer-polish__analysis h6 { margin: 12px 0 4px; font-size: 13px; color: var(--report-blue); }
+.answer-polish__analysis ul { margin: 0; padding-left: 18px; }
+.answer-polish__analysis li + li { margin-top: 6px; }
+.answer-polish__analysis p { margin: 0 0 8px; color: var(--report-sub); }
+.answer-polish__analysis summary { cursor: pointer; font-weight: 600; }
+.answer-polish__analysis details[open] summary { margin-bottom: 8px; }

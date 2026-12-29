@@ -1,3 +1,4 @@
+import { polishConversation } from "@interviewall/contracts";
 import { ModelDeadlineError } from "../apps/service/src/model-deadlines.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -178,6 +179,7 @@ class ScenarioModel implements ModelGateway {
       return JSON.stringify({
         answerId: this.wrongPolishId ? "other" : context.answerId,
         answer: context.baseVersion ? "我会先看最近变更，再确认错误率。" : "我会核查最近一次变更。",
+        analysis: { strengths: [context.baseVersion ? "验证路径清楚" : "定位清楚"], improvements: ["补充结果"], gaps: [] },
         reply: context.baseVersion ? "已补充验证方法。" : "先确认你的实际做法。",
         questions: context.baseVersion ? [] : ["如何判断恢复？"]
       });
@@ -781,6 +783,12 @@ describe("round reports", () => {
     expect(refined.status).toBe(200);
     expect(refined.data.polish.versions[1]).toMatchObject({version:2,baseVersion:1,source:"ai"});
     expect(refined.data.polish.messages.map((m: any) => m.role)).toEqual(["assistant","user","assistant"]);
+    expect(refined.data.polish.messages.map((m: any) => m.version)).toEqual([1, 2, 2]);
+    expect(refined.data.polish.versions[1].analysis.strengths).toEqual(["验证路径清楚"]);
+    const legacy = structuredClone(refined.data.polish);
+    legacy.messages[1].version = 1;
+    expect(polishConversation(legacy).map(m => m.version)).toEqual([1, 2, 2]);
+    expect(legacy.messages[1].version).toBe(1);
     expect(refined.data.polish.questions).toEqual([]);
     expect(refined.data.polish.messages[0].questions).toEqual(["如何判断恢复？"]);
     const edited = await send("edit",2,1,"手动修改后的回答");
@@ -796,12 +804,25 @@ describe("round reports", () => {
       task:"refine_answer", requestId:calls[1]!.requestId, roundId:round.id, topicId,
       answerId,promptId:prompts[0].id,baseVersion:1,answerText:firstAnswerText
     });
+    const manual = await send("analyze",4,3);
+    expect(manual.status).toBe(200);
+    expect(manual.data.polish.versions).toHaveLength(3);
+    expect(manual.data.polish.messages.at(-1)).toMatchObject({ version: 3, role: "assistant" });
+    expect(manual.data.polish.versions[2].text).toBe("手动修改后的回答");
+    expect(manual.data.polish.versions[2].analysis.strengths).toEqual(["验证路径清楚"]);
+    const branch = await send("refine",5,1,"重新从第一版补充");
+    expect(branch.status).toBe(200);
+    const context = JSON.parse(model.calls.at(-1)!.messages[1]!.content);
+    expect(context.history.map((m: any) => m.version)).toEqual([1]);
+    expect(context.questions).toEqual(["如何判断恢复？"]);
+    expect(context.baseAnswer).toBe(a.data.polish.versions[0].text);
+    expect(JSON.stringify(context)).not.toContain("以错误率为准");
     await server.close();
     servers.delete(server);
     const restarted = await startWorkspace(dir,model);
     const saved = (await readReport(restarted,round.id)).report!;
     expect(saved.questions[0].prompts[0]).toMatchObject({
-      answerText:firstAnswerText,recommendedAnswer:"手动修改后的回答",polish:{revision:4,adoptedVersion:3}
+      answerText:firstAnswerText,recommendedAnswer:"手动修改后的回答",polish:{revision:6,adoptedVersion:3}
     });
     expect(saved.scores).toEqual(report!.scores);
     expect(saved.summary).toEqual(report!.summary);

@@ -61,6 +61,7 @@ const modelGateway = {
       return JSON.stringify({
         answerId: payload.answerId,
         answer: initial ? "我会先检查变更记录。" : "我会对照变更前后的错误率，再观察十分钟确认恢复。",
+        analysis: { strengths: [initial ? "定位变更清楚" : "验证时长清楚"], improvements: ["补充结果"], gaps: ["回滚阈值"] },
         reply: initial ? "先确认你的恢复验证方法。" : "已根据你的补充更新验证步骤。",
         questions: initial ? ["恢复指标观察多久？"] : []
       });

@@ -624,6 +624,8 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await page.getByRole("tab", {name:"容量治理"}).click();
   const turn = page.getByRole("article", { name: "容量治理" });
   const reportUrl = baseURL + "/api/rounds/" + page.url().split("/rounds/")[1]!.split("/")[0] + "/report";
+  await turn.getByRole("button", { name: "生成逐条分析" }).click();
+  await expect(turn).toContainText("主动排查变更");
   const before = (await (await request.get(reportUrl)).json()).report;
   await page.getByRole("tab", { name: "回答打磨" }).click();
   const original = page.getByRole("region", { name: "原始回答" }).locator("p");
@@ -633,7 +635,7 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await expect(page.getByText("恢复指标观察多久？").first()).toBeVisible();
   const editor = page.getByLabel("打磨版本内容");
   const reply = page.getByLabel("补充说明或修改要求");
-  await expect(editor).toHaveValue("我会先检查变更记录。");
+  await expect(editor).toHaveValue("我会先核对最近变更，再用错误率验证恢复情况。");
   await page.route("**/speech/transcribe", route => route.fulfill({
     json: {text:"错误率连续观察十分钟"}
   }));
@@ -652,8 +654,19 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await expect(reply).toHaveValue("对比错误率，连续观察十分钟");
   await page.getByRole("button", {name:"发送补充/要求"}).click();
   await expect(editor).toHaveValue(/再观察十分钟确认恢复/);
-  await expect(page.locator(".answer-polish .diff-panel")).toContainText("检查变更记录");
+  await expect(page.locator(".answer-polish .diff-panel")).toContainText("核对最近变更");
   const panel = page.locator(".answer-polish");
+  const coach = panel.getByRole("tab", {name:"教练",exact:true});
+  const analysis = panel.getByRole("tab", {name:"回答分析"});
+  await expect(coach).toHaveAttribute("aria-selected", "true");
+  await expect(panel.getByText("先确认你的恢复验证方法。")).toHaveCount(0);
+  await expect(panel.getByText("对比错误率，连续观察十分钟")).toBeVisible();
+  await reply.fill("V2 草稿");
+  await analysis.click();
+  await expect(panel.getByText("验证时长清楚")).toBeVisible();
+  await expect(panel.getByText("补充结果")).toBeVisible();
+  await coach.click();
+  await expect(reply).toHaveValue("V2 草稿");
   await expect.poll(() => panel.locator(".answer-polish__editor-head").evaluate(el => el.clientHeight)).toBeLessThan(120);
   await page.setViewportSize({width:390,height:844});
   await expect.poll(() => panel.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
@@ -663,11 +676,26 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await page.getByRole("button", {name:"保存修改"}).click();
   await expect(page.getByRole("button", {name:"选择版本 V3"})).toBeVisible();
   await page.getByRole("button", {name:"选择版本 V1"}).click();
-  await expect(editor).toHaveValue("我会先检查变更记录。");
+  await expect(editor).toHaveValue("我会先核对最近变更，再用错误率验证恢复情况。");
+  await expect(panel.getByText("恢复指标观察多久？")).toBeVisible();
+  await expect(panel.getByText("对比错误率，连续观察十分钟")).toHaveCount(0);
+  await expect(reply).toHaveValue("");
+  await analysis.click();
+  await expect(panel.getByText("定位变更清楚")).toBeVisible();
+  await expect(panel.getByText("主动排查变更")).toBeVisible();
+  await expect(panel.getByText("给出延迟阈值")).toBeVisible();
   await expect(page.getByLabel("对比基准版本")).toHaveValue("2");
   await page.getByRole("button", {name:"选择版本 V2"}).click();
   await expect(editor).toHaveValue("我会对照变更前后的错误率，再观察十分钟确认恢复。");
+  await expect(panel.getByText("验证时长清楚")).toBeVisible();
+  await coach.click();
+  await expect(reply).toHaveValue("V2 草稿");
   await page.getByRole("button", {name:"选择版本 V3"}).click();
+  await expect(reply).toHaveValue("");
+  await analysis.click();
+  await panel.getByRole("button", {name:"分析此版本"}).click();
+  await expect(panel.getByText("验证时长清楚")).toBeVisible();
+  await expect(page.getByRole("button", {name:"选择版本 V4"})).toHaveCount(0);
   const adoption = page.waitForResponse(r => r.url().endsWith("/report/polish") && r.request().postDataJSON().action === "adopt");
   await page.getByRole("button", {name:"采用版本"}).click();
   expect((await adoption).status()).toBe(200);
