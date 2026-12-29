@@ -1249,6 +1249,10 @@
   padding-left: 74px;
 }
 
+[data-theme] .report-selected-answer > .report-recommendation-action {
+  margin-top: 0;
+}
+
 [data-theme] .report-recommendation-error {
   flex: 1 1 220px;
   margin: 0;

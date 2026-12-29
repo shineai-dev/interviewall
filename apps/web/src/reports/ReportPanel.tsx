@@ -1117,6 +1117,34 @@ export function QuestionReport({
     );
   }
 
+  const recommendationAction = onGenerateRecommendations && missingPromptDetails ? (
+    <div className="report-recommendation-action">
+      {recommendationRequest?.status === "error" ? (
+        <p className="report-recommendation-error" role="alert">
+          {recommendationRequest.message}
+        </p>
+      ) : null}
+      <button
+        aria-busy={recommendationRequest?.status === "loading"}
+        className="report-recommendation-button"
+        disabled={
+          actionsDisabled || recommendationRequest?.status === "loading"
+        }
+        type="button"
+        onClick={onGenerateRecommendations}
+      >
+        <Sparkles aria-hidden="true" size={15} />
+        {recommendationRequest?.status === "loading"
+          ? "正在生成分析与推荐回答…"
+          : recommendationRequest?.status === "error"
+            ? "重试生成逐条分析"
+            : rawAnsweredPrompts.every((prompt) => prompt.analysis)
+              ? "根据分析更新推荐回答"
+              : "生成逐条分析"}
+      </button>
+    </div>
+  ) : null;
+
   return (
     <article
       className="report-question"
@@ -1363,6 +1391,7 @@ export function QuestionReport({
                 <p>{promptRecommendedAnswer(selectedPrompt)}</p>
               </div>
             ) : null}
+            {recommendationAction}
           </div>
           {selectedDimensions.length > 0 ? (
             <aside className="report-score-rail" aria-label="评分详情" key={selectedPrompt.id}>
@@ -1374,34 +1403,7 @@ export function QuestionReport({
       ) : (
         <p className="report-empty-module">本题暂无可展示的作答。</p>
       )}
-
-      {onGenerateRecommendations && missingPromptDetails ? (
-        <div className="report-recommendation-action">
-          {recommendationRequest?.status === "error" ? (
-            <p className="report-recommendation-error" role="alert">
-              {recommendationRequest.message}
-            </p>
-          ) : null}
-          <button
-            aria-busy={recommendationRequest?.status === "loading"}
-            className="report-recommendation-button"
-            disabled={
-              actionsDisabled || recommendationRequest?.status === "loading"
-            }
-            type="button"
-            onClick={onGenerateRecommendations}
-          >
-            <Sparkles aria-hidden="true" size={15} />
-            {recommendationRequest?.status === "loading"
-              ? "正在生成分析与推荐回答…"
-              : recommendationRequest?.status === "error"
-                ? "重试生成逐条分析"
-                : rawAnsweredPrompts.every((prompt) => prompt.analysis)
-                  ? "根据分析更新推荐回答"
-                  : "生成逐条分析"}
-          </button>
-        </div>
-      ) : null}
+      {summaryMode || !selectedPrompt ? recommendationAction : null}
     </article>
   );
 }

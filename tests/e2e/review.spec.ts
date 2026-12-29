@@ -169,6 +169,15 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(evidenceArticle).toContainText("70");
   const rail = evidenceArticle.getByRole("complementary", { name: "评分详情" });
   await page.setViewportSize({ width: 1600, height: 900 });
+  const checkButtonGap = async () => {
+    await expect.poll(() => evidenceArticle.evaluate(article => {
+      const content = article.querySelector(".report-selected-answer")!;
+      const last = content.querySelectorAll(":scope > :not(.report-recommendation-action)");
+      const button = article.querySelector(".report-recommendation-button")!;
+      return button.getBoundingClientRect().top - last[last.length - 1]!.getBoundingClientRect().bottom;
+    })).toBeLessThanOrEqual(18);
+  };
+  await checkButtonGap();
   await expect(rail).toHaveCSS("position", "sticky");
   await expect.poll(() => rail.evaluate(el => {
     const reading = el.previousElementSibling!.getBoundingClientRect();
@@ -179,6 +188,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await expect(rail).toBeInViewport();
   await page.setViewportSize({ width: 768, height: 900 });
   await expect(rail).toHaveCSS("position", "static");
+  await checkButtonGap();
   await expect.poll(() => rail.evaluate(el =>
     el.getBoundingClientRect().top - el.previousElementSibling!.getBoundingClientRect().bottom
   )).toBeGreaterThanOrEqual(0);
