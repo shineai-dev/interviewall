@@ -808,5 +808,13 @@ for (const choice of ["all", "current", "stop"] as const) {
     const detail = await (await request.get(`${baseURL}/api/rounds/${id}`)).json();
     expect(detail.plan.topics).toHaveLength(1);
     expect(detail.answers).toHaveLength(choice === "stop" ? 2 : 3);
+    const extras = page.locator("details").filter({ hasText: "更多问题" });
+    await expect(extras.locator("li").first()).toBeHidden();
+    await extras.locator("summary").click();
+    await expect(extras.locator("li")).toHaveCount(choice === "stop" ? 6 : 5);
+    await expect(extras.getByText("故障处置", { exact: true })).toBeVisible();
+    await expect(extras.getByText(/你如何验证结果/)).toHaveCount(choice === "stop" ? 1 : 0);
+    await extras.locator("summary").click();
+    await expect(extras.locator("li").first()).toBeHidden();
   });
 }

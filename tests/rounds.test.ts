@@ -946,9 +946,8 @@ describe("interviews and recoverable rounds", () => {
 
   it.each([0, 1])("interrupts with only submitted answers and excludes pending prompts, follow-ups=%i", async (followUpsPerTopic) => {
     const clock = { value: 1_000 };
-    const { port, round } = await startFormalCompletionRound(
-      new FormalCompletionModel({ topicCount: 6, followUpsPerTopic }), clock
-    );
+    const model = new FormalCompletionModel({ topicCount: 6, followUpsPerTopic });
+    const { port, round } = await startFormalCompletionRound(model, clock);
     const next = await answerAndRead(port, round, "合成回答");
     await showCurrentPrompt(port, next);
     clock.value += 3_600_000;
@@ -957,10 +956,21 @@ describe("interviews and recoverable rounds", () => {
     });
     expect(ended.data.plan?.topics).toHaveLength(1);
     expect(ended.data.prompts).toHaveLength(2);
+    const extras = (await readRound(port, round.id)).extraQuestions;
+    expect(extras).toHaveLength(5 + followUpsPerTopic);
+    expect(extras?.[0]).toMatchObject({
+      kind: followUpsPerTopic ? "follow_up" : "question",
+      text: next.currentPrompt!.text,
+      ordinal: followUpsPerTopic ? 1 : 2
+    });
+    expect(extras?.at(-1)).toMatchObject({ kind: "planned", ordinal: 6, title: "计划主题 6" });
     const report = await callJson<{ report: { summary: { coverage: { plannedTopics: number } } } }>(port, {
       path: `/api/rounds/${round.id}/report`, body: { requestId: nextRequestId("report") }
     });
     expect(report.data.report.summary.coverage.plannedTopics).toBe(1);
+    const payload = model.calls.find(call => call.purpose === "report")!.messages[1]!.content;
+    expect(payload).not.toContain("计划主题 6");
+    expect(payload).not.toContain(next.currentPrompt!.text);
   });
 
   it.each([false, true])("keeps zero scored topics on interruption, explicit skip=%s", async (skip) => {
@@ -974,6 +984,7 @@ describe("interviews and recoverable rounds", () => {
       path: `/api/rounds/${round.id}/finish`, body: { requestId: nextRequestId("interrupt") }
     });
     expect(ended.data.plan?.topics).toHaveLength(skip ? 1 : 0);
+    expect(ended.data.extraQuestions).toHaveLength(skip ? 5 : 6);
     const report = await callJson<{ report: { summary: { coverage: { plannedTopics: number } } } }>(port, {
       path: `/api/rounds/${round.id}/report`, body: { requestId: nextRequestId("report") }
     });

@@ -2629,3 +2629,39 @@ html[data-theme="folio"] .report-panel .report-answer-viewbar { background: var(
     grid-column: 1 / -1;
   }
 }
+
+.report-extras {
+  min-width: 0;
+  border: 1px solid var(--report-line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--report-ink);
+}
+.report-extras summary {
+  cursor: pointer;
+  padding: 13px 18px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.report-extras summary::marker { color: var(--report-blue); }
+.report-extras summary span {
+  margin-inline-start: 8px;
+  color: var(--report-muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+.report-extras ul {
+  margin: 0;
+  padding: 0 18px;
+  list-style: none;
+  max-height: 48vh;
+  overflow-y: auto;
+}
+.report-extras li {
+  padding: 14px 0;
+  border-top: 1px solid var(--report-line);
+  overflow-wrap: anywhere;
+}
+.report-extras li div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.report-extras li span { color: var(--report-blue); font-size: 13px; }
+.report-extras li p { margin: 5px 0 0; color: var(--report-sub); line-height: 1.7; white-space: pre-wrap; }

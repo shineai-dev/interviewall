@@ -105,7 +105,7 @@ Choose 语音回答, grant microphone access and select 开始录音. Stop with 
 
 ## 11. Follow-ups and finishing
 
-Follow-ups use the current topic. Inspect earlier prompts and answers in the submitted-answer tabs. Formal rounds end after the sixth main question and its follow-ups, even within an hour. At 60 minutes excluding pauses, choose **继续答完所有题目** to finish the round, **答完当前题** to finish only this topic including follow-ups, or **强制中断** to stop immediately after confirmation. If recording, stop recording to see the options. The choice survives a reload. The review counts submitted main answers only. Skipped topics retain feedback without affecting the score. The demo ends early using 结束本轮.
+Follow-ups use the current topic. Inspect earlier prompts and answers in the submitted-answer tabs. Formal rounds end after the sixth main question and its follow-ups, even within an hour. At 60 minutes excluding pauses, choose **继续答完所有题目** to finish the round, **答完当前题** to finish only this topic including follow-ups, or **强制中断** to stop immediately after confirmation. If recording, stop recording to see the options. The choice survives a reload. Expand **更多问题** to see unanswered prompts and follow-ups. For topics without a generated question, the review shows the planned title and objective. These entries are unscored. The review counts submitted main answers only. Skipped topics retain feedback without affecting the score. The demo ends early using 结束本轮.
 
 ![Follow-ups and finishing](images/followup.png)
 

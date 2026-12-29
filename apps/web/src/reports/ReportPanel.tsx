@@ -2209,6 +2209,24 @@ export function ReportPanel({
         </span>
       </header>
 
+      {round.extraQuestions?.length ? (
+        <details className="report-extras">
+          <summary>更多问题（{round.extraQuestions.length}）<span>不计分</span></summary>
+          <ul>
+            {round.extraQuestions.map(item => (
+              <li key={item.ordinal}>
+                <div>
+                  <span>第 {item.ordinal} 题 · {item.kind === "planned"
+                    ? "尚未出题" : item.kind === "follow_up" ? "未答追问" : "未答主问题"}</span>
+                  <strong>{item.title}</strong>
+                </div>
+                <p>{item.kind === "planned" ? "考察目标 · " : ""}{item.text}</p>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+
       {current.status === "pending" || current.status === "generating" ? (
         <div className="report-progress">
           <p>已提交的回答已经保存。报告完成后会在此页自动更新。</p>

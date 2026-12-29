@@ -972,6 +972,22 @@ export class RoundStore {
       }
     }
 
+    // Keep this review-only list separate from the scoring plan and model prompts.
+    const extraQuestions: NonNullable<RoundDetail["extraQuestions"]> = [];
+    if (trimUnanswered) {
+      for (const topic of topicRows) {
+        const pending = promptRows.find(prompt =>
+          prompt.topic_id === topic.id && prompt.status === "unanswered"
+        );
+        const { ordinal, title } = topic;
+        if (pending && pending.kind !== "intro") {
+          extraQuestions.push({ ordinal, title, kind: pending.kind, text: pending.text });
+        } else if (!promptsByTopic.has(topic.id)) {
+          extraQuestions.push({ ordinal, title, kind: "planned", text: topic.objective });
+        }
+      }
+    }
+
     const topics: RoundTopic[] = topicRows.filter(topic => !trimUnanswered || promptsByTopic.has(topic.id)).map((topic) => ({
       id: topic.id,
       ordinal: topic.ordinal,
@@ -1061,6 +1077,7 @@ export class RoundStore {
       interviewId: round.interview_id,
       roundKind: round.round_type,
       overtimeChoice: round.overtime_choice,
+      ...(extraQuestions.length ? { extraQuestions } : {}),
       parentRoundId: round.parent_round_id,
       status,
       formalNumber: round.formal_number,

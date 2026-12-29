@@ -156,7 +156,15 @@ export interface RoundRouteChange {
   changedAt: number;
 }
 
+export interface ExtraQuestion {
+  ordinal: number;
+  title: string;
+  kind: "question" | "follow_up" | "planned";
+  text: string;
+}
+
 export interface RoundDetail {
+  extraQuestions?: ExtraQuestion[];
   overtimeChoice?: OvertimeRequest["choice"] | "stop" | null;
   id: string;
   interviewId: string;
