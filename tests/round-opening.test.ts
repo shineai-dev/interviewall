@@ -14,7 +14,6 @@ import {
   type LocalDatabase
 } from "../apps/service/src/db.js";
 import { createInterviewStore } from "../apps/service/src/interviews.js";
-import { FIXED_INTRO } from "../apps/service/src/interviewer.js";
 import { createRoundStore, type RoundStore } from "../apps/service/src/rounds.js";
 import { createResumeStore } from "../apps/service/src/resumes.js";
 import { resolveWorkspaceIdentity } from "../apps/service/src/workspace.js";
@@ -117,7 +116,7 @@ async function createFixture(model = new OpeningModel()) {
     resumeId: resume.id,
     role: "高级 SRE"
   });
-  return { interview, model, rounds };
+  return { interview, model, rounds, database };
 }
 
 async function waitFor<T>(
@@ -208,7 +207,6 @@ describe("model-generated interview opening", () => {
       expect(started.status).toBe("generating");
       expect(started.currentPrompt).toBeNull();
       expect(started.prompts).toEqual([]);
-      expect(JSON.stringify(started)).not.toContain(FIXED_INTRO);
     } finally {
       releaseOpening();
     }
@@ -222,111 +220,66 @@ describe("model-generated interview opening", () => {
     expect(ready.currentPrompt?.kind).toBe("intro");
   });
 
-  it("falls back to the fixed intro once for legacy plan-shaped output", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "interviewall-opening-legacy-"));
-    directories.push(directory);
-    const database = await openLocalDatabase({
-      workspace: await resolveWorkspaceIdentity(directory),
-      now: 1_000
-    });
-    databases.push(database);
-    const resumes = createResumeStore(database, { ownerId: LOCAL_OWNER_ID });
-    const interviews = createInterviewStore(database, { ownerId: LOCAL_OWNER_ID });
-    const model = new OpeningModel(true);
-    const rounds = createRoundStore(database, {
-      ownerId: LOCAL_OWNER_ID,
-      modelGateway: model
-    });
-    stores.push(rounds);
-    const resume = resumes.createResume({
-      markdown: "# 合成候选人",
-      name: "兼容简历",
-      requestId: "create-legacy-resume"
-    });
-    const interview = interviews.createInterview({
-      requestId: "create-legacy-interview",
-      resumeId: resume.id,
-      role: "兼容 SRE"
-    });
-
+  it.each(["plan", "empty", "offline"])("requires a real opening after two %s failures", async (failure) => {
+    const model = new OpeningModel(failure === "plan", failure === "empty" ? 2 : 0);
+    const complete = model.complete.bind(model);
+    let attempts = 0;
+    model.complete = async (input) => {
+      attempts++;
+      if (attempts > 2) return JSON.stringify({ version: 1, text: GENERATED_INTRO });
+      if (failure === "offline") throw Object.assign(new Error("offline"), { status: 401 });
+      return complete(input);
+    };
+    const { interview, rounds } = await createFixture(model);
     const started = rounds.startRound(interview.id, {
-      ignoreHistory: false,
-      requestId: "start-legacy-round",
-      route: { connectionId: "synthetic", model: "legacy-model" }
+      ignoreHistory: false, requestId: "failed-opening",
+      route: { connectionId: "synthetic", model: "demo" }
     });
-    const fallback = await waitFor(
-      () => rounds.readRound(started.id),
-      (detail: RoundDetail) =>
-        detail.status === "awaiting_intro" &&
-        detail.currentPrompt?.source === "fixed",
-      "legacy opening fallback"
-    );
-
-    expect(model.openingCalls).toBe(1);
-    expect(fallback.currentPrompt).toMatchObject({
-      kind: "intro",
-      source: "fixed",
-      status: "awaiting"
-    });
-    const answered = await rounds.answer(
-      started.id,
-      fallback.currentPrompt!.id,
-      {
-        input: { mode: "text" },
-        requestId: "answer-legacy-intro",
-        text: "我负责过稳定的交易系统。"
-      }
-    );
-    expect(answered.status).toBe("awaiting_answer");
-    expect(answered.currentPrompt?.kind).toBe("question");
+    const failed = await waitFor(() => rounds.readRound(started.id),
+      detail => detail.status !== "generating", "opening error");
+    expect(failed.status).toBe("needs_retry");
+    expect(failed.currentPrompt).toBeNull();
+    expect(failed.prompts).toEqual([]);
+    expect(failed.timing.startedAt).toBeNull();
+    expect(failed.generation).toMatchObject({ attempt: 2, status: "failed" });
+    expect(failed.generation.lastError).toBeTruthy();
+    await rounds.recoverPendingActions();
+    expect(attempts).toBe(2);
+    if (failure === "plan") {
+      rounds.switchRoute(started.id, {
+        route: { connectionId: "backup", model: "alternate" }, requestId: "switch-opening"
+      });
+    }
+    const ready = await rounds.advance(started.id);
+    expect(ready.status).toBe("awaiting_intro");
+    expect(ready.currentPrompt).toMatchObject({ source: "model", text: GENERATED_INTRO });
+    expect(ready.timing.startedAt).toBeNull();
+    expect(ready.prompts).toHaveLength(1);
   });
 
-  it("retries a malformed opening only up to the bounded limit", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "interviewall-opening-retry-"));
-    directories.push(directory);
-    const database = await openLocalDatabase({
-      workspace: await resolveWorkspaceIdentity(directory),
-      now: 1_000
-    });
-    databases.push(database);
-    const resumes = createResumeStore(database, { ownerId: LOCAL_OWNER_ID });
-    const interviews = createInterviewStore(database, { ownerId: LOCAL_OWNER_ID });
-    const model = new OpeningModel(false, 2);
-    const rounds = createRoundStore(database, {
-      ownerId: LOCAL_OWNER_ID,
-      modelGateway: model
-    });
-    stores.push(rounds);
-    const resume = resumes.createResume({
-      markdown: "# 合成候选人",
-      name: "重试简历",
-      requestId: "create-retry-resume"
-    });
-    const interview = interviews.createInterview({
-      requestId: "create-retry-interview",
-      resumeId: resume.id,
-      role: "重试 SRE"
-    });
-
+  it("returns a paused legacy fallback to explicit retry without counting its old timer", async () => {
+    const { interview, rounds, database, model } = await createFixture();
     const started = rounds.startRound(interview.id, {
-      ignoreHistory: false,
-      requestId: "start-retry-round",
-      route: { connectionId: "synthetic", model: "retry-model" }
+      ignoreHistory: false, requestId: "legacy",
+      route: { connectionId: "synthetic", model: "demo" }
     });
-    const fallback = await waitFor(
-      () => rounds.readRound(started.id),
-      (detail: RoundDetail) =>
-        detail.status === "awaiting_intro" &&
-        detail.currentPrompt?.source === "fixed",
-      "bounded opening fallback"
-    );
-
-    expect(model.openingCalls).toBe(2);
-    expect(fallback.generation).toMatchObject({
-      attempt: 2,
-      stage: null,
-      status: "idle"
-    });
-    expect(fallback.currentPrompt?.source).toBe("fixed");
+    const ready = await waitFor(() => rounds.readRound(started.id),
+      detail => detail.status === "awaiting_intro", "initial intro");
+    rounds.showPrompt({ roundId: started.id, promptId: ready.currentPrompt!.id });
+    await rounds.pause(started.id, { requestId: "pause" });
+    database.connection.exec(`
+      UPDATE round_prompts SET source='fixed', text='legacy opening';
+      UPDATE round_generation_jobs SET last_error='MODEL_OPENING_FALLBACK', attempt=2;
+    `);
+    await rounds.recoverPendingActions();
+    expect(rounds.readRound(started.id).status).toBe("paused");
+    const resumed = await rounds.resume(started.id, { requestId: "resume" });
+    expect(resumed.status).toBe("needs_retry");
+    expect(resumed.currentPrompt).toBeNull();
+    expect(resumed.timing.promptElapsedMs).toBeNull();
+    expect(model.openingCalls).toBe(1);
+    const retried = await rounds.advance(started.id);
+    expect(retried.currentPrompt).toMatchObject({ source: "model", text: GENERATED_INTRO, shownAt: null });
+    expect(retried.timing.startedAt).toBeNull();
   });
 });

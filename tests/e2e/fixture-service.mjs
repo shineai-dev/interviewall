@@ -20,9 +20,15 @@ const topics = Array.from({ length: 6 }, (_, index) => ({
 const failedReportRounds = new Set();
 const failedOptimizationResumes = new Set();
 
+const failedOpenings = new Map();
 const modelGateway = {
   async complete(input) {
     if (input.purpose === "intro") {
+      if (JSON.parse(input.messages[1].content).resume.includes("E2E_ROUTE_FAILURE")) {
+        const count = failedOpenings.get(input.conversationId) ?? 0;
+        failedOpenings.set(input.conversationId, count + 1);
+        if (count < 2) throw Object.assign(new Error("Synthetic opening failure"), { status: 401 });
+      }
       return JSON.stringify({
         text: "请用一分钟介绍最相关的项目、职责和结果。",
         version: 1

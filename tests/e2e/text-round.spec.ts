@@ -294,6 +294,11 @@ test("switches to a working route after generation fails", async ({
     .getByLabel("职位描述")
     .fill("负责合成交易系统的稳定性、容量与故障响应。");
   await page.getByRole("button", { name: "开始面试" }).click();
+  await expect(page.getByRole("heading", { name: "面试开场生成失败，尚未开始计时" })).toBeVisible();
+  await expect(page.getByTestId("interview-question")).toHaveCount(0);
+  await expect(page.getByLabel("回答", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "重试生成" }).click();
+  await expect(page.getByRole("heading", { name: /请用一分钟介绍/ })).toBeVisible();
   await page
     .getByLabel("回答")
     .fill("八年合成交易系统 SRE 经验，主导容量治理和故障演练。");

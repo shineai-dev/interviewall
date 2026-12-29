@@ -1628,7 +1628,7 @@ function RoundSession({
                   }
                 >
                   <i aria-hidden="true" />
-                  {paused ? "已暂停" : "面试中"}
+                  {paused ? "已暂停" : round.status === "needs_retry" ? "等待重试" : "面试中"}
                 </span>
                 <span className="round-progress-label">
                   <span className="round-progress-label__copy">
@@ -1703,7 +1703,9 @@ function RoundSession({
             <section className="retry-panel" aria-labelledby="retry-title">
               <div>
                 <p className="section-kicker">生成未完成</p>
-                <h3 id="retry-title">已提交的回答仍然保留</h3>
+                <h3 id="retry-title">{round.roundKind === "formal" && !round.plan && !round.answers.length
+                  ? "面试开场生成失败，尚未开始计时"
+                  : "已提交的回答仍然保留"}</h3>
                 <FailureHint error={round.generation.lastError} />
                 <p>可以重试当前连接，或明确切换到其他模型后继续。</p>
               </div>

@@ -81,6 +81,8 @@ Choose 开始模拟 on a resume. Enter the required role and optionally add the 
 
 The introduction comes before the first main question. Summarize a project, your contribution and its outcome. Submission records the answer and timing. Intro feedback is separate from the average across main topics.
 
+The model generates the opening question. If both attempts fail, retry or switch models in the same round. The timer starts only when the question appears.
+
 ![Introduce yourself](images/intro.png)
 
 <a id="step-9"></a>

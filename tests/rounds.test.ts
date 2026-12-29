@@ -26,8 +26,6 @@ interface HttpResponse {
   body: string;
 }
 
-const FIXED_INTRO =
-  "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";
 const GENERATED_INTRO =
   "请用一分钟介绍你最相关的项目，重点说明你的职责和结果。";
 const PERSONA_MARKER = "每次只聚焦当前一个考察点";

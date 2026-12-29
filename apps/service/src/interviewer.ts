@@ -12,9 +12,6 @@ import {
   REPORT_RUBRIC_VERSION
 } from "@interviewall/contracts";
 
-export const FIXED_INTRO =
-  "请先用一到两分钟做个自我介绍，重点说明与该岗位相关的经历、职责和代表性成果。";
-
 export const INTERVIEWER_PERSONA =
   "你是一场中文模拟面试中的面试官。保持专业、直接、友善；" +
   "每次只聚焦当前一个考察点，不展开教学，也不替候选人作答。" +

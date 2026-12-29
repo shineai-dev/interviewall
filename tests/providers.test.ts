@@ -1779,12 +1779,21 @@ describe("round route changes", () => {
     await closed;
   }, 15_000);
 
+  async function openingEndpoint() {
+    const upstream = await startOpenAIUpstream(request =>
+      readTask(request) === "interview_intro"
+        ? responseJson({ version: 1, text: "请简单介绍一下你的工作经历。" })
+        : responseJson({})
+    );
+    return upstream.origin + "/v1";
+  }
+
   it("returns an empty route history when replaying a legacy Task 3 receipt", async () => {
     const dataDir = await createWorkspace();
     const workspace = await startWorkspace(dataDir);
     await saveConnection(workspace, "legacy-api", {
       defaultModel: "fixture-api",
-      endpoint: "http://127.0.0.1:1/v1",
+      endpoint: await openingEndpoint(),
       kind: "api",
       models: ["fixture-api"],
       name: "旧版回执"
@@ -1856,7 +1865,7 @@ describe("round route changes", () => {
       kind: "api",
       models: ["fixture-api"],
       name: "仅测试路由",
-      endpoint: "http://127.0.0.1:1/v1"
+      endpoint: await openingEndpoint()
     });
     const resume = await createResume(workspace);
     const interview = await createInterview(workspace, resume.id);
