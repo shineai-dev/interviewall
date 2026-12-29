@@ -1135,3 +1135,42 @@
     transition: none;
   }
 }
+
+.round-page .overtime-dialog {
+  width: min(460px, calc(100vw - 32px));
+  margin: auto;
+  padding: clamp(18px, 3vw, 28px);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: 0 24px 70px #0a14252b;
+}
+.overtime-dialog::backdrop { background: rgb(10 18 32 / 44%); }
+.round-page .overtime-dialog h2 { margin: 0; font-size: 20px; line-height: 1.45; }
+.round-page .overtime-dialog p { margin: 9px 0 18px; color: var(--muted); line-height: 1.65; }
+.round-page .overtime-dialog button {
+  display: block;
+  width: 100%;
+  padding: 13px 16px;
+  margin-top: 10px;
+  text-align: left;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.round-page .overtime-dialog button:is(:hover, :focus-visible) { border-color: currentColor; }
+.round-page .overtime-dialog small {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  margin-top: 4px;
+}
+.round-page .overtime-dialog .overtime-stop, .overtime-dialog [role="alert"] { color: var(--danger, #c53636); }
+.overtime-confirm { display: flex; gap: 12px; }
+.round-page .overtime-confirm button { text-align: center; }

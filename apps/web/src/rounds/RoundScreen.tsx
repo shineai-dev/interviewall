@@ -38,6 +38,7 @@ import { speechEstimateText } from "../reports/speechEstimate.js";
 import {
   advanceRound,
   answerPrompt,
+  chooseOvertime,
   controlRound,
   deleteRound,
   readRound,
@@ -849,6 +850,48 @@ export function isRoundReminderDue(
   return displayedElapsedMs >= targetElapsedMs;
 }
 
+function OvertimeDialog({ intro, busy, error, onChoose, onStop }: {
+  intro: boolean;
+  busy: boolean;
+  error: string;
+  onChoose: (choice: "all" | "current") => void;
+  onStop: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [confirm, setConfirm] = useState(false);
+  useEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return (
+    <dialog ref={dialog} className="overtime-dialog" aria-labelledby="overtime-title"
+      onCancel={event => { event.preventDefault(); setConfirm(false); }}>
+      <h2 id="overtime-title">{confirm ? "确认强制中断本轮？" : "已面试 60 分钟，接下来怎么安排？"}</h2>
+      <p>{confirm ? "当前未提交的内容将丢失，已提交的回答会保留。" : "暂停时间已扣除。复盘只统计已回答的大题，跳过的题目保留补习建议。"}</p>
+      {error && <p role="alert">{error}</p>}
+      {confirm ? (
+        <div className="overtime-confirm">
+          <button type="button" disabled={busy} onClick={() => setConfirm(false)}>返回选择</button>
+          <button type="button" disabled={busy} className="overtime-stop" onClick={onStop}>确认强制中断</button>
+        </div>
+      ) : (
+        <>
+          <button type="button" disabled={busy} onClick={() => onChoose("all")}>
+            继续答完所有题目<small>继续当前进度，完成第 6 道大题及其追问后结束。</small>
+          </button>
+          <button type="button" disabled={busy} onClick={() => onChoose("current")}>
+            答完当前题<small>{intro ? "提交自我介绍后结束，不再出题。" : "保留当前大题的追问，答完后不再出新题。"}</small>
+          </button>
+          <button type="button" disabled={busy} className="overtime-stop" onClick={() => setConfirm(true)}>
+            强制中断<small>立即结束，未提交的内容不会计入复盘。</small>
+          </button>
+        </>
+      )}
+    </dialog>
+  );
+}
+
 export function RoundScreen(props: RoundScreenProps) {
   return <RoundSession key={props.roundId} {...props} />;
 }
@@ -1595,11 +1638,29 @@ function RoundSession({
 
       {deleteConfirmationPanel}
       {versionNotice}
-      {reminderDue && round.roundKind === "formal" ? (
-        <p className="round-reminder" role="status">
-          本轮已达到 60 分钟。系统会在至少答过 5 道主问题后收尾，你也可以手动结束。
-        </p>
-      ) : null}
+      {reminderDue && round.roundKind === "formal" && !paused && (
+        round.overtimeChoice ? (
+          <p className="round-reminder" role="status">
+            {round.overtimeChoice === "current" ? "答完当前题后结束本轮。" : "继续作答，完成第 6 道大题后结束本轮。"}
+          </p>
+        ) : recordingActive ? (
+          <p className="round-reminder" role="status">已满 60 分钟，停止录音后可选择如何结束本轮。</p>
+        ) : canRespond && currentPrompt && currentPrompt.shownAt !== null && (!busyAction || busyAction.startsWith("overtime:") || busyAction === "finish") ? (
+          <OvertimeDialog
+            key={currentPrompt.id}
+            intro={isIntro}
+            busy={!!busyAction}
+            error={actionError}
+            onStop={finishRound}
+            onChoose={choice => {
+              const key = `overtime:${currentPrompt.id}:${choice}`;
+              void runAction(key, "保存收尾选择", () => chooseOvertime(round.id, {
+                requestId: stableRequestId(key, "overtime"), promptId: currentPrompt.id, choice
+              }));
+            }}
+          />
+        ) : null
+      )}
       {actionErrorNotice}
       {showError && currentPrompt?.shownAt === null ? (
         <section className="notice notice--error" role="alert">

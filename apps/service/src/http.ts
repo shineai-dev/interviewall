@@ -24,6 +24,7 @@ import {
   type ResumeListResponse,
   type ReportState,
   type RoundComparison,
+  type OvertimeRequest,
   type RoundControlRequest,
   type RoundListResponse,
   type SkipRequest,
@@ -1104,7 +1105,7 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
     }
 
     const roundMatch = requestUrl.pathname.match(
-      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/finish|\/route|\/report|\/report\/practice|\/report\/polish|\/report\/scores|\/report\/recommendations|\/retest))?$/
+      /^\/api\/rounds\/([^/]+)(?:\/(prompts)\/([^/]+)\/(show|answer|skip)|(\/advance|\/pause|\/resume|\/overtime|\/finish|\/route|\/report|\/report\/practice|\/report\/polish|\/report\/scores|\/report\/recommendations|\/retest))?$/
     );
     if (roundMatch) {
       const roundId = decodePathSegment(roundMatch[1]!);
@@ -1257,6 +1258,13 @@ export function createApiHandler(context: ApiHandlerContext): ApiHandler {
             context.rounds.resume(roundId, requestBody)
           );
           ensureReportForEndedRound(context, detail);
+          sendJson(response, 200, detail);
+          return true;
+        }
+        if (controlAction === "/overtime") {
+          const detail = withServiceErrors(() =>
+            context.rounds.chooseOvertime(roundId, requestBody as OvertimeRequest)
+          );
           sendJson(response, 200, detail);
           return true;
         }

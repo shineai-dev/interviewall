@@ -11,6 +11,7 @@ import type {
   ModelMessage,
   ResumeVersion,
   RoundAnswer,
+  OvertimeRequest,
   RoundControlRequest,
   RoundDetail,
   RoundGenerationState,
@@ -51,8 +52,7 @@ import type { VoiceDraftStore } from "./transcription.js";
 const GENERATION_LEASE_MS = 120_000;
 const OPENING_GENERATION_MAX_ATTEMPTS = 2;
 const OPENING_GENERATION_RETRY_ERROR = "MODEL_OPENING_RETRY";
-const FORMAL_ROUND_MIN_EFFECTIVE_MS = 60 * 60 * 1_000;
-const FORMAL_ROUND_MIN_MAIN_QUESTIONS = 5;
+const FORMAL_ROUND_MAX_TOPICS = 6;
 
 interface ReceiptRow {
   request_hash: string;
@@ -71,6 +71,7 @@ interface RoundRow {
   route_connection_id: string;
   route_model: string;
   conversation_id: string;
+  overtime_choice: NonNullable<RoundDetail["overtimeChoice"]> | null;
   ignore_history: number;
   status: RoundStatus;
   paused_from_status:
@@ -747,6 +748,7 @@ export class RoundStore {
           route_model,
           conversation_id,
           ignore_history,
+          overtime_choice,
           status,
           paused_from_status,
           current_prompt_id,
@@ -943,7 +945,9 @@ export class RoundStore {
       currentPromptRow.source === "fixed" &&
       currentPromptRow.status === "awaiting" &&
       !answerByPrompt.has(currentPromptRow.id);
+    const trimUnanswered = round.status === "ended" && round.overtime_choice !== null;
     const prompts = promptRows
+      .filter(prompt => !trimUnanswered || prompt.status !== "unanswered")
       .filter(
         (prompt) =>
           !openingPromptPending || prompt.id !== currentPromptRow?.id
@@ -968,7 +972,7 @@ export class RoundStore {
       }
     }
 
-    const topics: RoundTopic[] = topicRows.map((topic) => ({
+    const topics: RoundTopic[] = topicRows.filter(topic => !trimUnanswered || promptsByTopic.has(topic.id)).map((topic) => ({
       id: topic.id,
       ordinal: topic.ordinal,
       title: topic.title,
@@ -1056,6 +1060,7 @@ export class RoundStore {
       id: round.id,
       interviewId: round.interview_id,
       roundKind: round.round_type,
+      overtimeChoice: round.overtime_choice,
       parentRoundId: round.parent_round_id,
       status,
       formalNumber: round.formal_number,
@@ -1385,7 +1390,7 @@ export class RoundStore {
         );
       }
 
-      const parentTopics = this.readTopics(database, parent.id);
+      const parentTopics = this.readDetail(database, parent.id).plan?.topics ?? [];
       const topicById = new Map(parentTopics.map((topic) => [topic.id, topic]));
       const selectedTopics = questionIds.map((topicId) => {
         const topic = topicById.get(topicId);
@@ -2047,7 +2052,7 @@ export class RoundStore {
           this.ownerId
         );
 
-      if (!this.endFormalRoundIfReady(database, roundId, now)) {
+      if (prompt.kind !== "intro" || !this.endFormalRoundIfReady(database, roundId, now)) {
         const stage = prompt.kind === "intro" ? "plan" : "question";
         const topicId = prompt.kind === "intro" ? null : prompt.topic_id;
         database
@@ -2554,6 +2559,38 @@ export class RoundStore {
     return this.readRound(roundId);
   }
 
+  chooseOvertime(roundId: string, input: OvertimeRequest): RoundDetail {
+    assertRequestId(input.requestId);
+    const { choice, promptId, requestId } = input;
+    if (choice !== "all" && choice !== "current") {
+      throw new RoundServiceError(400, "INVALID_ROUND_INPUT", "Invalid overtime choice");
+    }
+    const hash = hashRequest({ roundId, choice, promptId });
+    return this.database.transaction((database) => {
+      const receipt = this.readReceipt(database, "round_overtime", requestId);
+      if (receipt) {
+        this.assertReceiptMatches(receipt, hash);
+        return this.parseReceiptDetail(receipt);
+      }
+      const round = this.requireRound(database, roundId);
+      const now = readClock(this.now);
+      if (round.round_type !== "formal" || round.overtime_choice !== null ||
+          !round.current_prompt_id || round.current_prompt_id !== promptId ||
+          (round.status !== "awaiting_answer" && round.status !== "awaiting_intro") ||
+          round.timing_started_at === null ||
+          !isRoundReminderDue(round.timing_started_at, null, round.paused_total_ms, round.paused_at, now)) {
+        throw new RoundServiceError(409, "ROUND_STATE_CONFLICT", "当前轮次或题目状态已变化，请刷新后重试。");
+      }
+      database.prepare(`
+        UPDATE interview_rounds SET overtime_choice = ?, state_version = state_version + 1, updated_at = ?
+        WHERE id = ? AND owner_id = ?
+      `).run(choice, now, roundId, this.ownerId);
+      const detail = this.readDetail(database, roundId);
+      this.writeReceipt(database, "round_overtime", requestId, hash, detail, now);
+      return detail;
+    });
+  }
+
   finish(roundId: string, input: RoundControlRequest): RoundDetail {
     assertNonEmpty(roundId, "roundId");
     assertRequestId(input.requestId);
@@ -2573,6 +2610,11 @@ export class RoundStore {
       const round = this.requireRound(database, roundId);
       const now = readClock(this.now);
       if (round.status !== "ended") {
+        if (round.round_type === "formal" && round.timing_started_at !== null &&
+            isRoundReminderDue(round.timing_started_at, null, round.paused_total_ms, round.paused_at, now)) {
+          database.prepare("UPDATE interview_rounds SET overtime_choice = 'stop' WHERE id = ? AND owner_id = ?")
+            .run(roundId, this.ownerId);
+        }
         const pausedFor = openPauseOverlapMs(
           round.timing_started_at,
           round.paused_at,
@@ -3406,30 +3448,13 @@ export class RoundStore {
     if (round.round_type !== "formal" || round.timing_started_at === null) {
       return false;
     }
-    const mainQuestionCount = database
-      .prepare(`
-        SELECT COUNT(*) AS value
-        FROM round_prompts AS prompt
-        JOIN round_answers AS answer
-          ON answer.prompt_id = prompt.id
-         AND answer.owner_id = prompt.owner_id
-        WHERE prompt.round_id = ?
-          AND prompt.owner_id = ?
-          AND prompt.kind = 'question'
-          AND prompt.status = 'answered'
-      `)
-      .get(roundId, this.ownerId) as { value: number };
-    const effectiveElapsedMs = roundElapsedMs(
-      round.timing_started_at,
-      round.ended_at,
-      round.paused_total_ms,
-      round.paused_at,
-      now
-    );
-    if (
-      mainQuestionCount.value < FORMAL_ROUND_MIN_MAIN_QUESTIONS ||
-      effectiveElapsedMs < FORMAL_ROUND_MIN_EFFECTIVE_MS
-    ) {
+    // Called only at topic boundaries, after all follow-ups or an explicit skip.
+    const completed = database.prepare(`
+      SELECT COUNT(*) AS value FROM round_prompts
+      WHERE round_id = ? AND owner_id = ? AND kind = 'question'
+        AND status IN ('answered', 'skipped')
+    `).get(roundId, this.ownerId) as { value: number };
+    if (round.overtime_choice !== "current" && completed.value < FORMAL_ROUND_MAX_TOPICS) {
       return false;
     }
 

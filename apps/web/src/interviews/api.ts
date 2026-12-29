@@ -6,6 +6,7 @@ import type {
   DeleteRoundResponse,
   Interview,
   InterviewListResponse,
+  OvertimeRequest,
   RoundControlRequest,
   RoundDetail,
   RoundListResponse,
@@ -162,6 +163,13 @@ export function advanceRound(roundId: string): Promise<RoundDetail> {
     `/api/rounds/${encodeURIComponent(roundId)}/advance`,
     { method: "POST" }
   );
+}
+
+export function chooseOvertime(roundId: string, input: OvertimeRequest): Promise<RoundDetail> {
+  return requestJson<RoundDetail>(`/api/rounds/${encodeURIComponent(roundId)}/overtime`, {
+    body: JSON.stringify(input),
+    method: "POST"
+  });
 }
 
 export function controlRound(

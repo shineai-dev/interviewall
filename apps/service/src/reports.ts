@@ -910,7 +910,9 @@ function normalizeReport(
     return question;
   });
 
-  const plannedTopics = detail.plan?.topics.length ?? null;
+  const plannedTopics = detail.overtimeChoice
+    ? detail.plan?.topics.filter(topic => topic.status === "answered").length ?? 0
+    : detail.plan?.topics.length ?? null;
 
   return {
     id: reportId,

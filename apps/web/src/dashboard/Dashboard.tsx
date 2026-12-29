@@ -171,6 +171,10 @@ function questionProgress(round: RoundDetail): {
   total: number;
 } {
   const topics = round.plan?.topics;
+  if (round.status === "ended" && round.overtimeChoice) {
+    const answered = topics?.filter(topic => topic.status === "answered").length ?? 0;
+    return { done: answered, total: answered };
+  }
   if (topics && topics.length > 0) {
     return {
       done: topics.filter(

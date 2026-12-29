@@ -272,7 +272,7 @@ export function InterviewCreate({
         ) : null}
 
         <p className="setup-note">
-          先做自我介绍，再逐题作答。正式轮至少进行 60 分钟并完成 5 道主问题后才会自动收尾。你也可以手动提前结束。
+          先做自我介绍，再逐题作答。正式轮最多 6 道大题，满 60 分钟可选择继续、答完当前题或立即结束。你也可以手动提前结束。
         </p>
         {errorMessage ? (
           <p className="notice notice--error" role="alert">{errorMessage}</p>

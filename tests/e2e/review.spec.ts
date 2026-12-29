@@ -1,3 +1,6 @@
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { resolveE2eDataDirectory } from "./data-directory.mjs";
 import { expect, test } from "@playwright/test";
 
 import { confirmRoundAction } from "./round-actions.js";
@@ -752,3 +755,58 @@ test("recovers automatically after one transient report poll failure", async ({
   });
   expect(failedPolls).toBe(1);
 });
+
+for (const choice of ["all", "current", "stop"] as const) {
+  test(`overtime decision: ${choice}`, async ({ page, request }) => {
+    await configureRoute(request);
+    await request.post(`${baseURL}/api/resumes`, {
+      data: { markdown: "# 合成候选人\n\n- 容量治理", name: "时长验收", requestId: `overtime-${choice}` }
+    });
+    await page.goto(`${baseURL}/#/resumes`);
+    await page.getByRole("button", { name: "开始模拟" }).click();
+    await page.getByLabel("目标岗位").fill("时长验收 SRE");
+    await page.getByRole("button", { name: "开始面试" }).click();
+    await page.getByLabel("回答").fill("我负责交易系统稳定性。");
+    await page.getByRole("button", { name: "提交回答" }).click();
+    await expect(page.getByTestId("interview-question")).toContainText("容量治理");
+    await page.getByLabel("回答").fill("定位时我先看最近一次变更，再核对错误率和延迟。");
+    await page.getByRole("button", { name: "提交回答" }).click();
+    await expect(page.getByTestId("interview-question")).toContainText("验证结果");
+
+    // Advance only this synthetic round, leaving the shared fixture clock untouched.
+    const id = decodeURIComponent(new URL(page.url()).hash.split("/")[2]!);
+    const db = new DatabaseSync(join(resolveE2eDataDirectory().path, "interviewall.sqlite"));
+    try {
+      expect(db.prepare("UPDATE interview_rounds SET timing_started_at = timing_started_at - 3600000 WHERE id = ?")
+        .run(id).changes).toBe(1);
+    } finally {
+      db.close();
+    }
+    await page.reload();
+    const dialog = page.getByRole("dialog", { name: /已面试 60 分钟/ });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: /^强制中断/ }).click();
+    await page.getByRole("button", { name: "返回选择" }).click();
+    await expect(dialog).toBeVisible();
+    if (choice === "stop") {
+      await dialog.getByRole("button", { name: /^强制中断/ }).click();
+      await page.getByRole("button", { name: "确认强制中断" }).click();
+    } else {
+      await dialog.getByRole("button", { name: choice === "all" ? /^继续答完/ : /^答完当前题/ }).click();
+      await expect(dialog).toHaveCount(0);
+      await page.reload();
+      await expect(page.getByTestId("interview-question")).toContainText("验证结果");
+      await expect(dialog).toHaveCount(0);
+      await page.getByLabel("回答").fill("我用恢复指标连续观察十分钟，并用回滚验证边界。");
+      await page.getByRole("button", { name: "提交回答" }).click();
+      if (choice === "all") {
+        await expect(page.getByTestId("interview-question")).toContainText("故障处置");
+        return;
+      }
+    }
+    await expect(page.getByRole("heading", { name: "本轮复盘" })).toBeVisible();
+    const detail = await (await request.get(`${baseURL}/api/rounds/${id}`)).json();
+    expect(detail.plan.topics).toHaveLength(1);
+    expect(detail.answers).toHaveLength(choice === "stop" ? 2 : 3);
+  });
+}

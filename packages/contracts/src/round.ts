@@ -39,6 +39,12 @@ export interface SkipRequest {
   requestId: string;
 }
 
+export interface OvertimeRequest {
+  requestId: string;
+  promptId: string;
+  choice: "current" | "all";
+}
+
 export interface RoundControlRequest {
   requestId: string;
 }
@@ -151,6 +157,7 @@ export interface RoundRouteChange {
 }
 
 export interface RoundDetail {
+  overtimeChoice?: OvertimeRequest["choice"] | "stop" | null;
   id: string;
   interviewId: string;
   roundKind: "formal" | "retest";

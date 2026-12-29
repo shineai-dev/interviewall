@@ -899,38 +899,85 @@ describe("interviews and recoverable rounds", () => {
     expect(round.plan?.topics).toHaveLength(6);
   });
 
-  it("ends a formal round at 60 effective minutes after five main answers", async () => {
+  it.each([false, true])("ends after the sixth topic including follow-ups, overtime=%s", async (overtime) => {
     const clock = { value: 1_000 };
-    const model = new FormalCompletionModel({ topicCount: 1 });
     const { port, round: started } = await startFormalCompletionRound(
-      model,
-      clock
+      new FormalCompletionModel({ topicCount: 6, followUpsPerTopic: 1 }), clock
     );
     let round = started;
-
-    for (let index = 1; index <= 4; index += 1) {
-      clock.value += 10_000;
-      round = await answerAndRead(
-        port,
-        round,
-        `第 ${index} 道主问题的合成回答。`
-      );
+    if (overtime) {
+      clock.value += 3_600_000;
+      const choice = await callJson<RoundDetail>(port, {
+        path: `/api/rounds/${round.id}/overtime`,
+        body: { choice: "all", promptId: round.currentPrompt!.id, requestId: nextRequestId("all") }
+      });
+      expect(choice.status).toBe(200);
+      expect((await readRound(port, round.id)).overtimeChoice).toBe("all");
     }
-    clock.value = 3_602_000;
-    round = await answerAndRead(
-      port,
-      round,
-      "第 5 道主问题的合成回答。"
-    );
-
+    for (let i = 1; i <= 6; i++) {
+      round = await answerAndRead(port, round, `第 ${i} 道主问题回答`);
+      expect(round.currentPrompt?.kind).toBe("follow_up");
+      round = await answerAndRead(port, round, `第 ${i} 道追问回答`);
+    }
     expect(round.status).toBe("ended");
-    expect(round.currentPrompt).toBeNull();
-    expect(round.timing.roundElapsedMs).toBeGreaterThanOrEqual(3_600_000);
-    expect(
-      round.prompts.filter(
-        (prompt) => prompt.kind === "question" && prompt.status === "answered"
-      )
-    ).toHaveLength(5);
+    expect(round.plan?.topics).toHaveLength(6);
+  });
+
+  it("finishes only the current topic after the hour and drops untouched topics", async () => {
+    const clock = { value: 1_000 };
+    const { port, round } = await startFormalCompletionRound(
+      new FormalCompletionModel({ topicCount: 6, followUpsPerTopic: 1 }), clock
+    );
+    const choose = () => callJson<RoundDetail>(port, {
+      path: `/api/rounds/${round.id}/overtime`,
+      body: { choice: "current", promptId: round.currentPrompt!.id, requestId: "current-1" }
+    });
+    expect((await choose()).status).toBe(409);
+    clock.value += 3_600_000;
+    expect((await choose()).data.overtimeChoice).toBe("current");
+    expect((await choose()).status).toBe(200);
+    const follow = await answerAndRead(port, round, "合成回答");
+    expect(follow.currentPrompt?.kind).toBe("follow_up");
+    const ended = await answerAndRead(port, follow, "合成追问回答");
+    expect(ended.status).toBe("ended");
+    expect(ended.plan?.topics).toHaveLength(1);
+    expect(ended.answers).toHaveLength(3);
+  });
+
+  it.each([0, 1])("interrupts with only submitted answers and excludes pending prompts, follow-ups=%i", async (followUpsPerTopic) => {
+    const clock = { value: 1_000 };
+    const { port, round } = await startFormalCompletionRound(
+      new FormalCompletionModel({ topicCount: 6, followUpsPerTopic }), clock
+    );
+    const next = await answerAndRead(port, round, "合成回答");
+    await showCurrentPrompt(port, next);
+    clock.value += 3_600_000;
+    const ended = await callJson<RoundDetail>(port, {
+      path: `/api/rounds/${round.id}/finish`, body: { requestId: nextRequestId("interrupt") }
+    });
+    expect(ended.data.plan?.topics).toHaveLength(1);
+    expect(ended.data.prompts).toHaveLength(2);
+    const report = await callJson<{ report: { summary: { coverage: { plannedTopics: number } } } }>(port, {
+      path: `/api/rounds/${round.id}/report`, body: { requestId: nextRequestId("report") }
+    });
+    expect(report.data.report.summary.coverage.plannedTopics).toBe(1);
+  });
+
+  it.each([false, true])("keeps zero scored topics on interruption, explicit skip=%s", async (skip) => {
+    const clock = { value: 1_000 };
+    const { port, round } = await startFormalCompletionRound(
+      new FormalCompletionModel({ topicCount: 6 }), clock
+    );
+    if (skip) await skipAndRead(port, round);
+    clock.value += 3_600_000;
+    const ended = await callJson<RoundDetail>(port, {
+      path: `/api/rounds/${round.id}/finish`, body: { requestId: nextRequestId("interrupt") }
+    });
+    expect(ended.data.plan?.topics).toHaveLength(skip ? 1 : 0);
+    const report = await callJson<{ report: { summary: { coverage: { plannedTopics: number } } } }>(port, {
+      path: `/api/rounds/${round.id}/report`, body: { requestId: nextRequestId("report") }
+    });
+    expect(report.data.report?.summary.coverage).toMatchObject({ scoredQuestions: 0, plannedTopics: 0, ratio: null });
   });
 
   it("does not count a skipped main question toward automatic completion", async () => {
@@ -999,7 +1046,7 @@ describe("interviews and recoverable rounds", () => {
     ).toHaveLength(1);
   });
 
-  it("excludes paused time from automatic formal completion", async () => {
+  it("excludes paused time from the overtime reminder", async () => {
     const clock = { value: 1_000 };
     const model = new FormalCompletionModel({ topicCount: 1 });
     const { port, round: started } = await startFormalCompletionRound(
@@ -1025,6 +1072,7 @@ describe("interviews and recoverable rounds", () => {
     expect(resumed.status).toBe(200);
 
     let round = resumed.data;
+    expect(round.timing.reminderDue).toBe(false);
     for (let index = 1; index <= 5; index += 1) {
       round = await answerAndRead(
         port,
@@ -1088,7 +1136,7 @@ describe("interviews and recoverable rounds", () => {
     ).toHaveLength(3);
   });
 
-  it("restores and retests a formal round with more than six topics", async () => {
+  it("restores and retests a formal round with six topics including two skips", async () => {
     const clock = { value: 1_000 };
     const dataDir = await createWorkspace();
     const firstModel = new FormalCompletionModel({ topicCount: 2 });
@@ -1101,7 +1149,7 @@ describe("interviews and recoverable rounds", () => {
     clock.value = 3_602_000;
     round = await skipAndRead(first.port, round);
 
-    for (let index = 1; index <= 5; index += 1) {
+    for (let index = 1; index <= 4; index += 1) {
       round = await answerAndRead(
         first.port,
         round,
@@ -1110,8 +1158,8 @@ describe("interviews and recoverable rounds", () => {
     }
 
     expect(round.status).toBe("ended");
-    expect(round.plan?.topics).toHaveLength(7);
-    const expandedTopic = round.plan?.topics[6];
+    expect(round.plan?.topics).toHaveLength(6);
+    const expandedTopic = round.plan?.topics[5];
     expect(expandedTopic).toBeDefined();
     const report = await callJson<{
       report?: { questions: Array<{ topicId: string }> };
@@ -1124,8 +1172,8 @@ describe("interviews and recoverable rounds", () => {
     });
     expect(report.status).toBe(200);
     expect(report.data.status, JSON.stringify(report.data)).toBe("ready");
-    expect(report.data.report?.questions).toHaveLength(7);
-    expect(report.data.report?.questions[6]?.topicId).toBe(
+    expect(report.data.report?.questions).toHaveLength(6);
+    expect(report.data.report?.questions[5]?.topicId).toBe(
       expandedTopic!.id
     );
     await stopWorkspace(first.server);
@@ -1137,8 +1185,8 @@ describe("interviews and recoverable rounds", () => {
     });
     const secondPort = Number(new URL(second.origin).port);
     const recovered = await readRound(secondPort, round.id);
-    expect(recovered.plan?.topics).toHaveLength(7);
-    expect(recovered.plan?.topics[6]?.id).toBe(expandedTopic!.id);
+    expect(recovered.plan?.topics).toHaveLength(6);
+    expect(recovered.plan?.topics[5]?.id).toBe(expandedTopic!.id);
 
     const retest = await callJson<RoundDetail>(secondPort, {
       path: `/api/rounds/${recovered.id}/retest`,

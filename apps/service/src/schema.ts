@@ -1289,6 +1289,14 @@ const migrations: Migration[] = [
         CREATE INDEX practice_by_answer ON answer_practice(owner_id, round_id, answer_id, id);
       `);
     }
+  },
+  {
+    version: 19,
+    name: "round_overtime_choice",
+    apply(database) {
+      database.exec(`ALTER TABLE interview_rounds ADD COLUMN overtime_choice TEXT
+        CHECK(overtime_choice IN ('all', 'current', 'stop'))`);
+    }
   }
 ];
 

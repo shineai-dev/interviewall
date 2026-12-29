@@ -139,7 +139,7 @@ $env:INTERVIEWALL_FFMPEG_PATH = Join-Path $env:LOCALAPPDATA "Programs\ffmpeg\bin
 
 ## Review, scoring, and practice
 
-Formal rounds have a self-introduction followed by main questions and follow-ups. Completion requires at least 60 minutes of effective interview time and at least five main questions. The self-introduction and follow-ups do not count toward the five-question threshold. Targeted retakes focus on selected questions and do not create new formal round numbers.
+Formal rounds have a self-introduction followed by main questions and follow-ups. A round ends after six main questions and their follow-ups. At 60 active minutes, choose to finish all questions, finish the current topic, or stop immediately. Only answered topics count toward the final score. Targeted retakes focus on selected questions and do not create new formal round numbers.
 
 Reviews use a percentage display over the five-level rubric. A single answer is scored from the applicable dimensions that have verifiable evidence. A main question averages its answered prompts and follow-ups. A round averages scored main questions with equal weight. Skipped and unanswered items receive no score, and an unverifiable answer does not inherit its question's overall score. Existing reports keep their stored scores and can be rescored with the original evaluation model.
 
