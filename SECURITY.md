@@ -22,6 +22,10 @@ InterviewAll is designed as a single-user, local-workspace application.
 - Call diagnostics store metadata about model and speech requests. They omit prompts, response bodies, recordings, keys, and raw exceptions.
 - Resumes, answers, reports, settings, speech drafts, and diagnostic metadata remain in the chosen workspace directory. Protect that directory with appropriate operating-system account and disk controls.
 
+## Optional LAN bridge
+
+`npm run lan` exposes the full workspace on one private IPv4 address, port 4186. It requires HTTPS with a temporary self-signed certificate and a per-launch Basic authentication password. Verify the fingerprint on the host before signing in. Protect the plaintext credentials file in `%LOCALAPPDATA%`, never share it, and stop the bridge when finished. Use only trusted devices on a trusted subnet. The bridge does not create separate user accounts. See [LAN setup](docs/guide.md#lan).
+
 ## Operational Guidance
 
 - Do not expose the loopback service through a router, reverse proxy, tunnel, or shared network interface unless the bridge deliberately provides authentication and transport security.

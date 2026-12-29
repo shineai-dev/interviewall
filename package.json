@@ -16,6 +16,7 @@
     "build:web": "npm run build:contracts && vite build",
     "desktop": "npm run build && electron .",
     "desktop:start": "electron .",
+    "lan": "node scripts/lan.mjs",
     "serve": "npm run build && node dist/service/apps/service/src/cli.js",
     "test": "vitest run",
     "test:desktop": "vitest run tests/desktop.test.ts",

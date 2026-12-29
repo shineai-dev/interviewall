@@ -49,6 +49,8 @@ npm run serve
 
 该命令会先构建本地服务、Web 界面和桌面入口，再在 [http://127.0.0.1:4185](http://127.0.0.1:4185) 启动服务。使用 Microsoft Edge 打开这个地址即可。
 
+可选的[局域网 HTTPS 访问](docs/guide.zh-CN.md#lan)需要保留主服务，并在可信私有网络中另开 PowerShell 终端运行 `npm run lan`。
+
 启动桌面版：
 
 ```powershell
@@ -70,6 +72,7 @@ Electron 已经提供服务时，可以直接用 Edge 打开同一个回环地�
 | 命令 | 作用 |
 | --- | --- |
 | `npm run serve` | 构建全部目标并启动本地服务 |
+| `npm run lan` | 在 4186 端口启动带认证的 HTTPS 局域网代理 |
 | `npm run desktop` | 构建全部目标并启动 Electron |
 | `npm run desktop:start` | 使用已有构建产物启动 Electron |
 | `npm run build` | 构建本地服务、Web 与桌面入口 |

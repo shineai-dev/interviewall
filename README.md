@@ -49,6 +49,8 @@ npm run serve
 
 This builds the service, web interface, and desktop entry, then starts the local service at [http://127.0.0.1:4185](http://127.0.0.1:4185). Open that address in Microsoft Edge.
 
+For [optional HTTPS access from another device](docs/guide.md#lan), keep the service running and use `npm run lan` in a second PowerShell terminal on a trusted private network.
+
 Start the desktop edition:
 
 ```powershell
@@ -70,6 +72,7 @@ When Electron already provides the service, Edge can open the same loopback addr
 | Command | Purpose |
 | --- | --- |
 | `npm run serve` | Build all targets and run the local service |
+| `npm run lan` | Start the optional authenticated HTTPS bridge on port 4186 |
 | `npm run desktop` | Build all targets and launch Electron |
 | `npm run desktop:start` | Launch Electron from existing build output |
 | `npm run build` | Build service, web, and desktop targets |

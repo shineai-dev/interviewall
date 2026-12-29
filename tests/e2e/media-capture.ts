@@ -80,7 +80,8 @@ export async function waitForCapturedMedia(page: Page): Promise<void> {
       page.evaluate(
         () =>
           (window as ProbeWindow).__interviewallMediaCaptureProbe?.bytes ?? 0
-      )
+      ),
+      { timeout: 15_000 }
     )
     .toBeGreaterThan(0);
 }

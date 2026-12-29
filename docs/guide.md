@@ -25,6 +25,20 @@ Open the [local dashboard](http://127.0.0.1:4185) and keep the terminal running.
 
 ![Find your way around](images/home.png)
 
+<a id="lan"></a>
+
+### Optional access from another device
+
+The core service listens only on loopback. The optional bridge requires Windows, PowerShell 7.2 or later (`pwsh`), and a trusted private IPv4 network. Use your own devices only. An authenticated client has access to the entire workspace, including resumes, interviews, deletion and model calls.
+
+1. Leave `npm run serve` running. In a second PowerShell terminal at the repository root, run `npm run lan`. If you changed the service port, set the same `INTERVIEWALL_PORT` in that terminal first.
+2. The bridge selects a single eligible private IPv4 address. If several exist, check the adapter name with `Get-NetIPConfiguration` and specify it explicitly, for example `npm run lan -- "Wi-Fi"`.
+3. On the host, open `notepad "$env:LOCALAPPDATA\InterviewAll-LAN.txt"` for the HTTPS URL, username, random password and SHA-256 certificate fingerprint. Keep this file and its contents private.
+4. Open the URL on a device on the same subnet. The certificate is self-signed. Compare its fingerprint in the browser with the one on the host before entering credentials. Stop if you cannot verify it or it differs. Some devices may restrict microphone access.
+5. Press Ctrl+C in the second terminal to stop the bridge. The core service keeps running. Each launch rotates the password and certificate. The local credentials file remains until overwritten or removed.
+
+Never forward port 4186 to the Internet. For connection problems check the selected adapter, subnet, private-network firewall rules and Wi-Fi client isolation. Keep the firewall enabled. If the port is busy, check for an existing bridge. Restart the bridge after switching workspaces.
+
 <a id="step-3"></a>
 
 ## 3. Configure models and speech

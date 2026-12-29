@@ -26,6 +26,8 @@ Run `npm ci` at the repository root. The standard build, test and typecheck comm
 4. Electron resolves the configured workspace and calls `/api/health` at the configured origin. A matching service is reused. Otherwise Electron starts the compiled service with `ELECTRON_RUN_AS_NODE=1`, waits for its IPC ready message and health check, and treats it as owned.
 5. Closing Electron stops an owned service. A separately started service continues running.
 
+The optional `scripts/lan.mjs` process binds one private IPv4 address on port 4186. It verifies the selected subnet, HTTPS authority, browser origin and per-launch credentials, then forwards requests to the loopback service with the workspace ID from its initial health check. Credentials and cookies stay out of the upstream request.
+
 The default origin is `http://127.0.0.1:4185`. `INTERVIEWALL_DATA_DIR` and `INTERVIEWALL_ORIGIN` select a workspace and service address for both entry points. `INTERVIEWALL_PORT` selects the port for a directly started service.
 
 ## Request and Security Boundaries
