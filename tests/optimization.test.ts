@@ -1306,7 +1306,7 @@ describe("resume optimization drafts", () => {
       expect(observedLive.data.status).toBe("generating");
       expect(secondModel.resumeAttempts).toBe(0);
 
-      clock += 130_000;
+      clock += 160_000;
       const expired = await callJson<OptimizationDraft>(
         second,
         "GET",

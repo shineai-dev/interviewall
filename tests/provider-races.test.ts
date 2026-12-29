@@ -168,7 +168,7 @@ describe("provider deadline resources", () => {
   });
 
   it.each([
-    { name: "outer check", timeout: 90_000 },
+    { name: "outer check", timeout: 150_000 },
     { name: "SDK discovery", timeout: 5_000 }
   ])("closes a real model-list request at the $name deadline", async ({ timeout }) => {
     const requested = gate();
@@ -240,7 +240,7 @@ describe("provider deadline resources", () => {
           });
         }
 
-        const triggerDeadline = controlDeadline(90_000);
+        const triggerDeadline = controlDeadline(150_000);
         const checked = gateway.checkConnection("api", api.defaultModel);
         await setModelsStarted.promise;
         (await triggerDeadline)();

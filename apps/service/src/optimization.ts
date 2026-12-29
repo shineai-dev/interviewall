@@ -1,3 +1,4 @@
+import { GENERATION_LEASE_MS } from "./model-deadlines.js";
 import { generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -24,7 +25,6 @@ import {
   type ResumeStore
 } from "./resumes.js";
 
-const OPTIMIZATION_LEASE_MS = 120_000;
 
 interface OptimizationDraftRow {
   id: string;
@@ -1129,7 +1129,7 @@ export class OptimizationStore {
         .run(
           token,
           this.instanceId,
-          now + OPTIMIZATION_LEASE_MS,
+          now + GENERATION_LEASE_MS,
           now,
           draftId,
           this.ownerId

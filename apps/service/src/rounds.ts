@@ -1,3 +1,4 @@
+import { GENERATION_LEASE_MS } from "./model-deadlines.js";
 import { CallLog, generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -49,7 +50,6 @@ import {
 } from "./timing.js";
 import type { VoiceDraftStore } from "./transcription.js";
 
-const GENERATION_LEASE_MS = 120_000;
 const OPENING_GENERATION_MAX_ATTEMPTS = 2;
 const OPENING_GENERATION_RETRY_ERROR = "MODEL_OPENING_RETRY";
 const FORMAL_ROUND_MAX_TOPICS = 6;

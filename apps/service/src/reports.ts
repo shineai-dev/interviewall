@@ -1,6 +1,6 @@
 import { parsePracticeResult, practiceInput, practiceMessages } from "./answer-practice.js";
 import { summarizeTextSpeechEstimates } from "@interviewall/contracts/speech-estimate";
-import { generationFailure } from "./diagnostics.js";
+import { describeFailure, generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
@@ -1384,6 +1384,14 @@ export class ReportStore {
           ]
         }, signal);
         return parseObject(raw);
+      } catch (error) {
+        const failure = describeFailure(error);
+        if (failure.errorCode === "TIMEOUT") {
+          const stage = scoring ? "补评分" : task === "answer_analysis" ? "回答分析" : "生成推荐回答";
+          throw new ReportServiceError(502, scoring ? "SCORING_FAILED" : "RECOMMENDATION_FAILED",
+            stage + "超时。" + failure.message);
+        }
+        throw error;
       } finally {
         await this.modelGateway.deleteSession?.(conversationId).catch(() => undefined);
       }

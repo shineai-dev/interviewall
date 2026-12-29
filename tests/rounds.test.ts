@@ -1952,7 +1952,7 @@ describe("interviews and recoverable rounds", () => {
     });
     const secondPort = Number(new URL(second.origin).port);
     try {
-      clock.value = 120_999;
+      clock.value = 150_999;
       const beforeExpiry = await callJson<RoundDetail>(secondPort, {
         method: "POST",
         path: `/api/rounds/${round.id}/advance`
@@ -1961,7 +1961,7 @@ describe("interviews and recoverable rounds", () => {
       expect(beforeExpiry.data.generation.status).toBe("in_flight");
       expect(modelB.calls).toHaveLength(0);
 
-      clock.value = 121_001;
+      clock.value = 151_001;
       const reclaimed = await callJson<RoundDetail>(secondPort, {
         method: "POST",
         path: `/api/rounds/${round.id}/advance`
@@ -2003,7 +2003,7 @@ describe("interviews and recoverable rounds", () => {
     });
     const secondPort = Number(new URL(second.origin).port);
     try {
-      clock.value = 120_999;
+      clock.value = 150_999;
       const beforeExpiry = await readRound(secondPort, round.id);
       expect(beforeExpiry.status).toBe("generating");
       expect(beforeExpiry.generation.status).toBe("in_flight");
@@ -2021,7 +2021,7 @@ describe("interviews and recoverable rounds", () => {
       });
       expect(liveSwitch.status).toBe(409);
 
-      clock.value = 121_001;
+      clock.value = 151_001;
       const expired = await readRound(secondPort, round.id);
       expect(expired.status).toBe("needs_retry");
       expect(expired.generation.status).toBe("in_flight");

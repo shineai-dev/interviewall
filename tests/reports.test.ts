@@ -1,3 +1,4 @@
+import { ModelDeadlineError } from "../apps/service/src/model-deadlines.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -866,6 +867,12 @@ describe("round reports", () => {
     const { topicId, answerId } = report!.questions[0];
     const generate = () => callJson(workspace, "POST",
       "/api/rounds/" + round.id + "/report/recommendations", { topicId });
+    model.reportResolver = () => { throw new ModelDeadlineError(300_000); };
+    const timeout = await generate();
+    expect(timeout.status).toBe(502);
+    expect(timeout.data).toMatchObject({
+      error: { message: expect.stringMatching(/回答分析超时.*300 秒/) }
+    });
     model.reportResolver = () => ({
       analyses: { [answerId]: { strengths: ["先查变更"], improvements: [], gaps: ["验证恢复指标"] } }
     });
@@ -873,7 +880,7 @@ describe("round reports", () => {
     expect((await readReport(workspace, round.id)).report!.questions[0].prompts[0].analysis.gaps).toEqual(["验证恢复指标"]);
     model.reportResolver = () => ({ recommendations: { [answerId]: text } });
     expect((await generate()).status).toBe(200);
-    expect(model.reportCalls).toBe(4);
+    expect(model.reportCalls).toBe(5);
     expect(JSON.parse(model.calls.at(-1)!.messages[1]!.content).prompts[0]).toMatchObject({
       answerText: firstAnswerText, analysis: { gaps: ["验证恢复指标"] }
     });

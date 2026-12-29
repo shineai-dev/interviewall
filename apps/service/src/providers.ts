@@ -1,5 +1,5 @@
 import { describeFailure, type CallLog } from "./diagnostics.js";
-import { ModelDeadlineError, REPORT_TIMEOUT_MS } from "./model-deadlines.js";
+import { ModelDeadlineError, MODEL_TIMEOUT_MS, REPORT_TIMEOUT_MS } from "./model-deadlines.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
@@ -34,7 +34,6 @@ const MAX_MODELS = 200;
 const MAX_MODEL_LENGTH = 240;
 const MAX_NAME_LENGTH = 120;
 const AUTO_MODEL_ID = "auto";
-const PROVIDER_TIMEOUT_MS = 85_000;
 const SQLITE_BUSY = 5;
 const PROVIDER_KINDS = new Set<ProviderKind>([
   "api",
@@ -989,18 +988,18 @@ export class ProviderGateway implements ModelGateway {
     this.#log = options.log;
     this.#settings = options.settings;
     this.#dataDir = options.dataDir;
-    this.#timeoutMs = options.timeoutMs ?? PROVIDER_TIMEOUT_MS;
+    this.#timeoutMs = options.timeoutMs ?? MODEL_TIMEOUT_MS;
     this.#reportTimeoutMs = options.timeoutMs ?? REPORT_TIMEOUT_MS;
     this.#newId = options.newId ?? randomUUID;
     if (
       !Number.isInteger(this.#timeoutMs) ||
       this.#timeoutMs < 1 ||
-      this.#timeoutMs > 90_000
+      this.#timeoutMs > MODEL_TIMEOUT_MS
     ) {
       throw new ProviderSettingsError(
         500,
         "INVALID_PROVIDER_TIMEOUT",
-        "Provider timeout must be between 1 and 90000 milliseconds"
+        `Provider timeout must be between 1 and ${MODEL_TIMEOUT_MS} milliseconds`
       );
     }
     this.#transport = new PassageTransport({
@@ -1098,7 +1097,7 @@ export class ProviderGateway implements ModelGateway {
     const checkController = new AbortController();
     const checkTimeout = setTimeout(
       () => checkController.abort(new Error("PROVIDER_CHECK_TIMEOUT")),
-      90_000
+      MODEL_TIMEOUT_MS + 30_000
     );
     checkTimeout.unref();
     const signal = checkController.signal;

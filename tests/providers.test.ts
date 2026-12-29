@@ -1410,7 +1410,20 @@ describe("model transport integration", () => {
     }
   });
 
-  it.each(["report", "polish", "question"] as const)("uses the correct CodeBuddy deadline for %s", async purpose => {
+  it("extends interactive and report deadlines together without shortening reports", async () => {
+    const { modelDeadlines } = await import("../apps/service/src/model-deadlines.js");
+    expect(modelDeadlines(undefined)).toMatchObject({ interactive: 120_000, report: 300_000 });
+    expect(modelDeadlines("180")).toMatchObject({ interactive: 180_000, report: 300_000 });
+    expect(modelDeadlines("600")).toEqual({
+      interactive: 600_000, report: 600_000, agent: 615_000,
+      generationLease: 630_000, reportLease: 630_000
+    });
+    for (const invalid of ["45", "120.5", "oops", "1801"]) {
+      expect(() => modelDeadlines(invalid)).toThrow(/INTERVIEWALL_MODEL_TIMEOUT_SECONDS/);
+    }
+  });
+
+  it.each(["report", "polish", "practice", "question", "resume"] as const)("uses the correct CodeBuddy deadline for %s", async purpose => {
     const dataDir = await createWorkspace();
     const settings = await openProviderSettings({ dataDir, vault: new MemoryCredentialVault() });
     await settings.saveConnection("slow-report", {
@@ -1428,11 +1441,11 @@ describe("model transport integration", () => {
         requestId: purpose + ":1", route: {connectionId: "slow-report", model: "fixture-agent"}
       }, new AbortController().signal);
       const delays = timers.mock.calls.map(call => call[1]);
-      expect(delays).toContain(purpose === "question" ? 85_000 : 300_000);
-      if (purpose !== "question") {
+      expect(delays).toContain(["question", "resume"].includes(purpose) ? 120_000 : 300_000);
+      if (!["question", "resume"].includes(purpose)) {
         expect(delays).toContain(315_000);
         expect(delays).not.toContain(90_000);
-        expect(delays).not.toContain(85_000);
+        expect(delays).not.toContain(120_000);
       }
     } finally {
       timers.mockRestore();
