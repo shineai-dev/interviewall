@@ -154,7 +154,7 @@ test("reviews raw answers with exact evidence and starts a selected retest", asy
   await page.getByRole("tab", {name:"回答打磨"}).click();
   await expect(page.getByRole("region",{name:"原始回答"})).toContainText("八年合成交易系统");
   await page.getByRole("button",{name:"开始打磨"}).click();
-  await expect(page.getByLabel("打磨版本内容")).toHaveValue("我会先检查变更记录。");
+  await expect(page.getByLabel("打磨版本内容")).toHaveValue("八年合成交易系统 SRE 经验，主导容量治理和故障演练。");
   await page.getByRole("tab", {name:"容量治理"}).click();
   await expect(
     page.getByRole("article", { name: "容量治理" })
@@ -634,7 +634,7 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await page.getByRole("button", { name: "开始打磨" }).click();
   await expect(page.getByText("恢复指标观察多久？").first()).toBeVisible();
   const editor = page.getByLabel("打磨版本内容");
-  const reply = page.getByLabel("补充说明或修改要求");
+  const reply = page.getByLabel("向教练提问");
   await expect(editor).toHaveValue("我会先核对最近变更，再用错误率验证恢复情况。");
   await page.route("**/speech/transcribe", route => route.fulfill({
     json: {text:"错误率连续观察十分钟"}
@@ -645,24 +645,33 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await expect(stop.locator(".polish-voice__timer")).toHaveText(/00:0[1-9]/);
   await stop.click();
   await expect(reply).toHaveValue(/错误率连续观察十分钟/);
-  await reply.fill("对比错误率，连续观察十分钟");
+  await reply.fill("观察窗口如何确定？");
   await page.getByRole("button", {name:"追问 1"}).click();
   await expect(original).toBeVisible();
   await expect(original).toHaveText("我用恢复指标连续观察十分钟，并用回滚验证边界。");
   await expect(editor).toHaveCount(0);
   await page.getByRole("button", {name:"主问题",exact:true}).click();
-  await expect(reply).toHaveValue("对比错误率，连续观察十分钟");
-  await page.getByRole("button", {name:"发送补充/要求"}).click();
-  await expect(editor).toHaveValue(/再观察十分钟确认恢复/);
+  await expect(reply).toHaveValue("观察窗口如何确定？");
+  const myDraft = "我会对照变更前后的错误率，再观察十分钟确认恢复。";
+  await editor.fill(myDraft);
+  await page.getByRole("button", {name:"发送问题"}).click();
+  await expect(page.getByText("观察窗口需要覆盖完整的流量波动周期。")).toBeVisible();
+  await expect(editor).toHaveValue(myDraft);
+  await expect(reply).toHaveValue("");
+  await expect(page.getByRole("button", {name:"选择版本 V2"})).toHaveCount(0);
+  await expect(page.getByText("恢复指标观察多久？")).toBeVisible();
+  await page.getByRole("button", {name:"保存修改"}).click();
+  await expect(page.getByRole("button", {name:"选择版本 V2"})).toBeVisible();
   await expect(page.locator(".answer-polish .diff-panel")).toContainText("核对最近变更");
   const panel = page.locator(".answer-polish");
   const coach = panel.getByRole("tab", {name:"教练",exact:true});
   const analysis = panel.getByRole("tab", {name:"回答分析"});
   await expect(coach).toHaveAttribute("aria-selected", "true");
   await expect(panel.getByText("先确认你的恢复验证方法。")).toHaveCount(0);
-  await expect(panel.getByText("对比错误率，连续观察十分钟")).toBeVisible();
+  await expect(panel.getByText("观察窗口如何确定？")).toHaveCount(0);
   await reply.fill("V2 草稿");
   await analysis.click();
+  await panel.getByRole("button", {name:"分析此版本"}).click();
   await expect(panel.getByText("验证时长清楚")).toBeVisible();
   await expect(panel.getByText("补充结果")).toBeVisible();
   await coach.click();
@@ -678,7 +687,7 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await page.getByRole("button", {name:"选择版本 V1"}).click();
   await expect(editor).toHaveValue("我会先核对最近变更，再用错误率验证恢复情况。");
   await expect(panel.getByText("恢复指标观察多久？")).toBeVisible();
-  await expect(panel.getByText("对比错误率，连续观察十分钟")).toHaveCount(0);
+  await expect(panel.getByText("观察窗口如何确定？")).toBeVisible();
   await expect(reply).toHaveValue("");
   await analysis.click();
   await expect(panel.getByText("定位变更清楚")).toBeVisible();

@@ -54,15 +54,17 @@ const modelGateway = {
       });
     }
     if (input.purpose === "polish") {
+      if (payload.task === "coach_question") {
+        return JSON.stringify({ answerId: payload.answerId, reply: "观察窗口需要覆盖完整的流量波动周期。" });
+      }
       const initial = payload.task === "start_answer";
       if (!payload.requestId || !payload.topicId || !payload.promptId || !payload.roundId || !payload.answerId) {
         throw new Error("Missing polish identifiers");
       }
       return JSON.stringify({
         answerId: payload.answerId,
-        answer: initial ? "我会先检查变更记录。" : "我会对照变更前后的错误率，再观察十分钟确认恢复。",
         analysis: { strengths: [initial ? "定位变更清楚" : "验证时长清楚"], improvements: ["补充结果"], gaps: ["回滚阈值"] },
-        reply: initial ? "先确认你的恢复验证方法。" : "已根据你的补充更新验证步骤。",
+        reply: initial ? "先确认你的恢复验证方法。" : "请检查观察时间是否合适。",
         questions: initial ? ["恢复指标观察多久？"] : []
       });
     }

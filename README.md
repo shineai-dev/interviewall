@@ -145,7 +145,7 @@ Reviews use a percentage display over the five-level rubric. A single answer is 
 
 The self-introduction is assessed separately for structure, role fit, project highlights, measurable outcomes, time control, and interview direction. It is excluded from formal question numbering, the round average, coverage, and targeted retake selection.
 
-Per-question review separates the original answer, analysis, and recommended answer. Analysis and recommendation generation are saved as separate steps so a retry can reuse completed work. The single-question retake tool hides the recommended answer by default, accepts text or editable voice transcription, and stores its own attempt history. Answer polishing starts from a recommended answer or a generated draft and saves each sent turn as a new version. Only an explicit adoption updates the recommended answer in the review.
+Per-question review separates the original answer, analysis, and recommended answer. Analysis and recommendation generation are saved as separate steps so a retry can reuse completed work. The single-question retake tool hides the recommended answer by default, accepts text or editable voice transcription, and stores its own attempt history. Answer polishing starts from an existing recommendation or your original answer. Coach replies stay in the selected version’s conversation. Edit the answer yourself and save to create a new version. Only an explicit adoption updates the recommended answer in the review.
 
 ## Security, diagnostics, and privacy
 

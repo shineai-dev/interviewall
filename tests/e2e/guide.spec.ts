@@ -90,9 +90,9 @@ test("capture the guide in an isolated demo workspace", async ({page, request}, 
   await tab("回答打磨").click();
   await button("开始打磨").click();
   await expect(page.getByText("恢复指标观察多久？").first()).toBeVisible();
-  await page.getByLabel("补充说明或修改要求").fill("对比错误率，连续观察十分钟");
-  await button("发送补充/要求").click();
-  await expect(page.getByLabel("打磨版本内容")).toHaveValue(/再观察十分钟确认恢复/);
+  await page.getByLabel("向教练提问").fill("观察窗口如何确定？");
+  await button("发送问题").click();
+  await expect(page.getByText("观察窗口需要覆盖完整的流量波动周期。")).toBeVisible();
   await shot("polish");
   await tab("单题重练").click();
   await page.getByRole("textbox",{name:"重练回答"}).fill("先检查变更，再验证容量。");

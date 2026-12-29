@@ -250,7 +250,7 @@ export function AnswerPolishPanel({
   const messages = polish && selectedVersion
     ? polishConversation(polish).filter(m => m.version === selectedVersion.version)
     : [];
-  const activeQuestions = (messages.findLast(m => m.role === "assistant")?.questions ?? [])
+  const activeQuestions = (messages.findLast(m => m.role === "assistant" && m.questions !== undefined)?.questions ?? [])
     .map((question) => question.trim())
     .filter((question) => question !== "");
   const messageQuestions = buildMessageQuestions(
@@ -294,25 +294,21 @@ export function AnswerPolishPanel({
       ) {
         return;
       }
-      if (request.action !== "adopt" && request.action !== "analyze") {
+      if (request.action === "refine") {
+        const replies = { ...requestWorkspace.replies };
+        delete replies[request.baseVersion];
+        onDraftChange({ ...requestWorkspace, replies });
+      } else if (request.action === "edit") {
         const createdVersion =
           result.polish.versions[result.polish.versions.length - 1];
         if (createdVersion) {
           const editorTexts = { ...requestWorkspace.editorTexts };
-          if (request.action === "edit") {
-            delete editorTexts[request.baseVersion];
-          }
-          const replies = { ...requestWorkspace.replies };
-          if (request.action === "refine") delete replies[request.baseVersion];
+          delete editorTexts[request.baseVersion];
           onDraftChange({
             ...requestWorkspace,
             editorTexts,
             selectedVersion: createdVersion.version,
-            compareVersion:
-              request.action === "start"
-                ? requestWorkspace.compareVersion
-                : request.baseVersion,
-            replies
+            compareVersion: request.baseVersion
           });
         }
       }
@@ -350,7 +346,7 @@ export function AnswerPolishPanel({
     });
   }
 
-  function refineAnswer(): void {
+  function askCoach(): void {
     if (
       polish === undefined ||
       workspace === null ||
@@ -468,9 +464,9 @@ export function AnswerPolishPanel({
         <p className="answer-polish__busy" role="status">
           <LoaderCircle aria-hidden="true" size={14} />
           {busyAction === "start"
-            ? "正在生成第一版与澄清问题…"
+            ? "正在分析首版并整理澄清问题…"
             : busyAction === "refine"
-              ? "正在按补充内容生成新版本…"
+              ? "教练正在回答…"
               : busyAction === "analyze"
                 ? "正在分析当前完整回答…"
               : busyAction === "edit"
@@ -485,9 +481,9 @@ export function AnswerPolishPanel({
             <Sparkles size={20} />
           </span>
           <div>
-            <h5>从原始回答生成可迭代的版本</h5>
+            <h5>自己写回答，向教练提问</h5>
             <p>
-              点击开始后才会调用模型。首版会保留你的真实表达，并通过澄清问题继续补全细节。
+              首版沿用复盘中的推荐回答，若无推荐则使用原始回答。教练提供分析和澄清问题，正文由你自己修改。
             </p>
           </div>
           <button
@@ -716,7 +712,7 @@ export function AnswerPolishPanel({
                   />
                 ) : (
                   <p className="answer-polish__diff-empty">
-                    保存修改或继续打磨后，会在这里显示与基准版本的逐行差异。
+                    保存修改后，会在这里显示与基准版本的逐行差异。
                   </p>
                 )}
               </div>
@@ -833,20 +829,20 @@ export function AnswerPolishPanel({
                 </ol>
               ) : (
                 <p className="answer-polish__messages-empty">
-                  还没有对话，可在下方补充信息或提出修改要求。
+                  还没有对话，可以针对这个版本提问。
                 </p>
               )}
 
               <div className="answer-polish__composer">
                 <label htmlFor="answer-polish-reply">
-                  补充说明或修改要求
+                  向教练提问
                 </label>
                 <textarea
-                  aria-label="补充说明或修改要求"
+                  aria-label="向教练提问"
                   className="answer-polish__textarea answer-polish__textarea--reply"
                   disabled={!active}
                   id="answer-polish-reply"
-                  placeholder="例如：补充实际指标，或要求压缩到三段…"
+                  placeholder="例如：如何判断观察窗口是否足够？"
                   rows={4}
                   value={replyText}
                   onChange={(event) =>
@@ -860,13 +856,13 @@ export function AnswerPolishPanel({
                     onTranscript={handleTranscript}
                   />
                   <button
-                    aria-label="发送补充/要求"
+                    aria-label="发送问题"
                     className="answer-polish__send"
                     disabled={
                       !active || replyText.trim() === ""
                     }
                     type="button"
-                    onClick={refineAnswer}
+                    onClick={askCoach}
                   >
                     {busyAction === "refine" ? (
                       <LoaderCircle
@@ -879,13 +875,11 @@ export function AnswerPolishPanel({
                     )}
                     {busyAction === "refine"
                       ? "正在发送…"
-                      : "发送补充/要求"}
+                      : "发送问题"}
                   </button>
                 </div>
                 <small>
-                  {dirty
-                    ? `发送会保留当前未保存编辑；新版本基于已保存的 ${versionLabel(selectedVersion)} 生成。`
-                    : `新版本会以左侧当前基准 ${versionLabel(selectedVersion)} 为基础生成。`}
+                  教练参考已保存的 {versionLabel(selectedVersion)}，只答疑。请自行编辑正文，保存修改后才会新增版本。
                 </small>
               </div>
             </section>

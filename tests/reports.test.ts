@@ -781,48 +781,47 @@ describe("round reports", () => {
     expect((await send("refine",1,1,"  ")).status).toBe(400);
     const refined = await send("refine",1,1,"以错误率为准");
     expect(refined.status).toBe(200);
-    expect(refined.data.polish.versions[1]).toMatchObject({version:2,baseVersion:1,source:"ai"});
+    expect(refined.data.polish.versions).toEqual(a.data.polish.versions);
+    expect(refined.data.polish.versions[0].text).toBe(firstAnswerText);
     expect(refined.data.polish.messages.map((m: any) => m.role)).toEqual(["assistant","user","assistant"]);
-    expect(refined.data.polish.messages.map((m: any) => m.version)).toEqual([1, 2, 2]);
-    expect(refined.data.polish.versions[1].analysis.strengths).toEqual(["验证路径清楚"]);
+    expect(refined.data.polish.messages.map((m: any) => m.version)).toEqual([1, 1, 1]);
     const legacy = structuredClone(refined.data.polish);
-    legacy.messages[1].version = 1;
+    legacy.messages[2].version = 2;
     expect(polishConversation(legacy).map(m => m.version)).toEqual([1, 2, 2]);
     expect(legacy.messages[1].version).toBe(1);
-    expect(refined.data.polish.questions).toEqual([]);
     expect(refined.data.polish.messages[0].questions).toEqual(["如何判断恢复？"]);
     const edited = await send("edit",2,1,"手动修改后的回答");
-    expect(edited.data.polish.versions[2]).toMatchObject({baseVersion:1,source:"manual"});
+    expect(edited.data.polish.versions[1]).toMatchObject({baseVersion:1,source:"manual"});
     expect((await send("edit",2,1,"过期编辑")).status).toBe(409);
     expect((await send("adopt",3,99)).status).toBe(400);
-    expect((await send("adopt",3,3)).data.recommendedAnswer).toBe("手动修改后的回答");
+    expect((await send("adopt",3,2)).data.recommendedAnswer).toBe("手动修改后的回答");
     const calls = model.calls.filter(c => String(c.purpose) === "polish");
     expect(calls).toHaveLength(2);
     expect(calls.map(c => c.conversationId)).toEqual([round.conversationId, round.conversationId]);
     expect(calls[0]!.requestId).not.toBe(calls[1]!.requestId);
     expect(JSON.parse(calls[1]!.messages[1]!.content)).toMatchObject({
-      task:"refine_answer", requestId:calls[1]!.requestId, roundId:round.id, topicId,
+      task:"coach_question", requestId:calls[1]!.requestId, roundId:round.id, topicId,
       answerId,promptId:prompts[0].id,baseVersion:1,answerText:firstAnswerText
     });
-    const manual = await send("analyze",4,3);
+    const manual = await send("analyze",4,2);
     expect(manual.status).toBe(200);
-    expect(manual.data.polish.versions).toHaveLength(3);
-    expect(manual.data.polish.messages.at(-1)).toMatchObject({ version: 3, role: "assistant" });
-    expect(manual.data.polish.versions[2].text).toBe("手动修改后的回答");
-    expect(manual.data.polish.versions[2].analysis.strengths).toEqual(["验证路径清楚"]);
+    expect(manual.data.polish.versions).toHaveLength(2);
+    expect(manual.data.polish.messages.at(-1)).toMatchObject({ version: 2, role: "assistant" });
+    expect(manual.data.polish.versions[1].text).toBe("手动修改后的回答");
+    expect(manual.data.polish.versions[1].analysis.strengths).toEqual(["验证路径清楚"]);
     const branch = await send("refine",5,1,"重新从第一版补充");
     expect(branch.status).toBe(200);
     const context = JSON.parse(model.calls.at(-1)!.messages[1]!.content);
-    expect(context.history.map((m: any) => m.version)).toEqual([1]);
+    expect(context.history.map((m: any) => m.version)).toEqual([1,1,1]);
     expect(context.questions).toEqual(["如何判断恢复？"]);
     expect(context.baseAnswer).toBe(a.data.polish.versions[0].text);
-    expect(JSON.stringify(context)).not.toContain("以错误率为准");
+    expect(JSON.stringify(context)).not.toContain("手动修改后的回答");
     await server.close();
     servers.delete(server);
     const restarted = await startWorkspace(dir,model);
     const saved = (await readReport(restarted,round.id)).report!;
     expect(saved.questions[0].prompts[0]).toMatchObject({
-      answerText:firstAnswerText,recommendedAnswer:"手动修改后的回答",polish:{revision:6,adoptedVersion:3}
+      answerText:firstAnswerText,recommendedAnswer:"手动修改后的回答",polish:{revision:6,adoptedVersion:2}
     });
     expect(saved.scores).toEqual(report!.scores);
     expect(saved.summary).toEqual(report!.summary);
@@ -873,8 +872,10 @@ describe("round reports", () => {
     expect((await send("start",0,0)).data.polish.versions[0].text).toBe("已生成的推荐原稿");
     const refined = await send("refine",1,1);
     expect(refined.data.recommendedAnswer).toBe("已生成的推荐原稿");
-    expect((await send("adopt",2,2)).status).toBe(200);
-    expect((await analyze()).data.recommendations[answerId]).toBe(refined.data.polish.versions[1].text);
+    expect(refined.data.polish.versions).toHaveLength(1);
+    const edited = await send("edit",2,1);
+    expect((await send("adopt",3,2)).status).toBe(200);
+    expect((await analyze()).data.recommendations[answerId]).toBe(edited.data.polish.versions[1].text);
   });
 
   it("uses saved analysis after a failed rewrite without repeating analysis", async () => {

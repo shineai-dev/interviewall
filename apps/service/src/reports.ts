@@ -1281,7 +1281,7 @@ export class ReportStore {
           conversationId: this.rounds.sessionId(roundId, round.conversationId),
           messages: polishMessages(input, requestId, round, question, prompt, this.roundContext(roundId))
         }, signal);
-        coach = parseCoachReply(raw, input.answerId);
+        coach = parseCoachReply(raw, input.answerId, input.action === "refine");
       } catch (error) {
         if (signal.aborted) throw new PolishError(409, "轮次已删除或打磨已取消。");
         throw error;
