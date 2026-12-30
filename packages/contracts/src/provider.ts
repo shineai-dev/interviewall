@@ -49,6 +49,15 @@ export interface ProviderConnection {
 export interface ProviderSettings {
   connections: ProviderConnection[];
   defaultRoute: Route | null;
+  roundOverride?: { route: Route; changedAt: number };
+}
+
+export function effectiveRoundRoute(
+  round: { route: Route; createdAt: number; routeHistory: { changedAt: number }[] },
+  override: ProviderSettings["roundOverride"]
+): Route {
+  const selectedAt = round.routeHistory.at(-1)?.changedAt ?? round.createdAt;
+  return override && override.changedAt > selectedAt ? override.route : round.route;
 }
 
 export interface SaveProviderConnectionRequest {

@@ -111,7 +111,7 @@ Open `http://127.0.0.1:4190` in Edge to use the same workspace from the browser.
 
 ## Model connections
 
-Add connections in Settings or rescan for locally installed clients. Saving and testing a connection does not change existing rounds. New formal rounds use the default route, and the route is pinned when the round starts.
+Add connections in Settings or rescan for locally installed clients. Setting the default or changing the model on the default connection also routes future requests from existing rounds to that provider, including reports, practice and coaching. A later explicit round selection takes precedence. Completed reports keep their original assessment metadata.
 
 | Connection | Integration |
 | --- | --- |
@@ -148,7 +148,7 @@ Reviews use a percentage display over the five-level rubric. A single answer is 
 
 The self-introduction is assessed separately for structure, role fit, project highlights, measurable outcomes, time control, and interview direction. It is excluded from formal question numbering, the round average, coverage, and targeted retake selection.
 
-Per-question review separates the original answer, analysis, and recommended answer. Analysis and recommendation generation are saved as separate steps so a retry can reuse completed work. The single-question retake tool hides the recommended answer by default, accepts text or editable voice transcription, and stores its own attempt history. Answer polishing starts from an existing recommendation or your original answer. Coach replies stay in the selected version’s conversation. Edit the answer yourself and save to create a new version. Only an explicit adoption updates the recommended answer in the review.
+Per-question review separates the original answer, analysis, and recommended answer. Analysis and recommendation generation are saved as separate steps so a retry can reuse completed work. The single-question retake tool hides the recommended answer by default, accepts text or editable voice transcription, and stores its own attempt history. Answer polishing starts from an existing recommendation or your original answer. Coach replies stay in the selected version’s conversation. V1 uses the original review analysis. Edit the full answer and select 提交回答 to create a version with its own analysis and coach conversation. Only an explicit adoption updates the recommended answer in the review.
 
 ## Security, diagnostics, and privacy
 

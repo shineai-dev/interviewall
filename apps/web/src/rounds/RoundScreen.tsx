@@ -1,3 +1,4 @@
+import { effectiveRoundRoute } from "@interviewall/contracts";
 import { FailureHint } from "../FailureHint.js";
 import { SoundWave } from "../SoundWave.js";
 import {
@@ -1871,7 +1872,7 @@ function RoundSession({
                       </span>
                     ) : null}
                   </div>
-                  <span className="prompt-model">{round.route.model}</span>
+                  <span className="prompt-model">{effectiveRoundRoute(round, settings?.roundOverride).model}</span>
                 </div>
                 {promptForReading !== null ? (
                   <QuestionReadingControls

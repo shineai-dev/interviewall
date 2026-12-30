@@ -240,7 +240,7 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
         route: { connectionId, model }
       });
       setState({ settings, status: "ready" });
-      setMessage("已设为新面试的默认模型。");
+      setMessage("后续面试、复盘和教练问答将使用新默认模型。");
     } catch (error) {
       setErrorMessage(
         error instanceof Error ? error.message : "无法设置默认模型。"
@@ -475,6 +475,7 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
                 </div>
                 <span className="base-label">{connections.length} 个</span>
               </div>
+              <p className="field-hint">设为默认后，已有面试的后续请求也会发送给该连接，包括复盘和教练问答。</p>
               {connections.length === 0 ? (
                 <p className="empty-note">
                   添加接口或本机 Agent 后即可开始模拟。
@@ -539,9 +540,8 @@ export function SettingsPage(_props: SettingsPageProps = {}) {
                                 connection.defaultModel
                               )
                             }
-                            disabled={selected}
                           >
-                            设为默认
+                            {selected ? "应用到已有面试" : "设为默认"}
                           </button>
                           <button
                             className="text-button text-button--danger"

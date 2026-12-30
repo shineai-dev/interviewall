@@ -1,3 +1,4 @@
+import { effectiveRoundRoute, type ProviderSettings } from "@interviewall/contracts";
 import { GENERATION_LEASE_MS } from "./model-deadlines.js";
 import { CallLog, generationFailure } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -176,6 +177,7 @@ interface RouteChangeRow {
 export interface RoundStoreOptions {
   ownerId: string;
   modelGateway?: ModelGateway;
+  roundOverride?: () => Promise<ProviderSettings["roundOverride"]>;
   voiceDrafts?: VoiceDraftStore;
   now?: Clock;
   newId?: () => string;
@@ -611,6 +613,7 @@ function pausedBetween(
 }
 
 export class RoundStore {
+  private readonly roundOverride: RoundStoreOptions["roundOverride"];
   private readonly now: Clock;
   private readonly newId: () => string;
   private readonly activeGenerations = new Map<string, Promise<void>>();
@@ -629,6 +632,7 @@ export class RoundStore {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
     this.voiceDrafts = options.voiceDrafts;
+    this.roundOverride = options.roundOverride;
     this.instanceId = `service_${this.newId()}`;
     const now = readClock(this.now);
     this.database.transaction((database) => {
@@ -3062,9 +3066,39 @@ export class RoundStore {
     return originalRoute ? String(originalRoute.previous_conversation_id) : fallback;
   }
 
+  async nextRoute(round: RoundDetail): Promise<Route> {
+    return effectiveRoundRoute(round, await this.roundOverride?.());
+  }
+
   private async callModel(job: JobRow, round: RoundRow): Promise<string> {
     if (job.token === null) {
       throw new ModelOutputError("Generation job token is missing");
+    }
+    const override = await this.roundOverride?.();
+    if (override) {
+      this.database.transaction(db => {
+        const current = this.requireRound(db, round.id);
+        const latest = db.prepare("SELECT MAX(changed_at) AS changed FROM round_route_changes WHERE round_id = ? AND owner_id = ?")
+          .get(round.id, this.ownerId);
+        if (override.changedAt <= Number(latest?.changed ?? current.created_at)) return;
+        const route = override.route;
+        if (current.route_connection_id === route.connectionId && current.route_model === route.model) return;
+        const claimed = db.prepare("SELECT 1 FROM round_generation_jobs WHERE round_id = ? AND owner_id = ? AND token = ? AND status = 'in_flight'")
+          .get(round.id, this.ownerId, job.token);
+        if (!claimed) throw new ModelOutputError("Generation job expired");
+        db.prepare(`INSERT INTO round_route_changes (
+          id, owner_id, round_id, request_id, from_connection_id, from_model, to_connection_id, to_model,
+          previous_conversation_id, conversation_id, changed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+          "route_change_" + this.newId(), this.ownerId, round.id, "default_" + this.newId(),
+          current.route_connection_id, current.route_model, route.connectionId, route.model,
+          current.conversation_id, current.conversation_id, override.changedAt
+        );
+        db.prepare("UPDATE interview_rounds SET route_connection_id = ?, route_model = ? WHERE id = ? AND owner_id = ?")
+          .run(route.connectionId, route.model, round.id, this.ownerId);
+        round.route_connection_id = route.connectionId;
+        round.route_model = route.model;
+      });
     }
     const messages = this.buildModelMessages(job, round);
     const request: ModelCompletionRequest = {
@@ -3849,6 +3883,7 @@ export function createRoundStore(
     {
       now: options.now,
       newId: options.newId,
+      roundOverride: options.roundOverride,
       voiceDrafts: options.voiceDrafts
     }
   );

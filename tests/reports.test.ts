@@ -760,6 +760,42 @@ describe("round reports", () => {
     expect(calls[0].conversationId).toBe(model.calls.find(c=>c.purpose==="intro")!.conversationId);
   });
 
+  it("follows the new default on existing rounds and completed reports without rewriting the past", async () => {
+    const model = new ScenarioModel();
+    const dir = await createWorkspace();
+    const server = await startWorkspace(dir, model);
+    const interview = await createInterview(server, (await createResume(server)).id);
+    const active = await startRound(server, interview.id);
+    const select = async (name: string) => {
+      const route = {connectionId:"mock-agent", model:name};
+      expect((await callJson(server, "PUT", "/api/settings/connections/mock-agent", {
+        kind:"dsh", name:"Fixture", defaultModel:name, models:[name]
+      })).status).toBe(200);
+      expect((await callJson(server, "PUT", "/api/settings/default", {route})).status).toBe(200);
+      return route;
+    };
+    const next = await select("next-model");
+    const offset = model.calls.length;
+    const topic = await answerCurrent(server, active, "合成候选人负责容量治理。");
+    const answered = await answerCurrent(server, topic, "我会先定位最近一次变更，然后核对恢复指标。");
+    await finishRound(server, answered.id);
+    const { report } = await waitForReport(server, active.id, "ready");
+    expect(model.calls.slice(offset).map(call => call.route)).toEqual(model.calls.slice(offset).map(() => next));
+    expect(report!.model.assessmentModel).toEqual(next);
+    expect((await readRound(server, active.id)).routeHistory.map(change => change.toRoute)).toEqual([next]);
+    const latest = await select("latest-model");
+    await server.close();
+    servers.delete(server);
+    const reopened = await startWorkspace(dir, model);
+    const answerId = report!.questions[0].answerId;
+    const result = await callJson(reopened, "POST", "/api/rounds/"+active.id+"/report/polish", {
+      answerId, action:"start", revision:0, baseVersion:0, requestId:"new-default"
+    });
+    expect(result.status).toBe(200);
+    expect(model.calls.at(-1)).toMatchObject({route:latest,conversationId:active.conversationId});
+    expect((await readReport(reopened, active.id)).report!.model.assessmentModel).toEqual(next);
+  });
+
   it("polishes in the original session with immutable versions, adoption and persisted history", async () => {
     const model = new ScenarioModel();
     const dir = await createWorkspace();
@@ -790,25 +826,39 @@ describe("round reports", () => {
     expect(polishConversation(legacy).map(m => m.version)).toEqual([1, 2, 2]);
     expect(legacy.messages[1].version).toBe(1);
     expect(refined.data.polish.messages[0].questions).toEqual(["如何判断恢复？"]);
+    expect((await send("edit",2,1," " + firstAnswerText + " ")).status).toBe(400);
     const edited = await send("edit",2,1,"手动修改后的回答");
     expect(edited.data.polish.versions[1]).toMatchObject({baseVersion:1,source:"manual"});
     expect((await send("edit",2,1,"过期编辑")).status).toBe(409);
     expect((await send("adopt",3,99)).status).toBe(400);
     expect((await send("adopt",3,2)).data.recommendedAnswer).toBe("手动修改后的回答");
     const calls = model.calls.filter(c => String(c.purpose) === "polish");
-    expect(calls).toHaveLength(2);
-    expect(calls.map(c => c.conversationId)).toEqual([round.conversationId, round.conversationId]);
+    expect(calls).toHaveLength(3);
+    expect(calls.every(c => c.conversationId === round.conversationId)).toBe(true);
+    expect(JSON.parse(calls[2]!.messages[1]!.content)).toMatchObject({
+      task:"analyze_answer", baseVersion:2, baseAnswer:"手动修改后的回答", history:[], questions:[]
+    });
     expect(calls[0]!.requestId).not.toBe(calls[1]!.requestId);
     expect(JSON.parse(calls[1]!.messages[1]!.content)).toMatchObject({
       task:"coach_question", requestId:calls[1]!.requestId, roundId:round.id, topicId,
       answerId,promptId:prompts[0].id,baseVersion:1,answerText:firstAnswerText
     });
-    const manual = await send("analyze",4,2);
+    expect((await send("analyze",4,2)).status).toBe(409);
+    const manual = edited;
     expect(manual.status).toBe(200);
     expect(manual.data.polish.versions).toHaveLength(2);
     expect(manual.data.polish.messages.at(-1)).toMatchObject({ version: 2, role: "assistant" });
     expect(manual.data.polish.versions[1].text).toBe("手动修改后的回答");
     expect(manual.data.polish.versions[1].analysis.strengths).toEqual(["验证路径清楚"]);
+    const chat = await send("refine",4,2,"如何验证？");
+    expect(chat.data.polish.versions).toEqual(manual.data.polish.versions);
+    expect(JSON.parse(model.calls.at(-1)!.messages[1]!.content)).toMatchObject({
+      baseAnswer:"手动修改后的回答", baseVersion:2, analysis:{strengths:["验证路径清楚"]},
+      history:[{version:2, role:"assistant"}]
+    });
+    model.wrongPolishId = true;
+    expect((await send("edit",5,2,"不应生成新版本")).status).toBe(502);
+    model.wrongPolishId = false;
     const branch = await send("refine",5,1,"重新从第一版补充");
     expect(branch.status).toBe(200);
     const context = JSON.parse(model.calls.at(-1)!.messages[1]!.content);

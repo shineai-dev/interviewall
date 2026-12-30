@@ -58,6 +58,7 @@ interface PersistedConnection {
 interface PersistedSettings {
   version: 1;
   revision?: string;
+  roundOverride?: ProviderSettings["roundOverride"];
   connections: PersistedConnection[];
   defaultRoute: Route | null;
   destinations: Record<
@@ -367,6 +368,7 @@ export class ProviderSettingsService {
         connections: parsed.connections!,
         defaultRoute: parsed.defaultRoute ?? null,
         destinations,
+        roundOverride: parsed.roundOverride,
         revision: parsed.revision,
         version: 1
       };
@@ -408,8 +410,13 @@ export class ProviderSettingsService {
     }
     return {
       connections,
+      roundOverride: settings.roundOverride,
       defaultRoute: settings.defaultRoute ? { ...settings.defaultRoute } : null
     };
+  }
+
+  async roundOverride() {
+    return (await this.#readPersisted()).roundOverride;
   }
 
   async readConnection(id: string, signal?: AbortSignal) {
@@ -610,6 +617,9 @@ export class ProviderSettingsService {
         return {
           connections,
           defaultRoute,
+          roundOverride: settings.defaultRoute?.connectionId === id && settings.defaultRoute.model !== storedDefaultModel
+            ? { route: defaultRoute, changedAt: this.#now() }
+            : settings.roundOverride,
           destinations: {
             ...settings.destinations,
             [id]: { endpoint, kind }
@@ -664,7 +674,7 @@ export class ProviderSettingsService {
           "The selected model is not available for this connection"
         );
       }
-      return { ...settings, defaultRoute: { ...route } };
+      return { ...settings, defaultRoute: { ...route }, roundOverride: { route: { ...route }, changedAt: this.#now() } };
     });
     return this.#toPublicSettings(next);
   }
@@ -763,6 +773,11 @@ export class ProviderSettingsService {
   #validatePersisted(value: Partial<PersistedSettings>): void {
     if (
       value.version !== 1 ||
+      (value.roundOverride !== undefined && (
+        !Number.isSafeInteger(value.roundOverride?.changedAt) ||
+        typeof value.roundOverride?.route?.model !== "string" ||
+        typeof value.roundOverride?.route?.connectionId !== "string"
+      )) ||
       !Array.isArray(value.connections) ||
       !(
         value.defaultRoute === null ||

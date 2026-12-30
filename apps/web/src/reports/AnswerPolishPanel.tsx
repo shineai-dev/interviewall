@@ -239,7 +239,7 @@ export function AnswerPolishPanel({
         selectedVersion.text
       : "";
   const dirty =
-    selectedVersion !== undefined && editorValue !== selectedVersion.text;
+    selectedVersion !== undefined && editorValue.trim() !== selectedVersion.text.trim();
   const compareVersion =
     workspace !== null && workspace.compareVersion !== null
       ? versions.find(
@@ -444,7 +444,7 @@ export function AnswerPolishPanel({
         </section>
       ) : null}
 
-      {failedRequest && failedRequest.request.baseVersion === (selectedVersion?.version ?? 0) ? (
+      {failedRequest && (failedRequest.request.action !== "edit" || failedRequest.request.text === editorValue.trim()) && failedRequest.request.baseVersion === (selectedVersion?.version ?? 0) ? (
         <div className="answer-polish__error" role="alert">
           <span>{failedRequest.message}</span>
           <button
@@ -464,13 +464,13 @@ export function AnswerPolishPanel({
         <p className="answer-polish__busy" role="status">
           <LoaderCircle aria-hidden="true" size={14} />
           {busyAction === "start"
-            ? "正在分析首版并整理澄清问题…"
+            ? "正在整理澄清问题…"
             : busyAction === "refine"
               ? "教练正在回答…"
               : busyAction === "analyze"
                 ? "正在分析当前完整回答…"
               : busyAction === "edit"
-                ? "正在保存手动版本…"
+                ? "正在分析提交的完整回答并整理澄清问题…"
                 : "正在更新采用的版本…"}
         </p>
       ) : null}
@@ -483,7 +483,7 @@ export function AnswerPolishPanel({
           <div>
             <h5>自己写回答，向教练提问</h5>
             <p>
-              首版沿用复盘中的推荐回答，若无推荐则使用原始回答。教练提供分析和澄清问题，正文由你自己修改。
+              初版分析沿用原始回答复盘。正文沿用推荐回答，若无推荐则使用原始回答。教练提供分析和澄清问题，正文由你自己修改。
             </p>
           </div>
           <button
@@ -583,13 +583,13 @@ export function AnswerPolishPanel({
                   </label>
                   <small>
                     {dirty
-                      ? "有未保存修改"
+                      ? "有未提交的修改"
                       : "选择任意旧版作为继续打磨的基准"}
                   </small>
                 </div>
                 <div className="answer-polish__editor-actions">
                   <button
-                    aria-label="保存修改"
+                    aria-label="提交回答"
                     className="answer-polish__secondary answer-polish__save"
                     disabled={
                       !active ||
@@ -609,8 +609,8 @@ export function AnswerPolishPanel({
                       <Save aria-hidden="true" size={14} />
                     )}
                     {busyAction === "edit"
-                      ? "正在保存修改…"
-                      : "保存修改"}
+                      ? "正在提交回答…"
+                      : "提交回答"}
                   </button>
                   <button
                     aria-label="采用版本"
@@ -712,7 +712,7 @@ export function AnswerPolishPanel({
                   />
                 ) : (
                   <p className="answer-polish__diff-empty">
-                    保存修改后，会在这里显示与基准版本的逐行差异。
+                    提交回答后，会在这里显示与基准版本的逐行差异。
                   </p>
                 )}
               </div>
@@ -746,27 +746,14 @@ export function AnswerPolishPanel({
             </div>
             <section id="polish-panel-analysis" role="tabpanel" aria-labelledby="polish-tab-analysis"
               hidden={side !== "analysis"} className="answer-polish__analysis">
-              {prompt.analysis && selectedVersion.version === 1 && (
+              {selectedVersion.version === 1 && prompt.analysis ? (
                 <AnalysisBody title="原始回答复盘" analysis={prompt.analysis} />
-              )}
-              {selectedVersion.analysis ? (
+              ) : selectedVersion.analysis ? (
                 <AnalysisBody title={versionLabel(selectedVersion) + " 完整回答分析"} analysis={selectedVersion.analysis} />
               ) : (
-                <div>
-                  <p>此版本还没有独立分析。分析将使用已保存的完整回答，不会修改正文或评分。</p>
-                  <button type="button" className="report-continue-polish" disabled={!active || dirty}
-                    onClick={() => void submit({ action: "analyze", baseVersion: selectedVersion.version,
-                      requestId: createRequestId("analyze"), answerId, revision: polish.revision })}>
-                    分析此版本
-                  </button>
-                </div>
+                <p>此历史版本没有分析。修改并提交完整回答后，新版本会自动生成分析。</p>
               )}
-              {dirty && <p>当前编辑尚未保存，请保存新版本后再分析。</p>}
-              {prompt.analysis && selectedVersion.version !== 1 && (
-                <details><summary>对照原始回答复盘</summary>
-                  <AnalysisBody title="原始回答复盘" analysis={prompt.analysis} />
-                </details>
-              )}
+              {dirty && <p>当前分析对应已提交的内容，提交修改后将生成新版本。</p>}
             </section>
             <section id="polish-panel-coach" role="tabpanel" aria-labelledby="polish-tab-coach"
               className="answer-polish__coach" hidden={side !== "coach"}>
@@ -879,7 +866,7 @@ export function AnswerPolishPanel({
                   </button>
                 </div>
                 <small>
-                  教练参考已保存的 {versionLabel(selectedVersion)}，只答疑。请自行编辑正文，保存修改后才会新增版本。
+                  教练参考已提交的 {versionLabel(selectedVersion)}，只答疑。请自行编辑正文，提交完整回答后自动生成新版本和分析。
                 </small>
               </div>
             </section>

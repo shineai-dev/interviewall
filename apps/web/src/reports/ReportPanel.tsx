@@ -1,3 +1,4 @@
+import { effectiveRoundRoute } from "@interviewall/contracts";
 import { useTheme } from "../Appearance.js";
 import { PracticePanel, usePracticeDrafts } from "./PracticePanel.js";
 import { FailureHint } from "../FailureHint.js";
@@ -1971,6 +1972,7 @@ export function ReportPanel({
     ...round.routeHistory.map((change) => change.toRoute)
   ];
 
+  const nextModel = effectiveRoundRoute(round, settings?.roundOverride);
   function routeLabel(value: Route): string {
     const connection = settings?.connections.find(
       (item) => item.id === value.connectionId
@@ -2239,7 +2241,7 @@ export function ReportPanel({
           <div>
             <h4>已提交的回答仍然保留</h4>
             <FailureHint error={current.lastError} />
-            <p>可沿用本轮实际评估模型重新生成报告。</p>
+            <p>重试将使用当前选定的面试模型。</p>
           </div>
           <button
             className="button button--primary"
@@ -2402,7 +2404,10 @@ export function ReportPanel({
                   >
                     <h4 id="report-model-history-title">本轮模型配置</h4>
                     <p>
-                      对话项记录本轮配置和切换历史，评估项记录实际生成报告时使用的模型。
+                      对话和评估记录保留生成时的模型配置。
+                      {settings && routeKey(nextModel) !== routeKey(report.model.assessmentModel) && (
+                        <strong>后续分析、教练问答和重练将使用 {routeLabel(nextModel)}。</strong>
+                      )}
                     </p>
                     <div>
                       <span>对话路由配置</span>

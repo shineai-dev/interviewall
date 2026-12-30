@@ -31,6 +31,12 @@ export function checkRevision(prompt: ReportPrompt, input: PolishRequest) {
       (input.action === "start" && prompt.polish)) {
     throw new PolishError(409, "回答已在其他页面更新，请刷新后重试。");
   }
+  if (input.action === "edit" && prompt.polish?.versions.find(v => v.version === input.baseVersion)?.text.trim() === input.text) {
+    throw new PolishError(400, "请先修改回答再提交。");
+  }
+  if (input.action === "analyze" && input.baseVersion === 1 && prompt.analysis) {
+    throw new PolishError(409, "初版沿用原始回答复盘。");
+  }
   if (input.action === "analyze" && prompt.polish?.versions.find(v => v.version === input.baseVersion)?.analysis) {
     throw new PolishError(409, "该版本已有分析，请刷新。");
   }
@@ -50,6 +56,11 @@ const instructions = [
   "start_answer 和 analyze_answer 只分析 baseAnswer。reply 简述观察，questions 给出 0 至 3 个需要候选人自己澄清的具体问题，analysis 提供本版亮点、改进点和待补知识。",
   '只返回 JSON，原样复制当前 answerId。格式 {"answerId":"...","reply":"教练反馈","questions":["问题"],"analysis":{"strengths":["亮点"],"improvements":["改进点"],"gaps":["待补内容"]}}。'
 ].join("\n");
+const openingInstructions = [
+  ...coachRules,
+  "start_answer 沿用原始复盘 analysis，只整理反馈和 0 至 3 个主动澄清问题，无需重新分析。",
+  '只返回 JSON，格式 {"answerId":"原样复制当前 answerId","reply":"教练反馈","questions":["问题"]}。'
+].join("\n");
 const chatInstructions = [
   ...coachRules,
   "coach_question 只解答 userInput 中的问题。如果只是补充事实，简短确认即可。不要主动追问或重新分析全文。",
@@ -59,18 +70,21 @@ const chatInstructions = [
 export function polishMessages(input: PolishRequest, requestId: string, round: RoundDetail,
   question: ReportQuestion, prompt: ReportPrompt, job: { role: string; jd: string | null }): ModelMessage[] {
   const history = prompt.polish;
+  const submitting = input.action === "edit";
+  const version = submitting ? (history?.versions.length ?? 0) + 1 : input.baseVersion;
+  const originalReview = input.action === "start" && prompt.analysis;
   const versions = new Map(history?.versions.map(v => [v.version, v]));
-  const base = versions.get(input.baseVersion);
-  const messages = history && polishConversation(history).filter(m => m.version === input.baseVersion);
+  const base = versions.get(version);
+  const messages = history && polishConversation(history).filter(m => m.version === version);
   return [
-    { role: "system", content: input.action === "refine" ? chatInstructions : instructions },
+    { role: "system", content: input.action === "refine" ? chatInstructions : originalReview ? openingInstructions : instructions },
     { role: "user", content: JSON.stringify({
-      task: input.action === "start" ? "start_answer" : input.action === "analyze" ? "analyze_answer" : "coach_question",
+      task: input.action === "start" ? "start_answer" : (submitting || input.action === "analyze") ? "analyze_answer" : "coach_question",
       requestId, roundId: round.id, topicId: question.topicId, promptId: prompt.id,
-      answerId: prompt.answerId, baseVersion: input.baseVersion,
+      answerId: prompt.answerId, baseVersion: version,
       role: job.role, jd: job.jd, resume: round.resumeVersion.markdown,
       question: prompt.text, answerText: prompt.answerText,
-      analysis: base?.analysis ?? prompt.analysis, originalAnalysis: prompt.analysis, dimensions: prompt.dimensions,
+      analysis: version <= 1 ? prompt.analysis ?? base?.analysis : base?.analysis, originalAnalysis: prompt.analysis, dimensions: prompt.dimensions,
       topicFeedback: { strengths: question.strengths, improvements: question.improvements, gaps: question.gaps },
       ...(prompt.kind === "intro" ? {
         focus: "结合岗位、简历和本轮实际问答打磨自我介绍，突出个人贡献和可追问的项目亮点，遵循开场时长要求，不能编造经历或指标。",
@@ -79,8 +93,8 @@ export function polishMessages(input: PolishRequest, requestId: string, round: R
       } : {}),
       relatedTurns: question.prompts.filter(p => p.answerId && p.id !== prompt.id)
         .map(({ id, text, answerText }) => ({ promptId: id, text, answerText })),
-      baseAnswer: base?.text ?? prompt.recommendedAnswer ?? prompt.answerText,
-      history: messages, questions: messages?.findLast(m => m.role === "assistant" && m.questions !== undefined)?.questions ?? [], userInput: input.text
+      baseAnswer: submitting ? input.text : base?.text ?? prompt.recommendedAnswer ?? prompt.answerText,
+      history: messages, questions: messages?.findLast(m => m.role === "assistant" && m.questions !== undefined)?.questions ?? [], userInput: submitting ? undefined : input.text
     }) }
   ];
 }
@@ -140,9 +154,10 @@ export function applyPolish(prompt: ReportPrompt, input: PolishRequest,
   } else {
     const version = state.versions.length + 1;
     const initial = input.action === "start";
+    if (!initial && !coach?.analysis) throw new PolishError(502, "未返回新回答的分析，请重新提交。");
     const text = initial ? prompt.recommendedAnswer || prompt.answerText! : input.text!;
     state.versions.push({
-      analysis: coach?.analysis,
+      analysis: initial ? prompt.analysis ?? coach?.analysis : coach?.analysis,
       version, text, source: initial ? "initial" : "manual",
       baseVersion: input.baseVersion || null, createdAt: now
     });

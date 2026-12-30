@@ -272,6 +272,7 @@ export async function startServer(options: StartServerOptions): Promise<LocalSer
     const rounds = createRoundStore(database, {
       ownerId: LOCAL_OWNER_ID,
       modelGateway,
+      roundOverride: () => providerSettings.roundOverride(),
       now: options.now,
       newId: options.newId,
       voiceDrafts

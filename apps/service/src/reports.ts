@@ -1196,7 +1196,7 @@ export class ReportStore {
     let attempt: PracticeAttempt;
     try {
       const raw = await this.modelGateway.complete({
-        purpose:"practice", requestId, route:round.route,
+        purpose:"practice", requestId, route:await this.rounds.nextRoute(round),
         conversationId:this.rounds.sessionId(roundId, round.conversationId),
         messages:practiceMessages(input, requestId, roundId, question, prompt, this.roundContext(roundId))
       }, controller.signal);
@@ -1268,7 +1268,7 @@ export class ReportStore {
     }
     checkRevision(prompt, input);
     let coach: ReturnType<typeof parseCoachReply> | undefined;
-    if (input.action === "start" || input.action === "refine" || input.action === "analyze") {
+    if (input.action !== "adopt") {
       const round = this.rounds.readRound(roundId);
       const requestId = "polish_" + this.newId();
       const watch = startExternalTaskWatch({
@@ -1277,7 +1277,7 @@ export class ReportStore {
       });
       try {
         const raw = await this.modelGateway.complete({
-          purpose: "polish", requestId, route: round.route,
+          purpose: "polish", requestId, route: await this.rounds.nextRoute(round),
           conversationId: this.rounds.sessionId(roundId, round.conversationId),
           messages: polishMessages(input, requestId, round, question, prompt, this.roundContext(roundId))
         }, signal);
@@ -1361,7 +1361,7 @@ export class ReportStore {
           conversationId,
           requestId,
           purpose: "report",
-          route: { connectionId: row.assessment_connection_id, model: row.assessment_model },
+          route: await this.rounds.nextRoute(opening ?? this.rounds.readRound(roundId)),
           messages: [
             { role: "system", content: opening && !scoring
               ? rules
@@ -1934,6 +1934,7 @@ export class ReportStore {
     });
     let raw: string;
     try {
+      request.route = await this.rounds.nextRoute(detail);
       raw = await this.modelGateway.complete(request, controller.signal);
     } catch (error) {
       this.activeControllers.delete(roundId);
@@ -1952,10 +1953,7 @@ export class ReportStore {
       const report = normalizeReport(
         raw,
         detail,
-        {
-          connectionId: claim.assessment_connection_id,
-          model: claim.assessment_model
-        },
+        request.route,
         context.rubric_version,
         `report_${roundId}`,
         claim.created_at,

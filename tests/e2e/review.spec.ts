@@ -605,6 +605,38 @@ test("practices one turn with voice, history, and isolated drafts", async ({ pag
   expect((await (await request.get(reportUrl)).json()).report).toEqual(before);
 });
 
+test("switches an existing interview from settings before the next prompt", async ({page,request}) => {
+  await configureRoute(request);
+  await configureAlternateRoute(request);
+  const resume = await request.post(baseURL + "/api/resumes", {data:{
+    markdown:"# 合成候选人", name:"切换演示", requestId:"switch-example"
+  }});
+  expect(resume.status()).toBe(201);
+  await page.goto(baseURL + "/#/resumes");
+  await page.getByRole("button", {name:"开始模拟"}).first().click();
+  await page.getByLabel("目标岗位").fill("打磨 SRE");
+  await page.getByRole("button", {name:"开始面试"}).click();
+  await expect(page.locator(".prompt-model")).toHaveText("e2e-model");
+  const url = page.url();
+  await page.goto(baseURL + "/#/settings");
+  await page.locator(".connection-card").filter({hasText:"备用模型"}).getByRole("button",{name:"设为默认"}).click();
+  await expect(page.getByText("后续面试、复盘和教练问答将使用新默认模型。")).toBeVisible();
+  await page.goto(url);
+  await expect(page.locator(".prompt-model")).toHaveText("e2e-alt-model");
+  await page.getByLabel("回答").fill("负责稳定性和可观测性。");
+  await page.getByRole("button", {name:"提交回答"}).click();
+  await expect(page.getByTestId("interview-question")).toContainText("容量治理");
+  await expect(page.locator(".prompt-model")).toHaveText("e2e-alt-model");
+  await completeFirstTopic(page);
+  await finishRound(page);
+  await page.goto(baseURL + "/#/settings");
+  await page.locator(".connection-card").filter({hasText:"验收模型"}).getByRole("button",{name:"设为默认"}).click();
+  await expect(page.getByText("后续面试、复盘和教练问答将使用新默认模型。")).toBeVisible();
+  await page.goto(url);
+  await expect(page.locator(".report-model-history")).toContainText("后续分析、教练问答和重练将使用 验收模型 · e2e-model");
+  await expect(page.locator(".report-model-history")).toContainText("备用模型 · e2e-alt-model");
+});
+
 test("polishes a single answer and adopts an edited version without rescoring", async ({ page, request }) => {
   await configureRoute(request);
   const resume = await request.post(baseURL + "/api/resumes", { data: {
@@ -660,7 +692,7 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await expect(reply).toHaveValue("");
   await expect(page.getByRole("button", {name:"选择版本 V2"})).toHaveCount(0);
   await expect(page.getByText("恢复指标观察多久？")).toBeVisible();
-  await page.getByRole("button", {name:"保存修改"}).click();
+  await page.getByRole("button", {name:"提交回答"}).click();
   await expect(page.getByRole("button", {name:"选择版本 V2"})).toBeVisible();
   await expect(page.locator(".answer-polish .diff-panel")).toContainText("核对最近变更");
   const panel = page.locator(".answer-polish");
@@ -671,7 +703,7 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await expect(panel.getByText("观察窗口如何确定？")).toHaveCount(0);
   await reply.fill("V2 草稿");
   await analysis.click();
-  await panel.getByRole("button", {name:"分析此版本"}).click();
+  await expect(panel.getByRole("button", {name:"分析此版本"})).toHaveCount(0);
   await expect(panel.getByText("验证时长清楚")).toBeVisible();
   await expect(panel.getByText("补充结果")).toBeVisible();
   await coach.click();
@@ -682,7 +714,7 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await page.setViewportSize({width:1440,height:900});
   await editor.fill("我会先对照变更前后的错误率，并观察十分钟。");
   await expect(page.getByRole("button", {name:"采用版本"})).toBeDisabled();
-  await page.getByRole("button", {name:"保存修改"}).click();
+  await page.getByRole("button", {name:"提交回答"}).click();
   await expect(page.getByRole("button", {name:"选择版本 V3"})).toBeVisible();
   await page.getByRole("button", {name:"选择版本 V1"}).click();
   await expect(editor).toHaveValue("我会先核对最近变更，再用错误率验证恢复情况。");
@@ -690,7 +722,8 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await expect(panel.getByText("观察窗口如何确定？")).toBeVisible();
   await expect(reply).toHaveValue("");
   await analysis.click();
-  await expect(panel.getByText("定位变更清楚")).toBeVisible();
+  await expect(panel.getByText("定位变更清楚")).toHaveCount(0);
+  await expect(panel.getByRole("button", {name:"分析此版本"})).toHaveCount(0);
   await expect(panel.getByText("主动排查变更")).toBeVisible();
   await expect(panel.getByText("给出延迟阈值")).toBeVisible();
   await expect(page.getByLabel("对比基准版本")).toHaveValue("2");
@@ -702,7 +735,7 @@ test("polishes a single answer and adopts an edited version without rescoring", 
   await page.getByRole("button", {name:"选择版本 V3"}).click();
   await expect(reply).toHaveValue("");
   await analysis.click();
-  await panel.getByRole("button", {name:"分析此版本"}).click();
+  await expect(panel.getByRole("button", {name:"分析此版本"})).toHaveCount(0);
   await expect(panel.getByText("验证时长清楚")).toBeVisible();
   await expect(page.getByRole("button", {name:"选择版本 V4"})).toHaveCount(0);
   const adoption = page.waitForResponse(r => r.url().endsWith("/report/polish") && r.request().postDataJSON().action === "adopt");
